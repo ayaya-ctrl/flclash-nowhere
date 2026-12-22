@@ -7,7 +7,7 @@ export PATH="$JAVA_HOME/bin:$PATH"
 BT="$PWD/toolchain/android-16"
 SRC="FlClash-0.9.7-android-arm64.apk"
 LIB="../concord-097/target/aarch64-linux-android/release/libconcord.so"
-OUT="FlClash-0.9.7-nowhere4-arm64.apk"
+OUT="FlClash-0.9.7-nowhere5-arm64.apk"
 [ -f "$LIB" ] || { echo "missing $LIB"; exit 1; }
 
 # ABI check: exports must cover the official set, NEEDED only system libs.

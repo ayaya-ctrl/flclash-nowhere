@@ -82,6 +82,2593 @@ index 589fa62..d047d1d 100644
          }
      }
  }
+diff --git a/crates/config/src/ajson/convert.rs b/crates/config/src/ajson/convert.rs
+new file mode 100644
+index 0000000..54e6c79
+--- /dev/null
++++ b/crates/config/src/ajson/convert.rs
+@@ -0,0 +1,639 @@
++//! One structured ajson proxy to the Clash-shaped map the rest of this
++//! crate parses. Values are typed strictly, as the ajson guide requires:
++//! a boolean is not `1`, an integer is not `"443"`, and a value of the
++//! wrong type drops the proxy. `null` is the same as leaving the key out,
++//! and unknown keys are ignored, except the few this core cannot honor,
++//! which are noted rather than silently dropped.
++
++use serde_json::{Value, json};
++
++use crate::Map;
++
++/// Why a proxy does not become a node. `Invalid` is the guide's silent
++/// skip, reported here as an info notice; `Unsupported` is a valid ajson
++/// proxy this core does not run, reported like a quarantined node.
++pub(super) enum Skip {
++    Invalid(String),
++    Unsupported(String),
++}
++
++pub(super) type CResult<T> = Result<T, Skip>;
++
++pub(super) struct Converted {
++    pub map: Map,
++    /// Options read past because this core has no field for them.
++    pub notes: Vec<String>,
++}
++
++fn invalid<T>(reason: impl Into<String>) -> CResult<T> {
++    Err(Skip::Invalid(reason.into()))
++}
++
++fn unsupported<T>(reason: impl Into<String>) -> CResult<T> {
++    Err(Skip::Unsupported(reason.into()))
++}
++
++fn field<'a>(map: &'a Map, key: &str) -> Option<&'a Value> {
++    map.get(key).filter(|value| !value.is_null())
++}
++
++fn text<'a>(map: &'a Map, key: &str) -> CResult<Option<&'a str>> {
++    match field(map, key) {
++        None => Ok(None),
++        Some(Value::String(value)) => Ok(Some(value)),
++        Some(_) => invalid(format!("'{key}' must be a string")),
++    }
++}
++
++fn req_text<'a>(map: &'a Map, key: &str) -> CResult<&'a str> {
++    match text(map, key)? {
++        Some(value) if !value.is_empty() => Ok(value),
++        _ => invalid(format!("'{key}' is required")),
++    }
++}
++
++fn boolean(map: &Map, key: &str) -> CResult<Option<bool>> {
++    match field(map, key) {
++        None => Ok(None),
++        Some(Value::Bool(value)) => Ok(Some(*value)),
++        Some(_) => invalid(format!("'{key}' must be a boolean")),
++    }
++}
++
++fn integer(map: &Map, key: &str) -> CResult<Option<i64>> {
++    match field(map, key) {
++        None => Ok(None),
++        Some(Value::Number(number)) => match number.as_i64() {
++            Some(value) => Ok(Some(value)),
++            None => match number.as_f64() {
++                Some(value) if value.fract() == 0.0 && value.abs() < 9.0e15 => {
++                    Ok(Some(value as i64))
++                }
++                _ => invalid(format!("'{key}' must be an integer")),
++            },
++        },
++        Some(_) => invalid(format!("'{key}' must be an integer")),
++    }
++}
++
++fn strings(map: &Map, key: &str) -> CResult<Option<Vec<String>>> {
++    match field(map, key) {
++        None => Ok(None),
++        Some(Value::Array(items)) => {
++            let mut out = Vec::with_capacity(items.len());
++            for item in items {
++                match item {
++                    Value::String(value) => out.push(value.clone()),
++                    _ => return invalid(format!("'{key}' must be an array of strings")),
++                }
++            }
++            Ok(Some(out))
++        }
++        Some(_) => invalid(format!("'{key}' must be an array of strings")),
++    }
++}
++
++fn object<'a>(map: &'a Map, key: &str) -> CResult<Option<&'a Map>> {
++    match field(map, key) {
++        None => Ok(None),
++        Some(Value::Object(value)) => Ok(Some(value)),
++        Some(_) => invalid(format!("'{key}' must be an object")),
++    }
++}
++
++/// A `security` or `transport` layer: the type name alone, or an object
++/// with a `type`. Returned owned so callers read it like any other map.
++fn layer(map: &Map, key: &str) -> CResult<Option<Map>> {
++    match field(map, key) {
++        None => Ok(None),
++        Some(Value::String(kind)) => {
++            let mut out = Map::new();
++            out.insert("type".into(), json!(kind));
++            Ok(Some(out))
++        }
++        Some(Value::Object(value)) => {
++            text(value, "type")?
++                .filter(|kind| !kind.is_empty())
++                .ok_or_else(|| Skip::Invalid(format!("'{key}.type' is required")))?;
++            Ok(Some(value.clone()))
++        }
++        Some(_) => invalid(format!("'{key}' must be a string or an object")),
++    }
++}
++
++fn layer_type(layer: Option<&Map>) -> Option<&str> {
++    layer
++        .and_then(|map| map.get("type"))
++        .and_then(Value::as_str)
++}
++
++fn put(out: &mut Map, key: &str, value: impl Into<Value>) {
++    out.insert(key.into(), value.into());
++}
++
++fn put_text(out: &mut Map, key: &str, value: Option<&str>) {
++    if let Some(value) = value.filter(|value| !value.is_empty()) {
++        put(out, key, value);
++    }
++}
++
++/// The ajson fingerprint names a browser build; this core takes the
++/// family. Absent means the guide's Chrome default, `plain` means none.
++fn fingerprint(sec: &Map) -> CResult<Option<&'static str>> {
++    Ok(match text(sec, "fingerprint")? {
++        None => Some("chrome"),
++        Some("plain") => None,
++        Some(name) => {
++            let family = name.split('_').next().unwrap_or_default();
++            match family {
++                "chrome" => Some("chrome"),
++                "firefox" => Some("firefox"),
++                "safari" => Some("safari"),
++                "edge" => Some("edge"),
++                _ => return invalid(format!("'fingerprint' value '{name}' is not known")),
++            }
++        }
++    })
++}
++
++/// The TLS fields shared by vless, trojan and anytls. `sni_key` is the
++/// Clash spelling: `servername` for vless, `sni` for the others.
++fn apply_tls(out: &mut Map, sec: &Map, sni_key: &str, notes: &mut Vec<String>) -> CResult<()> {
++    put_text(out, sni_key, text(sec, "sni")?);
++    if let Some(alpn) = strings(sec, "alpn")?
++        && !alpn.is_empty()
++    {
++        put(out, "alpn", alpn);
++    }
++    put_text(out, "client-fingerprint", fingerprint(sec)?);
++    if boolean(sec, "insecure")? == Some(true) {
++        put(out, "skip-cert-verify", true);
++    }
++    match field(sec, "ech") {
++        None | Some(Value::Bool(false)) => {}
++        Some(Value::Bool(true)) => {
++            let mut ech = Map::new();
++            put(&mut ech, "enable", true);
++            put_text(&mut ech, "query-server-name", text(sec, "sni")?);
++            put(out, "ech-opts", ech);
++        }
++        Some(Value::String(config)) => {
++            let mut ech = Map::new();
++            put(&mut ech, "enable", true);
++            put(&mut ech, "config", config.as_str());
++            put(out, "ech-opts", ech);
++        }
++        Some(_) => return invalid("'ech' must be a boolean or a string"),
++    }
++    for key in ["minVersion", "maxVersion"] {
++        if let Some(version) = text(sec, key)? {
++            if !matches!(version, "1.0" | "1.1" | "1.2" | "1.3") {
++                return invalid(format!("'{key}' value '{version}' is not known"));
++            }
++            notes.push(format!("{key} has no field in this core and is ignored"));
++        }
++    }
++    Ok(())
++}
++
++struct Head {
++    name: String,
++    server: String,
++    port: i64,
++}
++
++fn head(map: &Map) -> CResult<Head> {
++    let name = req_text(map, "name")?.to_string();
++    let server = req_text(map, "server")?
++        .trim_start_matches('[')
++        .trim_end_matches(']')
++        .to_string();
++    if server.is_empty() {
++        return invalid("'server' is required");
++    }
++    let port = integer(map, "port")?.ok_or_else(|| Skip::Invalid("'port' is required".into()))?;
++    if !(1..=65535).contains(&port) {
++        return invalid("'port' must be between 1 and 65535");
++    }
++    Ok(Head { name, server, port })
++}
++
++fn base(head: &Head, kind: &str) -> Map {
++    let mut out = Map::new();
++    put(&mut out, "name", head.name.as_str());
++    put(&mut out, "type", kind);
++    put(&mut out, "server", head.server.as_str());
++    put(&mut out, "port", head.port);
++    out
++}
++
++fn choice<'a>(map: &'a Map, key: &str, allowed: &[&str], default: &'a str) -> CResult<&'a str> {
++    match text(map, key)? {
++        None => Ok(default),
++        Some(value) if allowed.contains(&value) => Ok(value),
++        Some(value) => invalid(format!("'{key}' value '{value}' is not known")),
++    }
++}
++
++fn nowhere(map: &Map, head: &Head) -> CResult<Map> {
++    let mut out = base(head, "nowhere");
++    put(&mut out, "key", req_text(map, "key")?);
++    put(
++        &mut out,
++        "network",
++        choice(map, "network", &["tcp", "udp"], "tcp")?,
++    );
++    // Morph is pre-shared and never negotiated: the defaults are written
++    // out so the node the UI shows is the node that dials.
++    put(&mut out, "morph", boolean(map, "morph")?.unwrap_or(true));
++    put(
++        &mut out,
++        "grade",
++        choice(map, "grade", &["core", "full"], "core")?,
++    );
++    put(
++        &mut out,
++        "cipher",
++        choice(map, "cipher", &["aes", "chacha"], "aes")?,
++    );
++    put(
++        &mut out,
++        "prelude-policy",
++        choice(map, "morphPrelude", &["fade", "full8", "low7"], "fade")?,
++    );
++    // Not in the guide, whose Nowhere security is fixed; honored when a
++    // subscription carries them, because a self-signed Portal is
++    // unreachable without its pin.
++    put_text(&mut out, "sni", text(map, "sni")?);
++    put_text(&mut out, "pin", text(map, "pin")?);
++    if boolean(map, "insecure")? == Some(true) {
++        put(&mut out, "skip-cert-verify", true);
++    }
++    put(&mut out, "udp", true);
++    Ok(out)
++}
++
++fn vless_transport(
++    map: &Map,
++    out: &mut Map,
++    sni: Option<&str>,
++    notes: &mut Vec<String>,
++) -> CResult<()> {
++    let transport = layer(map, "transport")?;
++    let Some(tr) = transport.as_ref() else {
++        return Ok(());
++    };
++    match layer_type(Some(tr)).unwrap_or_default() {
++        "raw" => Ok(()),
++        "ws" | "httpupgrade" => {
++            let kind = layer_type(Some(tr)).unwrap_or_default();
++            put(out, "network", kind);
++            let mut opts = Map::new();
++            put(&mut opts, "path", text(tr, "path")?.unwrap_or("/"));
++            let mut headers = Map::new();
++            if let Some(given) = object(tr, "headers")? {
++                for (name, value) in given {
++                    match value {
++                        Value::String(value) => {
++                            headers.insert(name.clone(), json!(value));
++                        }
++                        _ => return invalid("'transport.headers' values must be strings"),
++                    }
++                }
++            }
++            if let Some(host) = text(tr, "host")?
++                && !headers.keys().any(|name| name.eq_ignore_ascii_case("host"))
++            {
++                headers.insert("Host".into(), json!(host));
++            }
++            if !headers.is_empty() {
++                put(&mut opts, "headers", headers);
++            }
++            if kind == "ws" {
++                if let Some(early) = integer(tr, "maxEarlyData")? {
++                    if early < 0 {
++                        return invalid("'transport.maxEarlyData' must not be negative");
++                    }
++                    if early > 0 {
++                        put(&mut opts, "max-early-data", early);
++                        put_text(
++                            &mut opts,
++                            "early-data-header-name",
++                            text(tr, "earlyDataHeaderName")?,
++                        );
++                    }
++                }
++                if integer(tr, "heartbeatPeriod")?.is_some_and(|period| period != 0) {
++                    notes.push(
++                        "transport.heartbeatPeriod has no field in this core and is ignored".into(),
++                    );
++                }
++            }
++            put(out, "ws-opts", opts);
++            Ok(())
++        }
++        "grpc" => {
++            put(out, "network", "grpc");
++            let mut opts = Map::new();
++            put_text(&mut opts, "grpc-service-name", text(tr, "serviceName")?);
++            put_text(&mut opts, "grpc-user-agent", text(tr, "userAgent")?);
++            for key in [
++                "authority",
++                "multiMode",
++                "initialWindowsSize",
++                "idleTimeout",
++                "healthCheckTimeout",
++                "permitWithoutStream",
++            ] {
++                if field(tr, key).is_some() {
++                    notes.push(format!(
++                        "transport.{key} has no field in this core and is ignored"
++                    ));
++                }
++            }
++            put(out, "grpc-opts", opts);
++            Ok(())
++        }
++        "xhttp" => {
++            put(out, "network", "xhttp");
++            let mut opts = Map::new();
++            // The guide defaults the host to the security name, then the
++            // server; only the first needs writing, the core does the rest.
++            put_text(&mut opts, "host", text(tr, "host")?.or(sni));
++            put(&mut opts, "path", text(tr, "path")?.unwrap_or("/"));
++            let mode = choice(
++                tr,
++                "mode",
++                &["auto", "stream-one", "stream-up", "packet-up"],
++                "auto",
++            )?;
++            put(&mut opts, "mode", mode);
++            // Every other key is an Xray `extra` key, mapped by the same
++            // table the share-link reader uses.
++            let mut extra = tr.clone();
++            for key in ["type", "host", "path", "mode"] {
++                extra.remove(key);
++            }
++            crate::share_link::apply_xhttp_extra(&extra, &mut opts);
++            put(out, "xhttp-opts", opts);
++            Ok(())
++        }
++        other => invalid(format!("'transport.type' value '{other}' is not known")),
++    }
++}
++
++fn vless(map: &Map, head: &Head, notes: &mut Vec<String>) -> CResult<Map> {
++    let mut out = base(head, "vless");
++    put(&mut out, "uuid", req_text(map, "uuid")?);
++    put_text(&mut out, "flow", text(map, "flow")?);
++    put_text(&mut out, "encryption", text(map, "encryption")?);
++    let security = layer(map, "security")?;
++    let mut sni = None;
++    match layer_type(security.as_ref()) {
++        None | Some("none") => {}
++        Some("tls") => {
++            let sec = security
++                .as_ref()
++                .ok_or_else(|| Skip::Invalid("security".into()))?;
++            put(&mut out, "tls", true);
++            sni = text(sec, "sni")?;
++            apply_tls(&mut out, sec, "servername", notes)?;
++        }
++        Some("reality") => {
++            let sec = security
++                .as_ref()
++                .ok_or_else(|| Skip::Invalid("security".into()))?;
++            put(&mut out, "tls", true);
++            sni = Some(req_text(sec, "sni")?);
++            put_text(&mut out, "servername", sni);
++            put_text(&mut out, "client-fingerprint", fingerprint(sec)?);
++            let mut reality = Map::new();
++            put(&mut reality, "public-key", req_text(sec, "publicKey")?);
++            put_text(&mut reality, "short-id", text(sec, "shortId")?);
++            put(&mut out, "reality-opts", reality);
++        }
++        Some(other) => {
++            return invalid(format!("'security.type' value '{other}' is not known"));
++        }
++    }
++    vless_transport(map, &mut out, sni, notes)?;
++    put(&mut out, "udp", true);
++    Ok(out)
++}
++
++fn rate(map: &Map, key: &str) -> CResult<Option<i64>> {
++    Ok(integer(map, key)?.map(|value| value.clamp(0, 1000)))
++}
++
++fn hysteria(map: &Map, head: &Head, notes: &mut Vec<String>) -> CResult<Map> {
++    let mut out = base(head, "hysteria2");
++    put(&mut out, "password", req_text(map, "password")?);
++    put_text(&mut out, "sni", text(map, "sni")?);
++    if boolean(map, "insecure")? == Some(true) {
++        put(&mut out, "skip-cert-verify", true);
++    }
++    let up = rate(map, "upMbps")?;
++    let down = rate(map, "downMbps")?;
++    let congestion = match text(map, "congestion")? {
++        None => {
++            if up.is_some() || down.is_some() {
++                "brutal"
++            } else {
++                "bbr"
++            }
++        }
++        Some(value @ ("brutal" | "bbr")) => value,
++        Some(value) => {
++            return invalid(format!("'congestion' value '{value}' is not known"));
++        }
++    };
++    // This core runs Brutal exactly when `up` is set, so a bbr node keeps
++    // its rates out of `up` and says so.
++    if congestion == "bbr" {
++        if up.is_some() {
++            notes.push(
++                "congestion bbr: upMbps is not written, as this core runs Brutal when up is set"
++                    .into(),
++            );
++        }
++    } else {
++        put(&mut out, "up", format!("{} Mbps", up.unwrap_or(20)));
++    }
++    if let Some(down) = down {
++        put(&mut out, "down", format!("{down} Mbps"));
++    } else if congestion == "brutal" {
++        put(&mut out, "down", "50 Mbps");
++    }
++    if let Some(obfs) = object(map, "obfs")? {
++        let kind = choice(obfs, "type", &["salamander", "gecko"], "")?;
++        if kind.is_empty() {
++            return invalid("'obfs.type' is required");
++        }
++        put(&mut out, "obfs", kind);
++        put_text(&mut out, "obfs-password", text(obfs, "password")?);
++        if kind == "gecko" {
++            if let Some(min) = integer(obfs, "minPacketSize")? {
++                put(&mut out, "obfs-min-packet-size", min);
++            }
++            if let Some(max) = integer(obfs, "maxPacketSize")? {
++                put(&mut out, "obfs-max-packet-size", max);
++            }
++        }
++    }
++    Ok(out)
++}
++
++/// Trojan and AnyTLS always dial TLS in this core, so a `none` security
++/// layer is a node it does not run, not a node with TLS added.
++fn tls_only(map: &Map, head: &Head, kind: &str, notes: &mut Vec<String>) -> CResult<Map> {
++    let mut out = base(head, kind);
++    put(&mut out, "password", req_text(map, "password")?);
++    let security = layer(map, "security")?;
++    match layer_type(security.as_ref()) {
++        // The default layer is TLS with the guide's Chrome fingerprint.
++        None => put(&mut out, "client-fingerprint", "chrome"),
++        Some("tls") => {
++            let sec = security
++                .as_ref()
++                .ok_or_else(|| Skip::Invalid("security".into()))?;
++            apply_tls(&mut out, sec, "sni", notes)?;
++        }
++        Some("none") => {
++            return unsupported(format!(
++                "proxy type '{kind}' with security 'none' is not supported by this core"
++            ));
++        }
++        Some(other) => {
++            return invalid(format!("'security.type' value '{other}' is not known"));
++        }
++    }
++    put(&mut out, "udp", true);
++    Ok(out)
++}
++
++fn anytls(map: &Map, head: &Head, notes: &mut Vec<String>) -> CResult<Map> {
++    let mut out = tls_only(map, head, "anytls", notes)?;
++    for (from, to) in [
++        ("idleCheckInterval", "idle-session-check-interval"),
++        ("idleTimeout", "idle-session-timeout"),
++        ("minIdleSession", "min-idle-session"),
++    ] {
++        if let Some(value) = integer(map, from)? {
++            if value < 0 {
++                return invalid(format!("'{from}' must not be negative"));
++            }
++            put(&mut out, to, value);
++        }
++    }
++    Ok(out)
++}
++
++fn shadowsocks(map: &Map, head: &Head) -> CResult<Map> {
++    let method = choice(
++        map,
++        "method",
++        &[
++            "aes-128-gcm",
++            "aes-256-gcm",
++            "chacha20-ietf-poly1305",
++            "2022-blake3-aes-128-gcm",
++            "2022-blake3-aes-256-gcm",
++            "2022-blake3-chacha20-poly1305",
++            "none",
++        ],
++        "",
++    )?;
++    if method.is_empty() {
++        return invalid("'method' is required");
++    }
++    let mut out = base(head, "ss");
++    put(&mut out, "cipher", method);
++    put(
++        &mut out,
++        "password",
++        text(map, "password")?.unwrap_or_default(),
++    );
++    put(&mut out, "udp", true);
++    Ok(out)
++}
++
++fn socks5(map: &Map, head: &Head) -> CResult<Map> {
++    let mut out = base(head, "socks5");
++    put_text(&mut out, "username", text(map, "username")?);
++    put_text(&mut out, "password", text(map, "password")?);
++    put(&mut out, "udp", true);
++    Ok(out)
++}
++
++/// RFC is an HTTP CONNECT proxy; the Clash spelling is `http` with `tls`.
++fn rfc(map: &Map, head: &Head, notes: &mut Vec<String>) -> CResult<Map> {
++    let mut out = base(head, "http");
++    if let Some(username) = text(map, "username")? {
++        if username.contains(':') {
++            return invalid("'username' must not contain ':'");
++        }
++        put_text(&mut out, "username", Some(username));
++    }
++    put_text(&mut out, "password", text(map, "password")?);
++    let security = layer(map, "security")?;
++    match layer_type(security.as_ref()) {
++        None => put(&mut out, "tls", true),
++        Some("none") => {}
++        Some("tls") => {
++            let sec = security
++                .as_ref()
++                .ok_or_else(|| Skip::Invalid("security".into()))?;
++            put(&mut out, "tls", true);
++            put_text(&mut out, "sni", text(sec, "sni")?);
++            if boolean(sec, "insecure")? == Some(true) {
++                put(&mut out, "skip-cert-verify", true);
++            }
++            // Plain TLS in this core takes no ALPN or fingerprint; the
++            // guide's h2/http/1.1 offer is not one it can make.
++            for key in ["alpn", "fingerprint", "ech", "minVersion", "maxVersion"] {
++                if field(sec, key).is_some() {
++                    notes.push(format!(
++                        "security.{key} has no field on an http node in this core and is ignored"
++                    ));
++                }
++            }
++        }
++        Some(other) => {
++            return invalid(format!("'security.type' value '{other}' is not known"));
++        }
++    }
++    Ok(out)
++}
++
++pub(super) fn structured(map: &Map) -> CResult<Converted> {
++    let protocol = req_text(map, "protocol")?;
++    let mut notes = Vec::new();
++    let converted = match protocol {
++        "direct" => {
++            req_text(map, "name")?;
++            return unsupported(
++                "direct proxies in an ajson subscription are skipped; use the built-in DIRECT",
++            );
++        }
++        "sudoku" => {
++            // Kept as a node map so the profile load quarantines it with
++            // the same structured warning as any unsupported type.
++            let head = head(map)?;
++            req_text(map, "key")?;
++            base(&head, "sudoku")
++        }
++        "nowhere" => nowhere(map, &head(map)?)?,
++        "vless" => vless(map, &head(map)?, &mut notes)?,
++        "hysteria" => hysteria(map, &head(map)?, &mut notes)?,
++        "trojan" => tls_only(map, &head(map)?, "trojan", &mut notes)?,
++        "anytls" => anytls(map, &head(map)?, &mut notes)?,
++        "shadowsocks" => shadowsocks(map, &head(map)?)?,
++        "socks5" => socks5(map, &head(map)?)?,
++        "rfc" => rfc(map, &head(map)?, &mut notes)?,
++        other => return invalid(format!("'protocol' value '{other}' is not known")),
++    };
++    Ok(Converted {
++        map: converted,
++        notes,
++    })
++}
+diff --git a/crates/config/src/ajson/json5.rs b/crates/config/src/ajson/json5.rs
+new file mode 100644
+index 0000000..5a5d53f
+--- /dev/null
++++ b/crates/config/src/ajson/json5.rs
+@@ -0,0 +1,538 @@
++//! A JSON5 reader for ajson documents: comments, trailing commas, unquoted
++//! keys and single-quoted strings, producing the same `serde_json::Value`
++//! tree the YAML reader produces. No new dependency: the workspace has no
++//! JSON5 crate, and a subscription body is the only JSON5 this core reads.
++//!
++//! `Infinity` and `NaN` are refused: `serde_json::Value` cannot hold them,
++//! and every ajson field that takes a number takes a finite one.
++
++use serde_json::{Number, Value};
++
++use crate::Map;
++
++use crate::error::{ConfigError, Result};
++
++pub(super) fn parse(text: &str) -> Result<Value> {
++    let mut parser = Parser {
++        bytes: text.as_bytes(),
++        text,
++        at: 0,
++    };
++    parser.skip_space()?;
++    let value = parser.value(0)?;
++    parser.skip_space()?;
++    if parser.at != parser.bytes.len() {
++        return Err(parser.error("trailing characters after the document"));
++    }
++    Ok(value)
++}
++
++/// Whether the first object at the top level carries `key`, read without
++/// parsing the whole document: a body that opens an ajson document is
++/// claimed by ajson even when a later syntax error fails it, so the error
++/// names ajson rather than YAML. A Clash flow mapping has no `anywhere`
++/// key and is left to the YAML reader.
++pub(super) fn has_top_level_key(text: &str, key: &str) -> bool {
++    let mut parser = Parser {
++        bytes: text.as_bytes(),
++        text,
++        at: 0,
++    };
++    parser.scan_top_level_key(key).unwrap_or(false)
++}
++
++struct Parser<'a> {
++    bytes: &'a [u8],
++    text: &'a str,
++    at: usize,
++}
++
++impl Parser<'_> {
++    fn error(&self, what: &str) -> ConfigError {
++        ConfigError::new(format!("AJSON: {what} at offset {}", self.at))
++    }
++
++    fn rest(&self) -> &str {
++        self.text.get(self.at..).unwrap_or("")
++    }
++
++    fn slice(&self, from: usize, to: usize) -> &str {
++        self.text.get(from..to).unwrap_or("")
++    }
++
++    fn peek(&self) -> Option<u8> {
++        self.bytes.get(self.at).copied()
++    }
++
++    fn bump(&mut self) -> Option<u8> {
++        let byte = self.peek()?;
++        self.at += 1;
++        Some(byte)
++    }
++
++    fn expect(&mut self, byte: u8) -> Result<()> {
++        if self.bump() == Some(byte) {
++            Ok(())
++        } else {
++            Err(self.error(&format!("expected '{}'", byte as char)))
++        }
++    }
++
++    /// Whitespace, a byte-order mark and both comment forms.
++    fn skip_space(&mut self) -> Result<()> {
++        loop {
++            match self.peek() {
++                Some(b'/') if self.bytes.get(self.at + 1) == Some(&b'/') => {
++                    while let Some(byte) = self.peek() {
++                        if byte == b'\n' {
++                            break;
++                        }
++                        self.at += 1;
++                    }
++                }
++                Some(b'/') if self.bytes.get(self.at + 1) == Some(&b'*') => {
++                    self.at += 2;
++                    loop {
++                        match self.bump() {
++                            None => return Err(self.error("unterminated comment")),
++                            Some(b'*') if self.peek() == Some(b'/') => {
++                                self.at += 1;
++                                break;
++                            }
++                            Some(_) => {}
++                        }
++                    }
++                }
++                Some(_) => {
++                    let rest = self.rest();
++                    let mut chars = rest.chars();
++                    match chars.next() {
++                        Some(ch) if ch.is_whitespace() || ch == '\u{feff}' => {
++                            self.at += ch.len_utf8();
++                        }
++                        _ => return Ok(()),
++                    }
++                }
++                None => return Ok(()),
++            }
++        }
++    }
++
++    fn value(&mut self, depth: usize) -> Result<Value> {
++        if depth > 128 {
++            return Err(self.error("document nested too deeply"));
++        }
++        match self.peek() {
++            Some(b'{') => self.object(depth),
++            Some(b'[') => self.array(depth),
++            Some(b'"' | b'\'') => Ok(Value::String(self.string()?)),
++            Some(_) => self.literal(),
++            None => Err(self.error("unexpected end of document")),
++        }
++    }
++
++    fn object(&mut self, depth: usize) -> Result<Value> {
++        self.expect(b'{')?;
++        let mut map = Map::new();
++        loop {
++            self.skip_space()?;
++            match self.peek() {
++                Some(b'}') => {
++                    self.at += 1;
++                    return Ok(Value::Object(map));
++                }
++                None => return Err(self.error("unterminated object")),
++                _ => {}
++            }
++            let key = match self.peek() {
++                Some(b'"' | b'\'') => self.string()?,
++                _ => self.identifier()?,
++            };
++            self.skip_space()?;
++            self.expect(b':')?;
++            self.skip_space()?;
++            let value = self.value(depth + 1)?;
++            map.insert(key, value);
++            self.skip_space()?;
++            match self.bump() {
++                Some(b',') => {}
++                Some(b'}') => return Ok(Value::Object(map)),
++                _ => return Err(self.error("expected ',' or '}' in object")),
++            }
++        }
++    }
++
++    fn array(&mut self, depth: usize) -> Result<Value> {
++        self.expect(b'[')?;
++        let mut items = Vec::new();
++        loop {
++            self.skip_space()?;
++            match self.peek() {
++                Some(b']') => {
++                    self.at += 1;
++                    return Ok(Value::Array(items));
++                }
++                None => return Err(self.error("unterminated array")),
++                _ => {}
++            }
++            items.push(self.value(depth + 1)?);
++            self.skip_space()?;
++            match self.bump() {
++                Some(b',') => {}
++                Some(b']') => return Ok(Value::Array(items)),
++                _ => return Err(self.error("expected ',' or ']' in array")),
++            }
++        }
++    }
++
++    fn string(&mut self) -> Result<String> {
++        let quote = self
++            .bump()
++            .ok_or_else(|| self.error("unterminated string"))?;
++        let mut out = String::new();
++        loop {
++            let Some(byte) = self.bump() else {
++                return Err(self.error("unterminated string"));
++            };
++            match byte {
++                _ if byte == quote => return Ok(out),
++                b'\\' => self.escape(&mut out)?,
++                b'\n' | b'\r' => return Err(self.error("line break in string")),
++                _ => {
++                    // Re-read the whole character; `byte` was its first byte.
++                    self.at -= 1;
++                    let ch = self
++                        .rest()
++                        .chars()
++                        .next()
++                        .ok_or_else(|| self.error("unterminated string"))?;
++                    out.push(ch);
++                    self.at += ch.len_utf8();
++                }
++            }
++        }
++    }
++
++    fn escape(&mut self, out: &mut String) -> Result<()> {
++        let Some(byte) = self.bump() else {
++            return Err(self.error("unterminated escape"));
++        };
++        match byte {
++            b'\n' => Ok(()),
++            b'\r' => {
++                if self.peek() == Some(b'\n') {
++                    self.at += 1;
++                }
++                Ok(())
++            }
++            b'b' => {
++                out.push('\u{8}');
++                Ok(())
++            }
++            b'f' => {
++                out.push('\u{c}');
++                Ok(())
++            }
++            b'n' => {
++                out.push('\n');
++                Ok(())
++            }
++            b'r' => {
++                out.push('\r');
++                Ok(())
++            }
++            b't' => {
++                out.push('\t');
++                Ok(())
++            }
++            b'v' => {
++                out.push('\u{b}');
++                Ok(())
++            }
++            b'0' => {
++                if self.peek().is_some_and(|next| next.is_ascii_digit()) {
++                    return Err(self.error("'\\0' followed by a digit"));
++                }
++                {
++                    out.push('\0');
++                    Ok(())
++                }
++            }
++            b'x' => {
++                let code = self.hex(2)?;
++                let ch = char::from_u32(code).ok_or_else(|| self.error("bad '\\x' escape"))?;
++                {
++                    out.push(ch);
++                    Ok(())
++                }
++            }
++            b'u' => {
++                let code = self.hex(4)?;
++                if (0xd800..0xdc00).contains(&code)
++                    && self.bytes.get(self.at) == Some(&b'\\')
++                    && self.bytes.get(self.at + 1) == Some(&b'u')
++                {
++                    let save = self.at;
++                    self.at += 2;
++                    if let Ok(low) = self.hex(4)
++                        && (0xdc00..0xe000).contains(&low)
++                    {
++                        let joined = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
++                        if let Some(ch) = char::from_u32(joined) {
++                            out.push(ch);
++                            return Ok(());
++                        }
++                    }
++                    self.at = save;
++                }
++                // A lone surrogate has no Unicode scalar; JSON5 inherits
++                // JavaScript's, `String` cannot, so it reads as U+FFFD.
++                out.push(char::from_u32(code).unwrap_or('\u{fffd}'));
++                Ok(())
++            }
++            _ => {
++                self.at -= 1;
++                let ch = self
++                    .rest()
++                    .chars()
++                    .next()
++                    .ok_or_else(|| self.error("unterminated escape"))?;
++                out.push(ch);
++                self.at += ch.len_utf8();
++                Ok(())
++            }
++        }
++    }
++
++    fn hex(&mut self, digits: usize) -> Result<u32> {
++        let mut value = 0u32;
++        for _ in 0..digits {
++            let digit = self
++                .bump()
++                .and_then(|byte| (byte as char).to_digit(16))
++                .ok_or_else(|| self.error("bad hexadecimal escape"))?;
++            value = value * 16 + digit;
++        }
++        Ok(value)
++    }
++
++    fn identifier(&mut self) -> Result<String> {
++        let mut out = String::new();
++        loop {
++            if self.peek() == Some(b'\\') && self.bytes.get(self.at + 1) == Some(&b'u') {
++                self.at += 2;
++                let code = self.hex(4)?;
++                let ch = char::from_u32(code).ok_or_else(|| self.error("bad '\\u' escape"))?;
++                if !identifier_char(ch, out.is_empty()) {
++                    return Err(self.error("bad identifier"));
++                }
++                out.push(ch);
++                continue;
++            }
++            let Some(ch) = self.rest().chars().next() else {
++                break;
++            };
++            if !identifier_char(ch, out.is_empty()) {
++                break;
++            }
++            out.push(ch);
++            self.at += ch.len_utf8();
++        }
++        if out.is_empty() {
++            Err(self.error("expected a key"))
++        } else {
++            Ok(out)
++        }
++    }
++
++    fn literal(&mut self) -> Result<Value> {
++        let rest = self.rest();
++        for (word, value) in [
++            ("true", Value::Bool(true)),
++            ("false", Value::Bool(false)),
++            ("null", Value::Null),
++        ] {
++            if let Some(tail) = rest.strip_prefix(word)
++                && !tail
++                    .chars()
++                    .next()
++                    .is_some_and(|ch| identifier_char(ch, false))
++            {
++                self.at += word.len();
++                return Ok(value);
++            }
++        }
++        self.number()
++    }
++
++    fn number(&mut self) -> Result<Value> {
++        let start = self.at;
++        let negative = match self.peek() {
++            Some(b'-') => {
++                self.at += 1;
++                true
++            }
++            Some(b'+') => {
++                self.at += 1;
++                false
++            }
++            _ => false,
++        };
++        let rest = self.rest();
++        if rest.starts_with("Infinity") || rest.starts_with("NaN") {
++            return Err(self.error("Infinity and NaN are not ajson numbers"));
++        }
++        if rest.starts_with("0x") || rest.starts_with("0X") {
++            self.at += 2;
++            let digits_start = self.at;
++            while self.peek().is_some_and(|byte| byte.is_ascii_hexdigit()) {
++                self.at += 1;
++            }
++            if self.at == digits_start {
++                return Err(self.error("bad hexadecimal number"));
++            }
++            let magnitude = u64::from_str_radix(self.slice(digits_start, self.at), 16)
++                .map_err(|_| self.error("number out of range"))?;
++            return Ok(Value::Number(signed(magnitude, negative)));
++        }
++        let mut seen_digit = false;
++        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
++            seen_digit = true;
++            self.at += 1;
++        }
++        let mut fractional = false;
++        if self.peek() == Some(b'.') {
++            fractional = true;
++            self.at += 1;
++            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
++                seen_digit = true;
++                self.at += 1;
++            }
++        }
++        if !seen_digit {
++            return Err(self.error("expected a value"));
++        }
++        if matches!(self.peek(), Some(b'e' | b'E')) {
++            fractional = true;
++            self.at += 1;
++            if matches!(self.peek(), Some(b'+' | b'-')) {
++                self.at += 1;
++            }
++            let digits_start = self.at;
++            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
++                self.at += 1;
++            }
++            if self.at == digits_start {
++                return Err(self.error("bad exponent"));
++            }
++        }
++        let text = self.slice(start, self.at);
++        if !fractional {
++            if let Ok(integer) = text.parse::<i64>() {
++                return Ok(Value::Number(integer.into()));
++            }
++            if let Ok(integer) = text.parse::<u64>() {
++                return Ok(Value::Number(integer.into()));
++            }
++        }
++        let float: f64 = text.parse().map_err(|_| self.error("bad number"))?;
++        Number::from_f64(float)
++            .map(Value::Number)
++            .ok_or_else(|| self.error("number out of range"))
++    }
++
++    fn scan_top_level_key(&mut self, key: &str) -> Result<bool> {
++        self.skip_space()?;
++        if self.bump() != Some(b'{') {
++            return Ok(false);
++        }
++        loop {
++            self.skip_space()?;
++            match self.peek() {
++                Some(b'}') | None => return Ok(false),
++                Some(b',') => {
++                    self.at += 1;
++                    continue;
++                }
++                _ => {}
++            }
++            let found = match self.peek() {
++                Some(b'"' | b'\'') => self.string()?,
++                _ => self.identifier()?,
++            };
++            if found == key {
++                return Ok(true);
++            }
++            self.skip_space()?;
++            self.expect(b':')?;
++            self.skip_value()?;
++        }
++    }
++
++    /// Skip one value by bracket counting, string- and comment-aware, so
++    /// the sniff does not need the value to be well-formed past its shape.
++    fn skip_value(&mut self) -> Result<()> {
++        self.skip_space()?;
++        match self.peek() {
++            Some(b'"' | b'\'') => {
++                self.string()?;
++            }
++            Some(b'{' | b'[') => {
++                let mut depth = 0usize;
++                loop {
++                    match self.peek() {
++                        None => return Err(self.error("unterminated value")),
++                        Some(b'"' | b'\'') => {
++                            self.string()?;
++                        }
++                        Some(b'/') => self.skip_space()?,
++                        Some(b'{' | b'[') => {
++                            depth += 1;
++                            self.at += 1;
++                        }
++                        Some(b'}' | b']') => {
++                            depth -= 1;
++                            self.at += 1;
++                            if depth == 0 {
++                                break;
++                            }
++                        }
++                        Some(_) => self.at += 1,
++                    }
++                }
++            }
++            Some(_) => {
++                while let Some(byte) = self.peek() {
++                    if byte == b',' || byte == b'}' {
++                        break;
++                    }
++                    if byte == b'/' {
++                        break;
++                    }
++                    self.at += 1;
++                }
++            }
++            None => return Err(self.error("unexpected end of document")),
++        }
++        Ok(())
++    }
++}
++
++fn signed(magnitude: u64, negative: bool) -> Number {
++    if negative {
++        if magnitude <= i64::MAX as u64 + 1 {
++            Number::from((-(magnitude as i128)) as i64)
++        } else {
++            Number::from_f64(-(magnitude as f64)).unwrap_or_else(|| Number::from(0))
++        }
++    } else {
++        Number::from(magnitude)
++    }
++}
++
++fn identifier_char(ch: char, first: bool) -> bool {
++    ch == '$'
++        || ch == '_'
++        || ch.is_alphabetic()
++        || (!first && (ch.is_alphanumeric() || ch == '\u{200c}' || ch == '\u{200d}'))
++}
+diff --git a/crates/config/src/ajson/link.rs b/crates/config/src/ajson/link.rs
+new file mode 100644
+index 0000000..c3f728e
+--- /dev/null
++++ b/crates/config/src/ajson/link.rs
+@@ -0,0 +1,261 @@
++//! The share-link form of an ajson proxy. Schemes the share-link reader
++//! already knows go through it, so a link in a subscription and the same
++//! link in a link list read alike; `nowhere://`, `rfc://`, `sudoku://`
++//! and `direct://` are ajson's own and are read here, the first two by
++//! building the structured proxy and converting that.
++
++use serde_json::{Value, json};
++
++use crate::Map;
++
++use super::convert::{CResult, Converted, Skip, structured};
++
++fn invalid<T>(reason: impl Into<String>) -> CResult<T> {
++    Err(Skip::Invalid(reason.into()))
++}
++
++fn unsupported<T>(reason: impl Into<String>) -> CResult<T> {
++    Err(Skip::Unsupported(reason.into()))
++}
++
++pub(super) fn percent_decode(text: &str) -> Option<String> {
++    let bytes = text.as_bytes();
++    let mut out = Vec::with_capacity(bytes.len());
++    let mut at = 0;
++    while at < bytes.len() {
++        match bytes.get(at) {
++            Some(b'%') => {
++                let hi = char::from(*bytes.get(at + 1)?).to_digit(16)?;
++                let lo = char::from(*bytes.get(at + 2)?).to_digit(16)?;
++                out.push((hi * 16 + lo) as u8);
++                at += 3;
++            }
++            Some(byte) => {
++                out.push(*byte);
++                at += 1;
++            }
++            None => break,
++        }
++    }
++    String::from_utf8(out).ok()
++}
++
++struct Link {
++    scheme: String,
++    user: String,
++    password: Option<String>,
++    host: String,
++    port: Option<i64>,
++    query: Vec<(String, String)>,
++    name: String,
++}
++
++impl Link {
++    fn get(&self, keys: &[&str]) -> Option<&str> {
++        self.query
++            .iter()
++            .find(|(key, _)| keys.contains(&key.as_str()))
++            .map(|(_, value)| value.as_str())
++            .filter(|value| !value.is_empty())
++    }
++
++    fn label(&self) -> String {
++        if self.name.is_empty() {
++            self.host.clone()
++        } else {
++            self.name.clone()
++        }
++    }
++}
++
++fn parse_link(text: &str) -> Option<Link> {
++    let (scheme, rest) = text.trim().split_once("://")?;
++    let scheme = scheme.to_ascii_lowercase();
++    let (rest, fragment) = match rest.split_once('#') {
++        Some((rest, fragment)) => (rest, fragment),
++        None => (rest, ""),
++    };
++    let name = percent_decode(fragment).unwrap_or_else(|| fragment.to_string());
++    let (authority, query_text) = match rest.split_once('?') {
++        Some((authority, query)) => (authority, query),
++        None => (rest, ""),
++    };
++    let authority = authority.split('/').next().unwrap_or_default();
++    let (userinfo, hostport) = match authority.rsplit_once('@') {
++        Some((userinfo, hostport)) => (userinfo, hostport),
++        None => ("", authority),
++    };
++    let (user, password) = match userinfo.split_once(':') {
++        Some((user, password)) => (percent_decode(user)?, Some(percent_decode(password)?)),
++        None => (percent_decode(userinfo)?, None),
++    };
++    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
++        let (host, tail) = stripped.split_once(']')?;
++        (host.to_string(), tail.strip_prefix(':'))
++    } else {
++        match hostport.rsplit_once(':') {
++            Some((host, port)) => (host.to_string(), Some(port)),
++            None => (hostport.to_string(), None),
++        }
++    };
++    let port = match port {
++        Some(port) => Some(port.parse::<i64>().ok()?),
++        None => None,
++    };
++    let mut query = Vec::new();
++    for pair in query_text.split('&').filter(|pair| !pair.is_empty()) {
++        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
++        query.push((
++            percent_decode(key).unwrap_or_else(|| key.to_string()),
++            percent_decode(value).unwrap_or_else(|| value.to_string()),
++        ));
++    }
++    Some(Link {
++        scheme,
++        user,
++        password,
++        host,
++        port,
++        query,
++        name,
++    })
++}
++
++fn truthy(value: Option<&str>) -> Option<bool> {
++    match value.map(str::to_ascii_lowercase).as_deref() {
++        Some("1" | "true" | "yes") => Some(true),
++        Some("0" | "false" | "no") => Some(false),
++        _ => None,
++    }
++}
++
++fn structured_link(link: &Link, protocol: &str) -> CResult<Map> {
++    let mut map = Map::new();
++    map.insert("name".into(), json!(link.label()));
++    map.insert("protocol".into(), json!(protocol));
++    map.insert("server".into(), json!(link.host));
++    match link.port {
++        Some(port) => {
++            map.insert("port".into(), json!(port));
++        }
++        None => return invalid("share link has no port"),
++    }
++    Ok(map)
++}
++
++fn nowhere_link(link: &Link) -> CResult<Converted> {
++    let mut map = structured_link(link, "nowhere")?;
++    let key = if link.user.is_empty() {
++        link.get(&["key"]).unwrap_or_default()
++    } else {
++        &link.user
++    };
++    map.insert("key".into(), json!(key));
++    if let Some(network) = link.get(&["net", "network"]) {
++        map.insert("network".into(), json!(network.to_ascii_lowercase()));
++    }
++    if let Some(morph) = link.get(&["morph"]) {
++        match truthy(Some(morph)) {
++            Some(value) => {
++                map.insert("morph".into(), json!(value));
++            }
++            None => return invalid("'morph' in a nowhere link must be 0 or 1"),
++        }
++    }
++    for (keys, field) in [
++        (&["grade"][..], "grade"),
++        (&["cipher"][..], "cipher"),
++        (
++            &["morphPrelude", "prelude-policy", "preludePolicy", "prelude"][..],
++            "morphPrelude",
++        ),
++        (&["sni"][..], "sni"),
++        (&["pin"][..], "pin"),
++    ] {
++        if let Some(value) = link.get(keys).filter(|value| *value != "none") {
++            map.insert(field.into(), json!(value));
++        }
++    }
++    if let Some(insecure) = truthy(link.get(&["insecure", "allowInsecure"])) {
++        map.insert("insecure".into(), json!(insecure));
++    }
++    structured(&map)
++}
++
++fn rfc_link(link: &Link) -> CResult<Converted> {
++    let mut map = structured_link(link, "rfc")?;
++    if !link.user.is_empty() {
++        map.insert("username".into(), json!(link.user));
++    }
++    if let Some(password) = &link.password {
++        map.insert("password".into(), json!(password));
++    }
++    let mut security = Map::new();
++    let kind = link
++        .get(&["security"])
++        .unwrap_or("tls")
++        .to_ascii_lowercase();
++    security.insert("type".into(), json!(kind));
++    if let Some(sni) = link.get(&["sni", "peer", "servername"]) {
++        security.insert("sni".into(), json!(sni));
++    }
++    if let Some(insecure) = truthy(link.get(&["insecure", "allowInsecure"])) {
++        security.insert("insecure".into(), json!(insecure));
++    }
++    map.insert("security".into(), Value::Object(security));
++    structured(&map)
++}
++
++/// A name to report a skipped link under, without reading credentials
++/// out of it: the fragment, or the scheme.
++pub(super) fn link_label(text: &str) -> String {
++    match parse_link(text) {
++        Some(link) if !link.name.is_empty() => link.name,
++        Some(link) => format!("{} link", link.scheme),
++        None => "share link".to_string(),
++    }
++}
++
++pub(super) fn share_link(text: &str) -> CResult<Converted> {
++    let Some(link) = parse_link(text) else {
++        return invalid("not a share link this core can read");
++    };
++    match link.scheme.as_str() {
++        "sudoku" => unsupported("proxy type 'sudoku' is not supported by this core"),
++        "direct" => unsupported(
++            "direct proxies in an ajson subscription are skipped; use the built-in DIRECT",
++        ),
++        "nowhere" => nowhere_link(&link),
++        "rfc" => rfc_link(&link),
++        "vless" | "hysteria2" | "hy2" | "trojan" | "anytls" | "ss" | "socks5" | "socks" => {
++            let mut maps = crate::share_link::decode_link(text.trim());
++            if maps.len() != 1 {
++                return invalid("share link could not be read");
++            }
++            let mut map = maps.remove(0);
++            // The link reader writes a username AnyTLS does not take.
++            if link.scheme == "anytls" {
++                map.remove("username");
++            }
++            let named = map
++                .get("name")
++                .and_then(Value::as_str)
++                .is_some_and(|name| !name.is_empty());
++            if !named {
++                let server = map
++                    .get("server")
++                    .and_then(Value::as_str)
++                    .unwrap_or_default()
++                    .to_string();
++                map.insert("name".into(), json!(server));
++            }
++            Ok(Converted {
++                map,
++                notes: Vec::new(),
++            })
++        }
++        other => invalid(format!(
++            "share link scheme '{other}' is not an ajson scheme"
++        )),
++    }
++}
+diff --git a/crates/config/src/ajson/mod.rs b/crates/config/src/ajson/mod.rs
+new file mode 100644
+index 0000000..281f58d
+--- /dev/null
++++ b/crates/config/src/ajson/mod.rs
+@@ -0,0 +1,526 @@
++//! Anywhere's ajson subscription format, read into the same
++//! [`RawConfig`] a Clash YAML profile produces: the proxies as
++//! Clash-shaped maps, one select group over them and a `MATCH` rule, so
++//! the profile load quarantines unsupported nodes and reports warnings
++//! exactly as it does for YAML. The module is self-contained on purpose:
++//! where a subscription body is claimed (profile load, a proxy provider,
++//! the host) can move without the parser moving.
++//!
++//! A proxy this core does not run (sudoku) stays in the list and is
++//! quarantined by the load; a `direct` proxy is skipped here with the
++//! same structured warning, as the built-in `DIRECT` already covers it.
++//! An invalid proxy is skipped with an info notice, and a document with
++//! no usable proxy at all fails rather than routing direct.
++
++mod convert;
++mod json5;
++mod link;
++
++use std::collections::{HashMap, HashSet};
++
++use serde_json::{Value, json};
++
++use crate::Map;
++
++use crate::builtin::is_builtin;
++use crate::error::{ConfigError, Result};
++use crate::proxy::{Capabilities, ProxyParse, parse_proxy};
++use crate::raw::RawConfig;
++use crate::report::{Cause, Kind, LoadReport, Notice, SubjectKind};
++use convert::{Converted, Skip};
++
++/// The group a subscription with no groups of its own gets.
++const SELECT_GROUP: &str = "节点选择";
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct AjsonUsage {
++    pub upload: Option<i64>,
++    pub download: Option<i64>,
++    pub total: Option<i64>,
++    pub expire: Option<i64>,
++}
++
++#[derive(Clone, Debug)]
++pub struct AjsonSubscription {
++    /// The document's `name`, when it carries a usable one.
++    pub name: Option<String>,
++    pub usage: Option<AjsonUsage>,
++    /// Proxies, the select group and the `MATCH` rule, with the skipped
++    /// and renamed proxies already reported in `raw.report`.
++    pub raw: RawConfig,
++}
++
++/// Whether `text` is an ajson document: an object at the top level
++/// carrying the `anywhere` version key, after whitespace, a byte-order
++/// mark and JSON5 comments. Clash YAML, a flow mapping without the key,
++/// a link list and base64 are all left to their own readers. A document
++/// claimed here but malformed fails in [`parse_ajson`] with an `AJSON:`
++/// error instead of falling through to YAML.
++pub fn is_ajson(text: &str) -> bool {
++    json5::has_top_level_key(text, "anywhere")
++}
++
++fn document_error(reason: impl Into<String>) -> ConfigError {
++    ConfigError::new(format!("AJSON: {}", reason.into()))
++}
++
++fn usage(doc: &Map) -> Option<AjsonUsage> {
++    let usage = doc.get("usage")?.as_object()?;
++    let field = |key: &str| {
++        usage
++            .get(key)
++            .and_then(Value::as_i64)
++            .filter(|value| *value >= 0)
++    };
++    Some(AjsonUsage {
++        upload: field("upload"),
++        download: field("download"),
++        total: field("total"),
++        expire: field("expire"),
++    })
++}
++
++/// Template merge: objects merge recursively, anything else replaces,
++/// and `null` is the same as leaving the key out on either side.
++fn merge(base: &Map, over: &Map) -> Map {
++    let mut out: Map = base
++        .iter()
++        .filter(|(_, value)| !value.is_null())
++        .map(|(key, value)| (key.clone(), value.clone()))
++        .collect();
++    for (key, value) in over {
++        if value.is_null() {
++            continue;
++        }
++        match (out.get(key), value) {
++            (Some(Value::Object(base)), Value::Object(over)) => {
++                out.insert(key.clone(), Value::Object(merge(base, over)));
++            }
++            _ => {
++                out.insert(key.clone(), value.clone());
++            }
++        }
++    }
++    out
++}
++
++struct Entry {
++    id: Option<String>,
++    label: String,
++    converted: Result<Converted, Skip>,
++}
++
++fn typed_id(map: &Map) -> Result<Option<String>, Skip> {
++    match map.get("id").filter(|value| !value.is_null()) {
++        None => Ok(None),
++        Some(Value::String(id)) if !id.is_empty() => Ok(Some(id.clone())),
++        Some(_) => Err(Skip::Invalid("'id' must be a non-empty string".into())),
++    }
++}
++
++fn entry_label(map: &Map, index: usize) -> String {
++    map.get("name")
++        .and_then(Value::as_str)
++        .filter(|name| !name.is_empty())
++        .map(str::to_string)
++        .unwrap_or_else(|| format!("proxy {index}"))
++}
++
++fn resolve(entry: &Value, index: usize, templates: &Map) -> Entry {
++    match entry {
++        Value::String(text) => Entry {
++            id: None,
++            label: link::link_label(text),
++            converted: link::share_link(text),
++        },
++        Value::Object(map) => resolve_object(map, index, templates),
++        _ => Entry {
++            id: None,
++            label: format!("proxy {index}"),
++            converted: Err(Skip::Invalid(
++                "a proxy is an object or a share link string".into(),
++            )),
++        },
++    }
++}
++
++fn resolve_object(map: &Map, index: usize, templates: &Map) -> Entry {
++    let label = entry_label(map, index);
++    let id = match typed_id(map) {
++        Ok(id) => id,
++        Err(skip) => {
++            return Entry {
++                id: None,
++                label,
++                converted: Err(skip),
++            };
++        }
++    };
++    if let Some(link) = map.get("link").filter(|value| !value.is_null()) {
++        let converted = match link.as_str() {
++            Some(text) => link::share_link(text).and_then(|mut converted| {
++                match map.get("name").filter(|value| !value.is_null()) {
++                    None => Ok(converted),
++                    Some(Value::String(name)) if !name.is_empty() => {
++                        converted.map.insert("name".into(), json!(name));
++                        Ok(converted)
++                    }
++                    Some(_) => Err(Skip::Invalid("'name' must be a non-empty string".into())),
++                }
++            }),
++            None => Err(Skip::Invalid("'link' must be a string".into())),
++        };
++        return Entry {
++            id,
++            label,
++            converted,
++        };
++    }
++    let merged = match map.get("use").filter(|value| !value.is_null()) {
++        None => map.clone(),
++        Some(Value::String(name)) => match templates.get(name).and_then(Value::as_object) {
++            Some(template) => {
++                // Templates do not nest: their `use`, `id` and `link`
++                // are ignored, the proxy's own stand.
++                let mut base = template.clone();
++                for key in ["use", "id", "link"] {
++                    base.remove(key);
++                }
++                let mut over = map.clone();
++                over.remove("use");
++                merge(&base, &over)
++            }
++            None => {
++                return Entry {
++                    id,
++                    label,
++                    converted: Err(Skip::Invalid(format!("template '{name}' does not exist"))),
++                };
++            }
++        },
++        Some(_) => {
++            return Entry {
++                id,
++                label,
++                converted: Err(Skip::Invalid("'use' must be a string".into())),
++            };
++        }
++    };
++    Entry {
++        id,
++        label,
++        converted: convert::structured(&merged),
++    }
++}
++
++fn skipped(report: &mut LoadReport, index: usize, label: &str, skip: &Skip) {
++    match skip {
++        Skip::Invalid(reason) => report.add(
++            Notice::new(
++                Kind::Info("ajson_proxy_skipped"),
++                format!("proxies[{index}]"),
++                reason.clone(),
++            )
++            .subject(SubjectKind::Node, label),
++        ),
++        Skip::Unsupported(reason) => report.add(
++            Notice::new(
++                Kind::Warn(Cause::ProxyQuarantined),
++                format!("proxies.{label}"),
++                reason.clone(),
++            )
++            .subject(SubjectKind::Node, label),
++        ),
++    }
++}
++
++/// Group names a document carries, so no proxy takes one. The guide has
++/// no groups; a document that carries them anyway (a `groups` or
++/// `proxy-groups` array of `{name, type, proxies}`) is respected.
++fn carried_groups(doc: &Map) -> Vec<&Map> {
++    for key in ["groups", "proxy-groups"] {
++        if let Some(groups) = doc.get(key).and_then(Value::as_array) {
++            return groups.iter().filter_map(Value::as_object).collect();
++        }
++    }
++    Vec::new()
++}
++
++fn build_groups(
++    doc: &Map,
++    kept: &[String],
++    by_id: &HashMap<String, String>,
++    report: &mut LoadReport,
++) -> Vec<Map> {
++    let mut groups = Vec::new();
++    for group in carried_groups(doc) {
++        let Some(name) = group
++            .get("name")
++            .and_then(Value::as_str)
++            .filter(|name| !name.is_empty() && !name.contains([',', '\n', '\r']))
++        else {
++            continue;
++        };
++        let mut members = Vec::new();
++        if let Some(refs) = group.get("proxies").and_then(Value::as_array) {
++            for reference in refs.iter().filter_map(Value::as_str) {
++                let resolved = by_id
++                    .get(reference)
++                    .map(String::as_str)
++                    .filter(|name| kept.iter().any(|kept| kept == name))
++                    .or_else(|| {
++                        kept.iter()
++                            .find(|kept| *kept == reference)
++                            .map(String::as_str)
++                    })
++                    .or_else(|| {
++                        (is_builtin(reference) && reference != "GLOBAL").then_some(reference)
++                    });
++                match resolved {
++                    Some(member) if !members.iter().any(|seen| seen == member) => {
++                        members.push(member.to_string());
++                    }
++                    Some(_) => {}
++                    None => report.info(
++                        "ajson_group_member_dropped",
++                        format!("proxy-groups.{name}"),
++                        format!("member '{reference}' is not a usable proxy and is dropped"),
++                    ),
++                }
++            }
++        }
++        if members.is_empty() {
++            report.info(
++                "ajson_group_dropped",
++                format!("proxy-groups.{name}"),
++                "the group has no usable member and is dropped",
++            );
++            continue;
++        }
++        let mut out = Map::new();
++        out.insert("name".into(), json!(name));
++        let kind = group
++            .get("type")
++            .and_then(Value::as_str)
++            .filter(|kind| !kind.is_empty())
++            .unwrap_or("select");
++        out.insert("type".into(), json!(kind));
++        out.insert("proxies".into(), json!(members));
++        for key in ["url", "interval", "tolerance", "lazy"] {
++            if let Some(value) = group.get(key).filter(|value| !value.is_null()) {
++                out.insert(key.into(), value.clone());
++            }
++        }
++        groups.push(out);
++    }
++    if groups.is_empty() {
++        let mut members: Vec<String> = kept.to_vec();
++        members.push("DIRECT".into());
++        let mut out = Map::new();
++        out.insert("name".into(), json!(SELECT_GROUP));
++        out.insert("type".into(), json!("select"));
++        out.insert("proxies".into(), json!(members));
++        groups.push(out);
++    }
++    groups
++}
++
++struct Collected {
++    proxies: Vec<Map>,
++    kept: Vec<String>,
++    by_id: HashMap<String, String>,
++}
++
++/// Convert every entry, skipping or renaming as reported: duplicate ids
++/// skip, duplicate or reserved names rename, and a map the profile load
++/// would refuse outright is an invalid proxy here too.
++fn collect(
++    entries: &[Value],
++    templates: &Map,
++    reserved: &HashSet<String>,
++    report: &mut LoadReport,
++) -> Collected {
++    let mut proxies: Vec<Map> = Vec::new();
++    let mut kept: Vec<String> = Vec::new();
++    let mut seen_ids: HashSet<String> = HashSet::new();
++    let mut by_id: HashMap<String, String> = HashMap::new();
++    let mut seen_names: HashSet<String> = HashSet::new();
++
++    for (index, entry) in entries.iter().enumerate() {
++        let resolved = resolve(entry, index, templates);
++        let mut converted = match resolved.converted {
++            Ok(converted) => converted,
++            Err(skip) => {
++                // A valid proxy this core does not run still holds its
++                // id; an invalid one does not.
++                if matches!(skip, Skip::Unsupported(_))
++                    && let Some(id) = &resolved.id
++                {
++                    seen_ids.insert(id.clone());
++                }
++                skipped(report, index, &resolved.label, &skip);
++                continue;
++            }
++        };
++        if let Some(id) = &resolved.id
++            && seen_ids.contains(id)
++        {
++            skipped(
++                report,
++                index,
++                &resolved.label,
++                &Skip::Invalid("a proxy with the same 'id' came first".into()),
++            );
++            continue;
++        }
++        let original = converted
++            .map
++            .get("name")
++            .and_then(Value::as_str)
++            .unwrap_or_default()
++            .to_string();
++        if original.is_empty() {
++            skipped(
++                report,
++                index,
++                &resolved.label,
++                &Skip::Invalid("'name' is required".into()),
++            );
++            continue;
++        }
++        // The load refuses duplicate names and a group cannot be told
++        // from a built-in, so a clash renames the later proxy.
++        let mut name = original.clone();
++        if seen_names.contains(&name) || reserved.contains(&name) || is_builtin(&name) {
++            let mut suffix = 2;
++            loop {
++                name = format!("{original} ({suffix})");
++                if !seen_names.contains(&name) && !reserved.contains(&name) {
++                    break;
++                }
++                suffix += 1;
++            }
++            report.add(
++                Notice::new(
++                    Kind::Info("ajson_proxy_renamed"),
++                    format!("proxies[{index}]"),
++                    format!("duplicate name '{original}' is renamed to '{name}'"),
++                )
++                .subject(SubjectKind::Node, &original),
++            );
++            converted.map.insert("name".into(), json!(name));
++        }
++        // The same validation the load runs: a map it refuses outright
++        // is an invalid ajson proxy, one it quarantines stays for the
++        // load to quarantine with its structured warning.
++        let usable = match parse_proxy(&converted.map, &Capabilities::full()) {
++            Ok(ProxyParse::Ok(_)) => true,
++            Ok(ProxyParse::Quarantined { .. }) => false,
++            Err(error) => {
++                skipped(
++                    report,
++                    index,
++                    &name,
++                    &Skip::Invalid(error.message().into_owned()),
++                );
++                continue;
++            }
++        };
++        if let Some(id) = &resolved.id {
++            seen_ids.insert(id.clone());
++            by_id.insert(id.clone(), name.clone());
++        }
++        seen_names.insert(name.clone());
++        for note in &converted.notes {
++            report.add(
++                Notice::new(
++                    Kind::Info("ajson_option_ignored"),
++                    format!("proxies.{name}"),
++                    note.clone(),
++                )
++                .subject(SubjectKind::Node, &name),
++            );
++        }
++        if usable {
++            kept.push(name);
++        }
++        proxies.push(converted.map);
++    }
++    Collected {
++        proxies,
++        kept,
++        by_id,
++    }
++}
++
++pub fn parse_ajson(text: &str) -> Result<AjsonSubscription> {
++    let document = json5::parse(text)?;
++    let Some(doc) = document.as_object() else {
++        return Err(document_error("the document must be an object"));
++    };
++    match doc.get("anywhere") {
++        Some(Value::Number(version)) if version.as_i64() == Some(1) => {}
++        Some(Value::Number(version)) if version.as_i64().is_some_and(|v| v > 1) => {
++            return Err(document_error(
++                "the subscription needs a newer version of this core (anywhere version above 1)",
++            ));
++        }
++        Some(_) => return Err(document_error("'anywhere' must be the integer 1")),
++        None => return Err(document_error("missing 'anywhere' version")),
++    }
++    let Some(entries) = doc.get("proxies").and_then(Value::as_array) else {
++        return Err(document_error("missing 'proxies' array"));
++    };
++    let templates = match doc.get("templates").filter(|value| !value.is_null()) {
++        None => Map::new(),
++        Some(Value::Object(templates)) => templates.clone(),
++        Some(_) => return Err(document_error("'templates' must be an object")),
++    };
++
++    let mut report = LoadReport::default();
++    let mut reserved: HashSet<String> = carried_groups(doc)
++        .iter()
++        .filter_map(|group| group.get("name").and_then(Value::as_str))
++        .map(str::to_string)
++        .collect();
++    reserved.insert(SELECT_GROUP.into());
++
++    let Collected {
++        proxies,
++        kept,
++        by_id,
++    } = collect(entries, &templates, &reserved, &mut report);
++
++    if kept.is_empty() {
++        return Err(document_error(
++            "no valid configurations found in subscription",
++        ));
++    }
++
++    let groups = build_groups(doc, &kept, &by_id, &mut report);
++    let target = groups
++        .first()
++        .and_then(|group| group.get("name"))
++        .and_then(Value::as_str)
++        .unwrap_or(SELECT_GROUP)
++        .to_string();
++
++    let mut raw = RawConfig::default();
++    raw.proxies = proxies;
++    raw.proxy_groups = groups;
++    raw.rules.push(&format!("MATCH,{target}"));
++    raw.report = report;
++
++    Ok(AjsonSubscription {
++        name: doc
++            .get("name")
++            .and_then(Value::as_str)
++            .filter(|name| !name.is_empty())
++            .map(str::to_string),
++        usage: usage(doc),
++        raw,
++    })
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/config/src/ajson/tests.rs b/crates/config/src/ajson/tests.rs
+new file mode 100644
+index 0000000..e3a5546
+--- /dev/null
++++ b/crates/config/src/ajson/tests.rs
+@@ -0,0 +1,516 @@
++#![allow(clippy::unwrap_used, reason = "test code")]
++
++use serde_json::Value;
++
++use super::{is_ajson, parse_ajson};
++use crate::proxy::ProxyKind;
++use crate::{LoadOptions, Map, Platform, Profile, load_raw};
++
++const KEY: &str = "0123456789abcdef0123456789abcdef";
++const UUID: &str = "b831381d-6324-4d53-ad4f-8cda48b30811";
++const REALITY_KEY: &str = "Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw";
++
++fn doc(proxies: &str) -> String {
++    format!("{{\"anywhere\": 1, \"proxies\": [{proxies}]}}")
++}
++
++fn proxies(text: &str) -> Vec<Map> {
++    parse_ajson(text).unwrap().raw.proxies
++}
++
++fn only(text: &str) -> Map {
++    let mut proxies = proxies(text);
++    assert_eq!(proxies.len(), 1, "{proxies:?}");
++    proxies.remove(0)
++}
++
++fn profile(text: &str) -> Profile {
++    let parsed = parse_ajson(text).unwrap();
++    load_raw(parsed.raw, &LoadOptions::default()).unwrap()
++}
++
++fn warning_codes(text: &str) -> Vec<&'static str> {
++    parse_ajson(text)
++        .unwrap()
++        .raw
++        .report
++        .read(Platform::Linux)
++        .iter()
++        .map(|warning| warning.code())
++        .collect()
++}
++
++#[test]
++fn the_sniff_claims_only_documents_with_the_version_key() {
++    for text in [
++        "{\"anywhere\": 1, \"proxies\": []}",
++        "\u{feff}  // served as ajson\n { anywhere: 1, proxies: [] }",
++        "/* c */ {'anywhere': 2}",
++        "{\"name\": \"x\", \"proxies\": [], \"anywhere\": 1}",
++        "{\"templates\": {\"anywhere\": {}}, \"anywhere\": 1}",
++        // Malformed after the key: still ajson, so the error names it.
++        "{\"anywhere\": 1, \"proxies\": [}",
++    ] {
++        assert!(is_ajson(text), "{text}");
++    }
++    for text in [
++        "",
++        "proxies:\n  - {name: a, type: direct}\n",
++        "{proxies: [{name: a, type: direct}]}",
++        "{\"proxies\": []}",
++        "{\"templates\": {\"anywhere\": {}}}",
++        "trojan://secret@tr.example.com:443#Trojan",
++        "dHJvamFuOi8vc2VjcmV0QHRyLmV4YW1wbGUuY29tOjQ0Mw==",
++        "[{\"anywhere\": 1}]",
++        "{\"anywherex\": 1}",
++    ] {
++        assert!(!is_ajson(text), "{text}");
++    }
++}
++
++#[test]
++fn json5_syntax_is_accepted() {
++    let text = format!(
++        r#"{{
++            // a subscription
++            anywhere: 1,
++            name: 'Example Cloud',
++            proxies: [
++                {{ name: 'Home', protocol: 'nowhere', server: 'home.example.net',
++                   port: 0x210c, key: '{KEY}', network: 'udp', }},
++                /* block */ {{ name: "Socks", protocol: "socks5",
++                   server: "s.example.com", port: +1080, }},
++            ],
++        }}"#
++    );
++    let parsed = parse_ajson(&text).unwrap();
++    assert_eq!(parsed.name.as_deref(), Some("Example Cloud"));
++    assert_eq!(parsed.raw.proxies.len(), 2);
++    assert_eq!(parsed.raw.proxies[0]["port"], 8460);
++    assert_eq!(parsed.raw.proxies[1]["port"], 1080);
++}
++
++#[test]
++fn nowhere_defaults_are_written_out_and_explicit_values_win() {
++    let map = only(&doc(&format!(
++        "{{\"name\": \"n\", \"protocol\": \"nowhere\", \"server\": \"n.example.com\", \
++          \"port\": 8848, \"key\": \"{KEY}\"}}"
++    )));
++    assert_eq!(map["type"], "nowhere");
++    assert_eq!(map["network"], "tcp");
++    assert_eq!(map["morph"], true);
++    assert_eq!(map["grade"], "core");
++    assert_eq!(map["cipher"], "aes");
++    assert_eq!(map["prelude-policy"], "fade");
++
++    let map = only(&doc(&format!(
++        "{{\"name\": \"n\", \"protocol\": \"nowhere\", \"server\": \"n.example.com\", \
++          \"port\": 8848, \"key\": \"{KEY}\", \"network\": \"udp\", \"morph\": false, \
++          \"grade\": \"full\", \"cipher\": \"chacha\", \"morphPrelude\": \"low7\"}}"
++    )));
++    assert_eq!(map["network"], "udp");
++    assert_eq!(map["morph"], false);
++    assert_eq!(map["grade"], "full");
++    assert_eq!(map["cipher"], "chacha");
++    assert_eq!(map["prelude-policy"], "low7");
++
++    // The profile load reads it back as a Nowhere node.
++    let loaded = profile(&doc(&format!(
++        "{{\"name\": \"n\", \"protocol\": \"nowhere\", \"server\": \"[2001:db8::1]\", \
++          \"port\": 8848, \"key\": \"{KEY}\", \"network\": \"udp\"}}"
++    )));
++    let ProxyKind::Nowhere(opts) = &loaded.proxies[0].kind else {
++        panic!("{:?}", loaded.proxies[0].kind);
++    };
++    assert_eq!(opts.server, "2001:db8::1");
++    assert_eq!(opts.network, "udp");
++    assert!(opts.morph);
++}
++
++#[test]
++fn templates_merge_recursively_and_do_not_nest() {
++    let text = format!(
++        r#"{{
++            "anywhere": 1,
++            "templates": {{
++                "reality": {{
++                    "id": "template-id", "use": "other", "link": "trojan://x@y.example:443",
++                    "protocol": "vless", "port": 443, "uuid": "{UUID}",
++                    "flow": "xtls-rprx-vision",
++                    "security": {{"type": "reality", "sni": "www.example.com",
++                                  "publicKey": "{REALITY_KEY}", "shortId": "6ba85179e30d4fc2"}}
++                }},
++                "plain": {{
++                    "protocol": "vless", "port": 443, "uuid": "{UUID}",
++                    "security": {{"type": "tls", "sni": "tls.example.com"}}
++                }}
++            }},
++            "proxies": [
++                {{"id": "hk1", "name": "HK", "use": "reality", "server": "hk.example.com"}},
++                {{"id": "jp1", "name": "JP", "use": "reality", "server": "jp.example.com",
++                  "security": {{"shortId": "a1b2"}}}},
++                {{"name": "Off", "use": "plain", "server": "off.example.com",
++                  "security": "none"}},
++                {{"name": "Gone", "use": "missing", "server": "gone.example.com"}}
++            ]
++        }}"#
++    );
++    let maps = proxies(&text);
++    assert_eq!(maps.len(), 3);
++    assert_eq!(maps[0]["reality-opts"]["short-id"], "6ba85179e30d4fc2");
++    assert_eq!(maps[0]["servername"], "www.example.com");
++    // The nested object merges: only shortId is replaced.
++    assert_eq!(maps[1]["reality-opts"]["short-id"], "a1b2");
++    assert_eq!(maps[1]["reality-opts"]["public-key"], REALITY_KEY);
++    // A string replaces the template's whole security object.
++    assert!(maps[2].get("tls").is_none());
++    assert_eq!(warning_codes(&text), ["ajson_proxy_skipped"]);
++}
++
++#[test]
++fn every_structured_protocol_converts() {
++    let text = doc(&format!(
++        r#"
++        {{"name": "vless", "protocol": "vless", "server": "v.example.com", "port": 443,
++          "uuid": "{UUID}", "security": {{"type": "tls", "sni": "cdn.example.com",
++          "alpn": ["h2"], "fingerprint": "firefox_148", "insecure": true}},
++          "transport": {{"type": "ws", "host": "ws.example.com", "path": "/ws",
++                         "maxEarlyData": 2048}}}},
++        {{"name": "hy2", "protocol": "hysteria", "server": "h.example.com", "port": 443,
++          "password": "secret", "upMbps": 50, "downMbps": 200,
++          "obfs": {{"type": "gecko", "password": "obfs-secret",
++                    "minPacketSize": 512, "maxPacketSize": 1200}}}},
++        {{"name": "trojan", "protocol": "trojan", "server": "t.example.com", "port": 443,
++          "password": "secret", "security": {{"type": "tls", "sni": "sni.example.com"}}}},
++        {{"name": "anytls", "protocol": "anytls", "server": "a.example.com", "port": 443,
++          "password": "secret", "idleCheckInterval": 10, "idleTimeout": 20,
++          "minIdleSession": 2}},
++        {{"name": "ss", "protocol": "shadowsocks", "server": "ss.example.com", "port": 8388,
++          "method": "aes-128-gcm", "password": "secret"}},
++        {{"name": "socks", "protocol": "socks5", "server": "s.example.com", "port": 1080,
++          "username": "u", "password": "p"}},
++        {{"name": "rfc", "protocol": "rfc", "server": "r.example.com", "port": 8443,
++          "username": "u", "password": "p"}},
++        {{"name": "rfc-plain", "protocol": "rfc", "server": "r.example.com", "port": 8080,
++          "security": "none"}}
++        "#
++    ));
++    let loaded = profile(&text);
++    let kinds: Vec<&str> = loaded
++        .proxies
++        .iter()
++        .map(|proxy| proxy.kind.type_name())
++        .collect();
++    assert_eq!(
++        kinds,
++        [
++            "vless",
++            "hysteria2",
++            "trojan",
++            "anytls",
++            "ss",
++            "socks5",
++            "http",
++            "http"
++        ]
++    );
++    let maps = proxies(&text);
++    assert_eq!(maps[0]["network"], "ws");
++    assert_eq!(maps[0]["ws-opts"]["headers"]["Host"], "ws.example.com");
++    assert_eq!(maps[0]["ws-opts"]["max-early-data"], 2048);
++    assert_eq!(maps[0]["client-fingerprint"], "firefox");
++    assert_eq!(maps[0]["skip-cert-verify"], true);
++    assert_eq!(maps[1]["up"], "50 Mbps");
++    assert_eq!(maps[1]["down"], "200 Mbps");
++    assert_eq!(maps[1]["obfs"], "gecko");
++    assert_eq!(maps[1]["obfs-min-packet-size"], 512);
++    assert_eq!(maps[2]["sni"], "sni.example.com");
++    assert_eq!(maps[3]["idle-session-check-interval"], 10);
++    assert_eq!(maps[4]["cipher"], "aes-128-gcm");
++    assert_eq!(maps[6]["tls"], true);
++    assert!(maps[7].get("tls").is_none());
++}
++
++#[test]
++fn shadowsocks_none_needs_no_password() {
++    let map = only(&doc(
++        r#"{"name": "ss", "protocol": "shadowsocks", "server": "ss.example.com",
++            "port": 8388, "method": "none"}"#,
++    ));
++    assert_eq!(map["cipher"], "none");
++    assert_eq!(map["password"], "");
++}
++
++#[test]
++fn vless_transports_convert() {
++    let vless = |transport: &str| {
++        only(&doc(&format!(
++            "{{\"name\": \"v\", \"protocol\": \"vless\", \"server\": \"v.example.com\", \
++              \"port\": 443, \"uuid\": \"{UUID}\", \"transport\": {transport}}}"
++        )))
++    };
++    let grpc = vless(r#"{"type": "grpc", "serviceName": "svc", "userAgent": "ua"}"#);
++    assert_eq!(grpc["network"], "grpc");
++    assert_eq!(grpc["grpc-opts"]["grpc-service-name"], "svc");
++    assert_eq!(grpc["grpc-opts"]["grpc-user-agent"], "ua");
++
++    let upgrade = vless(r#"{"type": "httpupgrade", "host": "h.example.com", "path": "/up"}"#);
++    assert_eq!(upgrade["network"], "httpupgrade");
++    assert_eq!(upgrade["ws-opts"]["path"], "/up");
++    assert_eq!(upgrade["ws-opts"]["headers"]["Host"], "h.example.com");
++
++    let xhttp = vless(
++        r#"{"type": "xhttp", "path": "/x", "mode": "stream-up",
++            "xPaddingBytes": "100-1000", "xmux": {"maxConcurrency": "16-32"}}"#,
++    );
++    assert_eq!(xhttp["network"], "xhttp");
++    assert_eq!(xhttp["xhttp-opts"]["mode"], "stream-up");
++    assert_eq!(xhttp["xhttp-opts"]["x-padding-bytes"], "100-1000");
++    assert_eq!(
++        xhttp["xhttp-opts"]["reuse-settings"]["max-concurrency"],
++        "16-32"
++    );
++
++    // An unknown transport drops the proxy instead of dialing raw.
++    let text = doc(&format!(
++        "{{\"name\": \"v\", \"protocol\": \"vless\", \"server\": \"v.example.com\", \
++          \"port\": 443, \"uuid\": \"{UUID}\", \"transport\": {{\"type\": \"kcp\"}}}}, \
++         {{\"name\": \"s\", \"protocol\": \"socks5\", \"server\": \"s.example.com\", \"port\": 1080}}"
++    ));
++    assert_eq!(proxies(&text).len(), 1);
++    assert_eq!(warning_codes(&text), ["ajson_proxy_skipped"]);
++}
++
++#[test]
++fn share_links_convert_in_all_three_forms() {
++    let text = doc(&format!(
++        r#"
++        "nowhere://{KEY}@n.example.com:8848?net=udp#Nowhere%20Node",
++        "vless://{UUID}@v.example.com:443?security=tls&sni=cdn.example.com#VLESS",
++        "hysteria2://secret@h.example.com:443?sni=sni.example.com#HY2",
++        "trojan://secret@t.example.com:443#Trojan",
++        "anytls://secret@a.example.com:443#AnyTLS",
++        "ss://YWVzLTEyOC1nY206c2VjcmV0@ss.example.com:8388#SS",
++        "socks5://u:p@s.example.com:1080#Socks",
++        "rfc://u:p@r.example.com:8443?sni=sni.example.com#RFC",
++        {{"id": "keyed", "name": "Renamed",
++          "link": "trojan://secret@k.example.com:443#Original"}}
++        "#
++    ));
++    let maps = proxies(&text);
++    let names: Vec<&str> = maps
++        .iter()
++        .map(|map| map["name"].as_str().unwrap())
++        .collect();
++    assert_eq!(
++        names,
++        [
++            "Nowhere Node",
++            "VLESS",
++            "HY2",
++            "Trojan",
++            "AnyTLS",
++            "SS",
++            "Socks",
++            "RFC",
++            "Renamed"
++        ]
++    );
++    assert_eq!(maps[0]["type"], "nowhere");
++    assert_eq!(maps[0]["network"], "udp");
++    assert_eq!(maps[0]["morph"], true);
++    assert_eq!(maps[0]["grade"], "core");
++    assert_eq!(maps[7]["type"], "http");
++    assert_eq!(maps[7]["tls"], true);
++    assert_eq!(maps[7]["sni"], "sni.example.com");
++    assert_eq!(profile(&text).proxies.len(), 9);
++}
++
++#[test]
++fn sudoku_is_quarantined_and_direct_is_skipped_with_warnings() {
++    let text = doc(&format!(
++        r#"
++        {{"name": "Sudo", "protocol": "sudoku", "server": "s.example.com", "port": 443,
++          "key": "{KEY}"}},
++        {{"name": "Home", "protocol": "direct"}},
++        "sudoku://{KEY}@s2.example.com:443#SudoLink",
++        {{"name": "Socks", "protocol": "socks5", "server": "s.example.com", "port": 1080}}
++        "#
++    ));
++    let loaded = profile(&text);
++    assert_eq!(loaded.proxies.len(), 1);
++    assert_eq!(loaded.quarantined.len(), 1);
++    assert_eq!(loaded.quarantined[0].name, "Sudo");
++    assert_eq!(loaded.quarantined[0].kind, "sudoku");
++    let warnings = loaded.warnings();
++    let quarantined: Vec<&str> = warnings
++        .iter()
++        .filter(|warning| warning.code() == "proxy_quarantined")
++        .map(|warning| warning.path())
++        .collect();
++    // The skipped proxies are reported by the ajson reader, the sudoku
++    // node by the load that quarantines it, so it comes last.
++    assert_eq!(
++        quarantined,
++        ["proxies.Home", "proxies.SudoLink", "proxies.Sudo"]
++    );
++    // The select group holds only the usable proxy.
++    assert_eq!(loaded.groups[0].name, "节点选择");
++    assert_eq!(loaded.groups[0].proxies, ["Socks", "DIRECT"]);
++}
++
++#[test]
++fn strict_types_drop_the_proxy_not_the_document() {
++    let text = doc(&format!(
++        r#"
++        {{"name": "port", "protocol": "socks5", "server": "s.example.com", "port": "1080"}},
++        {{"name": "morph", "protocol": "nowhere", "server": "n.example.com", "port": 8848,
++          "key": "{KEY}", "morph": 1}},
++        {{"name": "grade", "protocol": "nowhere", "server": "n.example.com", "port": 8848,
++          "key": "{KEY}", "grade": "turbo"}},
++        {{"name": "unknown", "protocol": "wireguard", "server": "w.example.com", "port": 51820}},
++        {{"name": "ok", "protocol": "socks5", "server": "s.example.com", "port": 1080,
++          "futureOption": {{"anything": true}}}}
++        "#
++    ));
++    let maps = proxies(&text);
++    assert_eq!(maps.len(), 1);
++    assert_eq!(maps[0]["name"], "ok");
++    assert_eq!(warning_codes(&text), ["ajson_proxy_skipped"; 4]);
++}
++
++#[test]
++fn duplicate_names_rename_and_duplicate_ids_skip() {
++    let text = doc(r#"
++        {"id": "a", "name": "Node", "protocol": "socks5", "server": "a.example.com", "port": 1080},
++        {"id": "b", "name": "Node", "protocol": "socks5", "server": "b.example.com", "port": 1080},
++        {"id": "a", "name": "Again", "protocol": "socks5", "server": "c.example.com", "port": 1080},
++        {"name": "DIRECT", "protocol": "socks5", "server": "d.example.com", "port": 1080}
++        "#);
++    let names: Vec<String> = proxies(&text)
++        .iter()
++        .map(|map| map["name"].as_str().unwrap().to_string())
++        .collect();
++    assert_eq!(names, ["Node", "Node (2)", "DIRECT (2)"]);
++    assert_eq!(
++        warning_codes(&text),
++        [
++            "ajson_proxy_renamed",
++            "ajson_proxy_skipped",
++            "ajson_proxy_renamed"
++        ]
++    );
++}
++
++#[test]
++fn the_default_group_and_match_rule_are_generated() {
++    let text =
++        doc(r#"{"name": "One", "protocol": "socks5", "server": "a.example.com", "port": 1080}"#);
++    let parsed = parse_ajson(&text).unwrap();
++    assert_eq!(parsed.raw.proxy_groups.len(), 1);
++    assert_eq!(parsed.raw.proxy_groups[0]["name"], "节点选择");
++    assert_eq!(parsed.raw.proxy_groups[0]["type"], "select");
++    assert_eq!(
++        parsed.raw.proxy_groups[0]["proxies"],
++        Value::Array(vec!["One".into(), "DIRECT".into()])
++    );
++    assert_eq!(parsed.raw.rules.get(0), Some("MATCH,节点选择"));
++}
++
++#[test]
++fn carried_groups_are_respected() {
++    let text = r#"{
++        "anywhere": 1,
++        "groups": [
++            {"name": "Auto", "type": "url-test", "proxies": ["a", "Missing"],
++             "url": "https://example.com/generate_204", "interval": 300},
++            {"name": "Manual", "proxies": ["Two"]}
++        ],
++        "proxies": [
++            {"id": "a", "name": "One", "protocol": "socks5", "server": "a.example.com", "port": 1080},
++            {"id": "b", "name": "Two", "protocol": "socks5", "server": "b.example.com", "port": 1080}
++        ]
++    }"#;
++    let parsed = parse_ajson(text).unwrap();
++    assert_eq!(parsed.raw.proxy_groups.len(), 2);
++    assert_eq!(parsed.raw.proxy_groups[0]["name"], "Auto");
++    assert_eq!(parsed.raw.proxy_groups[0]["type"], "url-test");
++    assert_eq!(
++        parsed.raw.proxy_groups[0]["proxies"],
++        Value::Array(vec!["One".into()])
++    );
++    assert_eq!(parsed.raw.rules.get(0), Some("MATCH,Auto"));
++    assert_eq!(warning_codes(text), ["ajson_group_member_dropped"]);
++}
++
++#[test]
++fn document_errors_fail_the_whole_subscription() {
++    for (text, expected) in [
++        ("{\"proxies\": []}", "missing 'anywhere'"),
++        ("{\"anywhere\": 2, \"proxies\": []}", "newer version"),
++        ("{\"anywhere\": \"1\", \"proxies\": []}", "integer 1"),
++        ("{\"anywhere\": 1}", "missing 'proxies'"),
++        (
++            "{\"anywhere\": 1, \"proxies\": []}",
++            "no valid configurations",
++        ),
++        (
++            "{\"anywhere\": 1, \"proxies\": [{\"name\": \"x\", \"protocol\": \"direct\"}]}",
++            "no valid configurations",
++        ),
++        ("{\"anywhere\": 1, \"proxies\": [}", "AJSON:"),
++    ] {
++        let error = parse_ajson(text).unwrap_err().to_string();
++        assert!(error.contains(expected), "{text}: {error}");
++    }
++}
++
++#[test]
++fn metadata_is_read_and_wrong_types_ignored() {
++    let text = r#"{
++        "anywhere": 1, "name": "Example Cloud",
++        "usage": {"upload": 10, "download": 20, "total": 100, "expire": 1798675200},
++        "proxies": [
++            {"name": "One", "protocol": "socks5", "server": "a.example.com", "port": 1080}
++        ]
++    }"#;
++    let parsed = parse_ajson(text).unwrap();
++    assert_eq!(parsed.name.as_deref(), Some("Example Cloud"));
++    let usage = parsed.usage.unwrap();
++    assert_eq!(usage.download, Some(20));
++    assert_eq!(usage.expire, Some(1798675200));
++
++    let text = r#"{
++        "anywhere": 1, "name": 42, "usage": "lots",
++        "proxies": [
++            {"name": "One", "protocol": "socks5", "server": "a.example.com", "port": 1080}
++        ]
++    }"#;
++    let parsed = parse_ajson(text).unwrap();
++    assert_eq!(parsed.name, None);
++    assert_eq!(parsed.usage, None);
++}
++
++#[test]
++fn options_without_a_field_are_noted_not_dropped_silently() {
++    let text = doc(&format!(
++        "{{\"name\": \"v\", \"protocol\": \"vless\", \"server\": \"v.example.com\", \
++          \"port\": 443, \"uuid\": \"{UUID}\", \
++          \"security\": {{\"type\": \"tls\", \"minVersion\": \"1.2\"}}, \
++          \"transport\": {{\"type\": \"grpc\", \"serviceName\": \"svc\", \
++                          \"authority\": \"auth.example.com\"}}}}"
++    ));
++    assert_eq!(
++        warning_codes(&text),
++        ["ajson_option_ignored", "ajson_option_ignored"]
++    );
++    // Trojan without TLS is a node this core does not run.
++    let text = doc(r#"
++        {"name": "plain", "protocol": "trojan", "server": "t.example.com", "port": 443,
++         "password": "secret", "security": "none"},
++        {"name": "ok", "protocol": "socks5", "server": "s.example.com", "port": 1080}
++        "#);
++    assert_eq!(proxies(&text).len(), 1);
++    let warnings = parse_ajson(&text).unwrap().raw.report.read(Platform::Linux);
++    assert_eq!(warnings[0].code(), "proxy_quarantined");
++}
+diff --git a/crates/config/src/lib.rs b/crates/config/src/lib.rs
+index 5e50b32..0d7b198 100644
+--- a/crates/config/src/lib.rs
++++ b/crates/config/src/lib.rs
+@@ -1,5 +1,6 @@
+ #![deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
+ 
++pub mod ajson;
+ pub mod base;
+ pub mod builtin;
+ pub mod compose;
+@@ -37,6 +38,7 @@ pub mod yaml;
+ 
+ pub type Map = serde_json::Map<String, serde_json::Value>;
+ 
++pub use ajson::{AjsonSubscription, AjsonUsage, is_ajson, parse_ajson};
+ pub use base::{ProfileBase, ProfileOutbound, is_match_rule, profile_base};
+ pub use error::{ConfigError, Result};
+ pub use mitm::MitmDef;
+diff --git a/crates/config/src/provider.rs b/crates/config/src/provider.rs
+index 74a5dba..628ed27 100644
+--- a/crates/config/src/provider.rs
++++ b/crates/config/src/provider.rs
+@@ -573,6 +573,16 @@ pub fn parse_provider_content_bounded(
+         .into_iter()
+         .collect();
+     let plain = crypt::decrypt_config_bounded(bytes, &keys, decrypt_limit)?;
++    // An ajson subscription fetched as provider content (its http source
++    // carrying the Anywhere headers) contributes its proxies alone, as a
++    // converted subscription does; the ajson reader errors when none is
++    // usable, and a structured sudoku node stays for the load to
++    // quarantine.
++    if let Ok(text) = std::str::from_utf8(&plain)
++        && crate::ajson::is_ajson(text)
++    {
++        return Ok(crate::ajson::parse_ajson(text)?.raw.proxies);
++    }
+     let parsed = std::str::from_utf8(&plain)
+         .map_err(|_| ConfigError::new("yaml: invalid leading UTF-8 octet"))
+         .and_then(|text| yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text)));
+@@ -1055,6 +1065,36 @@ mod tests {
+         assert!(parse_provider_content_bounded(b"garbage without links", None, limit).is_err());
+     }
+ 
++    #[test]
++    fn provider_content_may_be_an_ajson_subscription() {
++        let limit = concord_common::budget::DEFAULT_RESOURCE_LIMIT;
++        let ajson = br#"{"anywhere": 1, "proxies": [
++            {"name": "nw", "protocol": "nowhere", "server": "n.example.com", "port": 8848,
++             "key": "0123456789abcdef0123456789abcdef", "network": "udp"},
++            {"name": "sudo", "protocol": "sudoku", "server": "s.example.com", "port": 443,
++             "key": "0123456789abcdef0123456789abcdef"},
++            {"name": "home", "protocol": "direct"}
++        ]}"#;
++        let proxies = parse_provider_content_bounded(ajson, None, limit).unwrap();
++        assert_eq!(proxies.len(), 2);
++        assert_eq!(proxies[0]["type"], "nowhere");
++        assert_eq!(proxies[0]["grade"], "core");
++        assert_eq!(proxies[0]["cipher"], "aes");
++        assert_eq!(proxies[0]["prelude-policy"], "fade");
++        assert_eq!(proxies[1]["type"], "sudoku");
++        // No usable proxy errors rather than yielding an empty provider,
++        // and a flow-style Clash document is not claimed as ajson.
++        let empty = br#"{"anywhere": 1, "proxies": [{"name": "x", "protocol": "direct"}]}"#;
++        assert!(parse_provider_content_bounded(empty, None, limit).is_err());
++        let flow = br#"{"proxies": [{"name": "a", "type": "direct"}]}"#;
++        assert_eq!(
++            parse_provider_content_bounded(flow, None, limit)
++                .unwrap()
++                .len(),
++            1
++        );
++    }
++
+     fn base64_of(data: &[u8]) -> String {
+         use base64::Engine as _;
+         base64::engine::general_purpose::STANDARD.encode(data)
 diff --git a/crates/config/src/proxy/parse.rs b/crates/config/src/proxy/parse.rs
 index 1285e31..f43f602 100644
 --- a/crates/config/src/proxy/parse.rs
@@ -297,6 +2884,172 @@ index ba02e1f..da698c5 100644
          }
      }
  }
+diff --git a/crates/config/src/raw.rs b/crates/config/src/raw.rs
+index c03a808..517da5f 100644
+--- a/crates/config/src/raw.rs
++++ b/crates/config/src/raw.rs
+@@ -552,8 +552,24 @@ fn stringify_sniff_ports(sniffer: &mut Map) {
+     }
+ }
+ 
++fn refuse_ajson(text: &str) -> Result<()> {
++    // An ajson subscription is JSON-shaped enough to pass as a YAML
++    // document, but its proxies carry no Clash `type`, so loading it as a
++    // profile would only fail later and less clearly. Refusing it at every
++    // profile read makes a host validating a fetched subscription fall
++    // back to converting it, whose proxies then land in a YAML profile of
++    // the host's own making.
++    if crate::ajson::is_ajson(text) {
++        return Err(ConfigError::new(
++            "AJSON subscription requires conversion before it can be loaded as a profile",
++        ));
++    }
++    Ok(())
++}
++
+ pub fn parse_raw_str(text: &str) -> Result<RawConfig> {
+     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
++    refuse_ajson(text)?;
+     RawConfig::from_document(yaml::parse_document(text)?)
+ }
+ 
+@@ -565,7 +581,9 @@ pub(crate) fn parse_encrypted_document(
+     let plain = crypt::decrypt_config(bytes, &keys)?;
+     let text = std::str::from_utf8(&plain)
+         .map_err(|_| ConfigError::new("yaml: invalid leading UTF-8 octet"))?;
+-    yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text))
++    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
++    refuse_ajson(text)?;
++    yaml::parse_document(text)
+ }
+ 
+ pub fn parse_raw_with_key(bytes: &[u8], age_secret_key: Option<&str>) -> Result<RawConfig> {
+@@ -748,6 +766,38 @@ mod tests {
+         assert_eq!(raw.to_json(), again.to_json());
+     }
+ 
++    #[test]
++    fn an_ajson_subscription_is_refused_as_a_profile_but_flow_yaml_is_not() {
++        let ajson = "{\"anywhere\": 1, \"proxies\": [{\"name\": \"n\", \"protocol\": \"socks5\", \
++                     \"server\": \"s.example.com\", \"port\": 1080}]}";
++        for error in [
++            parse_raw_str(ajson).unwrap_err(),
++            parse_raw(ajson.as_bytes()).unwrap_err(),
++            crate::load_str(ajson, &crate::LoadOptions::default()).unwrap_err(),
++            crate::compose::profile_document(ajson.as_bytes())
++                .map(|_| ())
++                .unwrap_err(),
++        ] {
++            assert!(
++                error
++                    .message()
++                    .contains("AJSON subscription requires conversion"),
++                "{error}"
++            );
++        }
++        // The sniff anchors on the version key: a flow-style Clash JSON
++        // profile, and one merely mentioning the word, still load.
++        for text in [
++            "{\"proxies\": [{\"name\": \"a\", \"type\": \"direct\"}], \
++             \"proxy-groups\": [{\"name\": \"g\", \"type\": \"select\", \"proxies\": [\"a\"]}], \
++             \"rules\": [\"MATCH,g\"]}",
++            "{mode: rule, proxies: [{name: a, type: direct}]}",
++            "{\"anywherex\": 1, \"proxies\": [{\"name\": \"a\", \"type\": \"direct\"}]}",
++        ] {
++            assert_eq!(parse_raw_str(text).unwrap().proxies.len(), 1, "{text}");
++        }
++    }
++
+     #[test]
+     fn type_errors_in_scalars_are_hard_errors() {
+         assert!(parse_raw(b"mixed-port: abc\n").is_err());
+diff --git a/crates/config/src/share_link/decode.rs b/crates/config/src/share_link/decode.rs
+index d6a1ab8..60fb395 100644
+--- a/crates/config/src/share_link/decode.rs
++++ b/crates/config/src/share_link/decode.rs
+@@ -22,6 +22,17 @@ pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
+             .and_then(|text| decode_base64_std(text).or_else(|| decode_base64_url(text)))
+     };
+     let data = decoded.as_deref().unwrap_or(bytes);
++    // An ajson subscription converts to its proxies alone; the caller
++    // writes those into a profile of its own. A node this core does not
++    // run (structured sudoku) stays in the list for the load to
++    // quarantine, skipped proxies lose their notices here as this path
++    // returns no report, and a document with no usable proxy errors in
++    // the ajson reader rather than converting to nothing.
++    if let Ok(text) = std::str::from_utf8(data)
++        && crate::ajson::is_ajson(text)
++    {
++        return Ok(crate::ajson::parse_ajson(text)?.raw.proxies);
++    }
+     let mut proxies = Vec::new();
+     let mut names: HashMap<String, u32> = HashMap::new();
+     for raw in data.split(|&byte| byte == b'\n') {
+diff --git a/crates/config/src/share_link/mod.rs b/crates/config/src/share_link/mod.rs
+index 98018ec..79bf997 100644
+--- a/crates/config/src/share_link/mod.rs
++++ b/crates/config/src/share_link/mod.rs
+@@ -12,6 +12,9 @@ pub use decode::decode_subscription_text as decode_subscription;
+ 
+ pub use decode::decode_subscription_bytes;
+ 
++/// The Xray `extra` mapping, shared with the ajson reader.
++pub(crate) use xhttp::apply_extra as apply_xhttp_extra;
++
+ pub fn decode_link(line: &str) -> Vec<Map> {
+     decode::decode_subscription_text(line).unwrap_or_default()
+ }
+diff --git a/crates/config/src/share_link/tests.rs b/crates/config/src/share_link/tests.rs
+index 28846bf..57ae8bd 100644
+--- a/crates/config/src/share_link/tests.rs
++++ b/crates/config/src/share_link/tests.rs
+@@ -451,6 +451,46 @@ fn subscriptions_accept_url_safe_base64() {
+     assert_eq!(decode_subscription(&wrapped).unwrap().len(), 2);
+ }
+ 
++#[test]
++fn an_ajson_subscription_converts_to_its_proxies() {
++    let text = r#"{"anywhere": 1, "proxies": [
++        {"name": "nw", "protocol": "nowhere", "server": "n.example.com", "port": 8848,
++         "key": "0123456789abcdef0123456789abcdef", "network": "udp"},
++        {"name": "sudo", "protocol": "sudoku", "server": "s.example.com", "port": 443,
++         "key": "0123456789abcdef0123456789abcdef"},
++        {"name": "home", "protocol": "direct"},
++        "trojan://secret@tr.example.com:443#Trojan"
++    ]}"#;
++    let proxies = decode_subscription(text).unwrap();
++    // The structured sudoku node stays for the load to quarantine; the
++    // direct proxy is skipped, as the built-in DIRECT covers it.
++    let names: Vec<&str> = proxies
++        .iter()
++        .map(|proxy| proxy["name"].as_str().unwrap())
++        .collect();
++    assert_eq!(names, ["nw", "sudo", "Trojan"]);
++    assert_eq!(proxies[0]["type"], "nowhere");
++    assert_eq!(proxies[0]["network"], "udp");
++    assert_eq!(proxies[0]["morph"], true);
++    assert_eq!(proxies[0]["grade"], "core");
++    assert_eq!(proxies[0]["cipher"], "aes");
++    assert_eq!(proxies[0]["prelude-policy"], "fade");
++    assert_eq!(proxies[1]["type"], "sudoku");
++    // Base64-wrapped ajson converts the same way.
++    use base64::Engine as _;
++    let encoded = base64::engine::general_purpose::STANDARD.encode(text);
++    assert_eq!(decode_subscription(&encoded).unwrap(), proxies);
++    // No usable proxy is an error, not an empty conversion.
++    let empty = r#"{"anywhere": 1, "proxies": [{"name": "x", "protocol": "direct"}]}"#;
++    let error = decode_subscription(empty).unwrap_err();
++    assert!(
++        error.message().contains("no valid configurations"),
++        "{error}"
++    );
++    // A JSON document without the version key is not claimed as ajson.
++    assert!(decode_subscription(r#"{"proxies": []}"#).is_err());
++}
++
+ #[test]
+ fn hysteria2_port_hopping_links() {
+     let proxies =
 diff --git a/crates/config/tests/golden/proxies_t1.json b/crates/config/tests/golden/proxies_t1.json
 index 5073729..49e89b0 100644
 --- a/crates/config/tests/golden/proxies_t1.json
@@ -4667,10 +7420,10 @@ index 7ff9c80..10ee8d6 100644
      /// TLS layer reads as much as it wants from it per call.
      pub async fn connect_unaligned(
 diff --git a/docs/compatibility.md b/docs/compatibility.md
-index 098bca8..a784174 100644
+index 098bca8..4ddbf1d 100644
 --- a/docs/compatibility.md
 +++ b/docs/compatibility.md
-@@ -881,6 +881,23 @@ requests on a new connection before the tunnels) and its tunnel rotation are not
+@@ -881,6 +881,31 @@ requests on a new connection before the tunnels) and its tunnel rotation are not
  the network changes, the node drops its HTTP/2 connections without a GOAWAY frame, where Chromium sends one first;
  HTTP/3 connections are closed with a CONNECTION_CLOSE.
  
@@ -4690,6 +7443,14 @@ index 098bca8..a784174 100644
 +as QUIC DATAGRAMs (fragmented past the path MTU), so the node always offers UDP. Its transport
 +parameters follow upstream's throughput profile and are not configurable; a server-initiated stream
 +closes the connection as a role direction violation, as upstream does.
++
++Anywhere's ajson subscription format (a JSON5 document carrying `"anywhere": 1`) is read where a
++subscription's proxies are taken: converting a subscription and reading proxy-provider content both
++accept it and yield its proxies as Clash nodes (Nowhere nodes defaulting to Morph on, grade `core`,
++cipher `aes`, prelude-policy `fade`, as Anywhere writes them). Sudoku nodes are quarantined with a
++warning, as above, and a document with no usable proxy is an error. An ajson document is not a
++profile: loading one as a config file is refused with a message saying it requires conversion, so a
++host that validates a fetched subscription before storing it falls back to converting it.
 +
  ## `linux-musl` Builds
  

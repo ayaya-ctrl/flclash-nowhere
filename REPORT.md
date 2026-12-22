@@ -632,3 +632,104 @@ build-libconcord-097.sh）。
 1440（Morph 上限）、black_holes_detected 是否 >0、
 ack_frames_tx 与 udp_rx_datagrams 之比是否约 1:10（乱序多时更高）、
 lost_packets 量级，据此区分 MTU/ACK/丢包/窗口嫌疑。
+
+## ajson 订阅直导入（2026-12-22，nowhere5）
+
+Anywhere 的 ajson 订阅格式（JSON5 文档，顶层 `"anywhere": 1`）接入 Concord。
+解析器在 `crates/config/src/ajson/`（嗅探锚定顶层 `anywhere` 版本键、JSON5、
+模板递归合并、结构化/分享链接/keyed-link 三种 proxy 形式、Nowhere 默认
+morph 开 + grade core + cipher aes + prelude-policy fade、sudoku 保留节点
+map 待 load quarantine、direct 跳过并警告、零可用节点报错；合成样本
+16 测试）。接入三处分流点：
+
+1. **文档/校验层主动拒绝**（`crates/config/src/raw.rs` 的
+   `parse_encrypted_document` 与 `parse_raw_str`，即 profile_document /
+   read_document / parse_raw / profile_base / load 的共同漏斗）：嗅探到
+   ajson 即报 `AJSON subscription requires conversion before it can be
+   loaded as a profile`。原因：ajson 是合法 JSON、能被当 YAML 文档读过
+   校验（compose + RawConfig::from_document 不查 proxy 的 `type`），但
+   apply 时节点缺 `type` 必失败；校验层先拒绝，app 才会走官方
+   convert 回退钩子。嗅探只认顶层 `anywhere` 键，flow-style Clash
+   YAML/JSON 配置不受影响（有测试）。
+2. **convert 路径**（`crates/config/src/share_link/decode.rs`
+   `decode_subscription_bytes`，即 core 的 convert.subscription）：
+   嗅探到 ajson（明文或 base64 包裹）即解析并返回其 proxies 列表，
+   app 把转换结果写成 proxies-only YAML 落盘。结构化 sudoku 节点保留
+   在列表中由后续 load quarantine；被跳过节点（direct、sudoku 链接、
+   无效节点）的警告在此路径无报告通道、会丢失；零可用节点报错。
+3. **provider 内容**（`crates/config/src/provider.rs`
+   `parse_provider_content_bounded`）：开头嗅探 ajson 并返回 proxies，
+   支持 proxy-providers 的 http 源带双头抓取 ajson。sudoku/零可用
+   处理同 convert 路径。
+
+完整 load 路径**不**直通 ajson，理由：apply 读已落盘文件走
+document_of → profile_document → RawConfig::from_document，不经过
+parse_raw；若只让 parse_raw/profile_base 直通解析，校验会通过而
+apply 仍失败、convert 永不触发，正是本次要修的故障形态；若连文档层
+一起直通，则与「逼 app 走 convert、由 app 生成自己的 profile」的
+既定导入流程冲突。故 ajson 原文落盘时 apply 会得到上面那句明确
+报错，而不是 missing type。
+
+### 抓取头限制与两种用法
+
+订阅抓取在 FlClash 的 Dart app 层，core 无法注入
+`User-Agent: Anywhere` 与 `X-Anywhere-Format: ajson/1` 双头；服务端
+是否回 ajson 取决于它对 app 现有请求头的判断。因此：
+
+- **粘贴订阅链接直导入**：服务端回 ajson 时，校验被拒 → app 走
+  convert → 节点导入（含 Nowhere 节点，默认参数如上）；服务端回
+  Clash YAML/链接列表时走原有路径。能否拿到 ajson 取决于服务端，
+  core 侧无法保证。
+- **proxy-provider 包装配置（确定方案）**：把订阅写成一个
+  proxy-provider，http 源自带双头，服务端按 ajson 回，core 解析
+  provider 内容。模板（占位符替换为真实订阅链接，链接只填手机
+  本地）：
+
+```yaml
+proxy-providers:
+  ajson-sub:
+    type: http
+    url: "<订阅链接>"
+    interval: 3600
+    header:
+      User-Agent: ["Anywhere"]
+      X-Anywhere-Format: ["ajson/1"]
+    health-check:
+      enable: true
+      url: https://www.gstatic.com/generate_204
+      interval: 300
+proxy-groups:
+  - name: 节点选择
+    type: select
+    use: [ajson-sub]
+rules:
+  - MATCH,节点选择
+```
+
+注意 provider 路径只取 proxies：ajson 文档的 name/usage/icon 与
+自带分组不进 profile，分组与规则由包装配置自己写；sudoku 节点会被
+quarantine 置灰（本 core 不支持 Sudoku）。
+
+验证：新增三处接入点单元测试（合成样本，含 flow-style 不误伤、
+base64 包裹、sudoku 保留、零可用报错）；concord-config 全测试
+467 passed（lib，含 ajson 16 + 新增 3）；cargo check
+config/proxy/engine 零警告；clippy concord-config --all-targets
+-D warnings 通过；fmt（config/proxy）通过；nowhere 单元测试
+28 passed / 7 ignored；TCP loopback 互通回归 4/4（Morph 开
+AES+core+fade，`integration/interop-097.sh tcp 1`；UoT echo 全路径
+仍因 VM 禁 UDP sendto 跳过，QUIC 互通仍未验证）。
+
+新包：FlClash-0.9.7-nowhere5-arm64.apk，49,902,508 字节，
+SHA256 f6185ef8d5011bc9cfd4d37010d4b569aee205acb00df0e4d9bcdc00a73d3873，
+同 keystore 签名（v2+v3 verify 通过，导出符号与官方一致，APK 内嵌
+libconcord.so 哈希与构建产物一致）可覆盖安装 nowhere4。patch 已
+更新（nowhere-concord-097.patch，45 文件，含 ajson 模块；已验证可
+干净 apply 到 Concord 基线 75f4014）。打包脚本
+`packaging/swap-and-sign-nowhere5.sh`（build 仍用
+build-libconcord-097.sh）。
+
+真机验证方法：覆盖安装 nowhere5 后，(1) 粘贴订阅链接导入，看
+Nowhere 节点是否出现且参数为 morph/core/aes/fade（服务端回 ajson
+时）；(2) 或导入上面的 provider 包装配置（链接填本地），看节点
+列表与测速；sudoku 节点置灰属预期。两者都失败时看 FlClash 日志里
+是校验拒绝后 convert 报错，还是服务端根本没回 ajson。

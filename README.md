@@ -1,8 +1,8 @@
 # flclash-nowhere
 
-把 [Nowhere](https://github.com/NodePassProject/Nowhere) 协议整合进 [FlClash](https://github.com/chen08209/FlClash) 的 Concord 内核：在 Clash YAML 中新增 `type: nowhere` 出站，支持 TCP（TLS 1.3）与 UDP（QUIC）双载体、Morph 掩码（grade core + cipher aes + prelude-policy fade）。
+把 [Nowhere](https://github.com/NodePassProject/Nowhere) 协议整合进 [FlClash](https://github.com/chen08209/FlClash) 的 Concord 内核：在 Clash YAML 中新增 `type: nowhere` 出站，支持 TCP（TLS 1.3）与 UDP（QUIC）双载体、Morph 掩码（grade core + cipher aes + prelude-policy fade）。另支持 Anywhere 的 ajson 订阅直导入：订阅转换与 proxy-provider 内容均可解析 ajson（Nowhere 节点默认 morph/core/aes/fade），ajson 文档本身不是 profile、校验层会拒绝并逼 app 走转换（详见 REPORT.md 的 ajson 章节，含带 `User-Agent: Anywhere` + `X-Anywhere-Format: ajson/1` 双头的 provider 包装模板）。
 
-Nowhere protocol integration for FlClash's Concord core: adds a `type: nowhere` outbound to Clash YAML, with TCP (TLS 1.3) and UDP (QUIC) carriers and Morph masking (grade core, cipher aes, prelude-policy fade).
+Nowhere protocol integration for FlClash's Concord core: adds a `type: nowhere` outbound to Clash YAML, with TCP (TLS 1.3) and UDP (QUIC) carriers and Morph masking (grade core, cipher aes, prelude-policy fade). It also reads Anywhere's ajson subscription format where a subscription's proxies are taken (subscription conversion and proxy-provider content), defaulting Nowhere nodes to morph/core/aes/fade; an ajson document loaded as a profile is refused so the host falls back to converting it (see the ajson section of REPORT.md, including a provider wrapper template carrying the `User-Agent: Anywhere` + `X-Anywhere-Format: ajson/1` headers).
 
 ## 基线 / Baseline
 

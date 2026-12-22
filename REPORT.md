@@ -733,3 +733,45 @@ Nowhere 节点是否出现且参数为 morph/core/aes/fade（服务端回 ajson
 时）；(2) 或导入上面的 provider 包装配置（链接填本地），看节点
 列表与测速；sudoku 节点置灰属预期。两者都失败时看 FlClash 日志里
 是校验拒绝后 convert 报错，还是服务端根本没回 ajson。
+
+## ajson 用量显示（2026-12-22，nowhere6）
+
+真机反馈：nowhere5 直导入 ajson 成功但看不到用量。溯源结论（FlClash
+0.9.7 Dart 源码 + Concord core）：配置页用量只认 Dart 抓取层解析的
+`subscription-userinfo` 响应头，convert 响应 Dart 只读 `proxies` 数组、
+兄弟字段丢弃，校验返回类型只有错误字符串——只换 libconcord.so 无法
+让配置页显示用量；该 ajson 响应显然没发该头（或 total=0）。ajson
+正文 `usage` 此前已解析但在 convert/provider 边界被丢弃。
+
+nowhere6 三件套：
+
+1. **直导入可见兜底**：convert 列表末尾追加只读信息节点
+   `用量 已用 X/Y · 剩余 Z · 到期 YYYY-MM-DD`（type ss、127.0.0.1:1
+   死节点，fail-closed：测速失败被自动组跳过，误选只断不断漏；
+   已用=upload+download，1024 进制，total 缺失写「不限量」，
+   到期为 UTC 日期）。用量是导入/刷新那一刻的快照，刷新订阅后更新。
+   格式化在 `crates/config/src/ajson/mod.rs` `usage_info_node`。
+2. **convert 正规通道**：`ProxyList` 新增可选 `subscriptionInfo`
+   （skip_serializing_if，非 ajson 响应字节不变），engine/api 透传
+   ajson usage；当前 app 不读，为 app 将来接显示铺路。
+3. **provider 正规通道**：provider 内容的 ajson usage 逐字段覆盖
+   响应头 figures 并复用 `.subscription-info` 旁车落盘，
+   `provider.list/get` 的 `subscriptionInfo` 有值，app 代理页
+   provider 列表可显示（provider 包装配置用法）。
+
+验证：concord-config 469 passed（含用量格式化/convert 尾节点/
+provider usage 新测试）；group provider 63 passed；nowhere 单元
+28 passed/7 ignored；clippy 改动 crate --all-targets -D warnings
+通过；fmt 通过；TCP loopback 互通回归 4/4。engine 的
+udp_quota 测试因 VM 禁 UDP（PermissionDenied）失败，与本次无关。
+QUIC 互通仍未验证。
+
+新包：FlClash-0.9.7-nowhere6-arm64.apk，49,906,604 字节，
+SHA256 0357aebb7a8142c468883bd48cec66175f7ac4bd2a037e1c83124d52c311f7b3，
+同 keystore 签名（v2+v3 verify 通过，导出符号与官方一致）可覆盖
+安装 nowhere5。打包脚本 `packaging/swap-and-sign-nowhere6.sh`。
+
+真机验证方法：覆盖安装 nowhere6 后刷新 ajson 订阅（配置页下拉/
+更新），进代理页节点列表滚到底部，应看到「用量 已用 X/Y · 剩余 Z
+· 到期 …」节点；不要选中它。配置页卡片仍不显示用量（app 层限制，
+见上）。provider 包装配置用法则在代理页 provider 列表看用量条。

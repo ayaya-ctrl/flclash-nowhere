@@ -52,6 +52,29 @@ index 37e1ce2..aae1d4d 100644
  | `proxy::openvpn::config::MIN_MTU` | IPv6 minimum link MTU 1280, RFC 8200 §5, as `proxy::wireguard::config::MIN_MTU` |
  | `proxy::openvpn::data::BLOCK` | AES block size 16 (FIPS 197 §3.1), the CBC IV and padding unit; mihomo DataChannelCBCIVSize = aes.BlockSize (`transport/openvpn/data.go:25`) |
  | `proxy::openvpn::data::IMPLICIT_IV` | OpenVPN AEAD nonce = packet id (4) ‖ the first 8 bytes of the implicit IV from the key block; mihomo DataChannelIVSize = 12 (`transport/openvpn/data.go:24`) |
+diff --git a/crates/api/src/control/profile.rs b/crates/api/src/control/profile.rs
+index 797e51d..666e850 100644
+--- a/crates/api/src/control/profile.rs
++++ b/crates/api/src/control/profile.rs
+@@ -74,11 +74,17 @@ impl Control {
+         &self,
+         params: ConvertSubscriptionParams,
+     ) -> Result<ProxyList, ApiError> {
+-        let proxies = ops::convert_proxies(self.read_scope(), params.profile.path)
++        let (proxies, usage) = ops::convert_proxies(self.read_scope(), params.profile.path)
+             .await
+             .map_err(data_error)?;
+         Ok(ProxyList {
+             proxies: proxies.into_iter().map(Value::Object).collect(),
++            subscription_info: usage.map(|usage| SubscriptionInfo {
++                upload: usage.upload.unwrap_or(0),
++                download: usage.download.unwrap_or(0),
++                total: usage.total.unwrap_or(0),
++                expire: usage.expire.unwrap_or(0),
++            }),
+         })
+     }
+ 
 diff --git a/crates/common/src/outbound.rs b/crates/common/src/outbound.rs
 index 589fa62..d047d1d 100644
 --- a/crates/common/src/outbound.rs
@@ -1540,10 +1563,10 @@ index 0000000..c3f728e
 +}
 diff --git a/crates/config/src/ajson/mod.rs b/crates/config/src/ajson/mod.rs
 new file mode 100644
-index 0000000..281f58d
+index 0000000..de18d7b
 --- /dev/null
 +++ b/crates/config/src/ajson/mod.rs
-@@ -0,0 +1,526 @@
+@@ -0,0 +1,656 @@
 +//! Anywhere's ajson subscription format, read into the same
 +//! [`RawConfig`] a Clash YAML profile produces: the proxies as
 +//! Clash-shaped maps, one select group over them and a `MATCH` rule, so
@@ -1999,6 +2022,136 @@ index 0000000..281f58d
 +    }
 +}
 +
++/// A read-only node carrying the subscription usage in its name.
++///
++/// The host app shows profile usage only from the
++/// `subscription-userinfo` response header, which an ajson endpoint may
++/// not send, and the convert response has no metadata channel the app
++/// reads. Appending this node at the end of the converted list is the
++/// one place the usage stays visible. It points at a refused local
++/// port, so it fails closed: health checks mark it dead, automatic
++/// groups skip it, and selecting it by hand breaks that group visibly
++/// instead of leaking traffic direct. `None` when the document carries
++/// no upload/download figure at all.
++pub fn usage_info_node(usage: &AjsonUsage, existing: &[Map]) -> Option<Map> {
++    if usage.upload.is_none() && usage.download.is_none() {
++        return None;
++    }
++    let used = usage
++        .upload
++        .unwrap_or(0)
++        .saturating_add(usage.download.unwrap_or(0));
++    let mut name = match usage.total {
++        Some(total) if total > 0 => {
++            let remaining = total.saturating_sub(used).max(0);
++            format!(
++                "用量 已用 {} · 剩余 {}",
++                format_pair(used, total),
++                format_bytes(remaining)
++            )
++        }
++        _ => format!("用量 已用 {} · 不限量", format_bytes(used)),
++    };
++    if let Some(expire) = usage.expire.filter(|value| *value > 0) {
++        name.push_str(&format!(" · 到期 {}", format_date(expire)));
++    }
++    let taken: HashSet<&str> = existing
++        .iter()
++        .filter_map(|proxy| proxy.get("name").and_then(Value::as_str))
++        .collect();
++    if taken.contains(name.as_str()) {
++        let base = name.clone();
++        let mut suffix = 2;
++        while taken.contains(name.as_str()) {
++            name = format!("{base} ({suffix})");
++            suffix += 1;
++        }
++    }
++    let mut node = Map::new();
++    node.insert("name".into(), json!(name));
++    node.insert("type".into(), json!("ss"));
++    node.insert("server".into(), json!("127.0.0.1"));
++    node.insert("port".into(), json!(1));
++    node.insert("cipher".into(), json!("aes-128-gcm"));
++    node.insert("password".into(), json!("usage"));
++    node.insert("udp".into(), json!(false));
++    Some(node)
++}
++
++const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
++
++fn scaled(bytes: i64) -> (f64, usize) {
++    let mut value = bytes.max(0) as f64;
++    let mut unit = 0;
++    while value >= 1024.0 && unit < UNITS.len() - 1 {
++        value /= 1024.0;
++        unit += 1;
++    }
++    (value, unit)
++}
++
++fn format_scaled(value: f64) -> String {
++    let text = if value >= 100.0 {
++        format!("{value:.0}")
++    } else if value >= 10.0 {
++        format!("{value:.1}")
++    } else {
++        format!("{value:.2}")
++    };
++    if text.contains('.') {
++        text.trim_end_matches('0').trim_end_matches('.').to_string()
++    } else {
++        text
++    }
++}
++
++fn format_bytes(bytes: i64) -> String {
++    let (value, unit) = scaled(bytes);
++    format!(
++        "{} {}",
++        format_scaled(value),
++        UNITS.get(unit).copied().unwrap_or("TB")
++    )
++}
++
++/// `used/total` in the total's unit when both share it, so the pair
++/// reads `12.34/100 GB`; otherwise each side carries its own unit.
++fn format_pair(used: i64, total: i64) -> String {
++    let (_, total_unit) = scaled(total);
++    let divisor = 1024f64.powi(total_unit as i32);
++    let used_scaled = used.max(0) as f64 / divisor;
++    if used_scaled >= 0.01 || used == 0 {
++        format!(
++            "{}/{} {}",
++            format_scaled(used_scaled),
++            format_scaled(total as f64 / divisor),
++            UNITS.get(total_unit).copied().unwrap_or("TB")
++        )
++    } else {
++        format!("{}/{}", format_bytes(used), format_bytes(total))
++    }
++}
++
++/// UTC `YYYY-MM-DD` for a Unix timestamp (civil-from-days, no deps).
++fn format_date(expire: i64) -> String {
++    let days = expire.div_euclid(86_400) + 719_468;
++    let era = days.div_euclid(146_097);
++    let day_of_era = days.rem_euclid(146_097);
++    let year_of_era =
++        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
++    let year = year_of_era + era * 400;
++    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
++    let month_prime = (5 * day_of_year + 2) / 153;
++    let day = day_of_year - (153 * month_prime + 2) / 5 + 1;
++    let month = if month_prime < 10 {
++        month_prime + 3
++    } else {
++        month_prime - 9
++    };
++    let year = if month <= 2 { year + 1 } else { year };
++    format!("{year:04}-{month:02}-{day:02}")
++}
++
 +pub fn parse_ajson(text: &str) -> Result<AjsonSubscription> {
 +    let document = json5::parse(text)?;
 +    let Some(doc) = document.as_object() else {
@@ -2072,15 +2225,15 @@ index 0000000..281f58d
 +mod tests;
 diff --git a/crates/config/src/ajson/tests.rs b/crates/config/src/ajson/tests.rs
 new file mode 100644
-index 0000000..e3a5546
+index 0000000..a8117aa
 --- /dev/null
 +++ b/crates/config/src/ajson/tests.rs
-@@ -0,0 +1,516 @@
+@@ -0,0 +1,561 @@
 +#![allow(clippy::unwrap_used, reason = "test code")]
 +
 +use serde_json::Value;
 +
-+use super::{is_ajson, parse_ajson};
++use super::{AjsonUsage, is_ajson, parse_ajson, usage_info_node};
 +use crate::proxy::ProxyKind;
 +use crate::{LoadOptions, Map, Platform, Profile, load_raw};
 +
@@ -2592,8 +2745,53 @@ index 0000000..e3a5546
 +    let warnings = parse_ajson(&text).unwrap().raw.report.read(Platform::Linux);
 +    assert_eq!(warnings[0].code(), "proxy_quarantined");
 +}
++
++#[test]
++fn usage_info_node_formats_and_dedupes() {
++    let gib = 1024 * 1024 * 1024;
++    let usage = AjsonUsage {
++        upload: Some(gib),
++        download: Some(11 * gib + gib / 3),
++        total: Some(100 * gib),
++        expire: Some(1798675200),
++    };
++    let node = usage_info_node(&usage, &[]).unwrap();
++    assert_eq!(node["type"], "ss");
++    assert_eq!(node["server"], "127.0.0.1");
++    let name = node["name"].as_str().unwrap();
++    assert!(
++        name.starts_with("用量 已用 12.3/100 GB · 剩余 87.7 GB"),
++        "{name}"
++    );
++    assert!(name.ends_with("到期 2026-12-31"), "{name}");
++    assert!(!name.contains(','));
++
++    // No figures at all: no node. Missing total: unlimited.
++    assert!(usage_info_node(&AjsonUsage::default(), &[]).is_none());
++    let usage = AjsonUsage {
++        download: Some(512),
++        ..Default::default()
++    };
++    let node = usage_info_node(&usage, &[]).unwrap();
++    assert_eq!(node["name"], "用量 已用 512 B · 不限量");
++
++    // Over total: remaining clamps to zero; expire 0 is omitted.
++    let usage = AjsonUsage {
++        upload: Some(2 * gib),
++        download: None,
++        total: Some(gib),
++        expire: Some(0),
++    };
++    let node = usage_info_node(&usage, &[]).unwrap();
++    assert_eq!(node["name"], "用量 已用 2/1 GB · 剩余 0 B");
++
++    // A real node already carrying the name forces a suffix.
++    let existing = vec![node.clone()];
++    let again = usage_info_node(&usage, &existing).unwrap();
++    assert_eq!(again["name"], "用量 已用 2/1 GB · 剩余 0 B (2)");
++}
 diff --git a/crates/config/src/lib.rs b/crates/config/src/lib.rs
-index 5e50b32..0d7b198 100644
+index 5e50b32..cf7a3cc 100644
 --- a/crates/config/src/lib.rs
 +++ b/crates/config/src/lib.rs
 @@ -1,5 +1,6 @@
@@ -2603,19 +2801,41 @@ index 5e50b32..0d7b198 100644
  pub mod base;
  pub mod builtin;
  pub mod compose;
-@@ -37,6 +38,7 @@ pub mod yaml;
+@@ -37,11 +38,12 @@ pub mod yaml;
  
  pub type Map = serde_json::Map<String, serde_json::Value>;
  
-+pub use ajson::{AjsonSubscription, AjsonUsage, is_ajson, parse_ajson};
++pub use ajson::{AjsonSubscription, AjsonUsage, is_ajson, parse_ajson, usage_info_node};
  pub use base::{ProfileBase, ProfileOutbound, is_match_rule, profile_base};
  pub use error::{ConfigError, Result};
  pub use mitm::MitmDef;
+ pub use profile::{LoadOptions, Profile, load, load_raw, load_str};
+-pub use provider::parse_provider_content_bounded;
++pub use provider::{parse_provider_content_bounded, parse_provider_content_bounded_with_usage};
+ pub use proxy::{Capabilities, ProxyDef, ProxyKind, ProxyParse, Quarantined, parse_proxy};
+ pub use raw::{RawConfig, parse_raw, parse_raw_str, parse_raw_with_key, raw_to_yaml};
+ pub use report::{
 diff --git a/crates/config/src/provider.rs b/crates/config/src/provider.rs
-index 74a5dba..628ed27 100644
+index 74a5dba..621747b 100644
 --- a/crates/config/src/provider.rs
 +++ b/crates/config/src/provider.rs
-@@ -573,6 +573,16 @@ pub fn parse_provider_content_bounded(
+@@ -568,22 +568,44 @@ pub fn parse_provider_content_bounded(
+     age_secret_key: Option<&str>,
+     decrypt_limit: u64,
+ ) -> Result<Vec<Map>> {
++    Ok(parse_provider_content_bounded_with_usage(bytes, age_secret_key, decrypt_limit)?.0)
++}
++
++/// As [`parse_provider_content_bounded`], but also returns the ajson
++/// document's usage so the provider can report it through the regular
++/// subscription-info channel instead of the response header alone.
++pub fn parse_provider_content_bounded_with_usage(
++    bytes: &[u8],
++    age_secret_key: Option<&str>,
++    decrypt_limit: u64,
++) -> Result<(Vec<Map>, Option<crate::AjsonUsage>)> {
+     let keys: Vec<&str> = age_secret_key
+         .filter(|k| !k.is_empty())
          .into_iter()
          .collect();
      let plain = crypt::decrypt_config_bounded(bytes, &keys, decrypt_limit)?;
@@ -2627,12 +2847,36 @@ index 74a5dba..628ed27 100644
 +    if let Ok(text) = std::str::from_utf8(&plain)
 +        && crate::ajson::is_ajson(text)
 +    {
-+        return Ok(crate::ajson::parse_ajson(text)?.raw.proxies);
++        let parsed = crate::ajson::parse_ajson(text)?;
++        return Ok((parsed.raw.proxies, parsed.usage));
 +    }
      let parsed = std::str::from_utf8(&plain)
          .map_err(|_| ConfigError::new("yaml: invalid leading UTF-8 octet"))
          .and_then(|text| yaml::parse_document(text.strip_prefix('\u{feff}').unwrap_or(text)));
-@@ -1055,6 +1065,36 @@ mod tests {
+     let proxies = match parsed {
+         Ok(mut doc) => doc.root.remove("proxies"),
+         Err(yaml_err) => {
+-            return share_link::decode_subscription_bytes(&plain)
++            return share_link::decode_subscription_bytes_with_usage(&plain)
+                 .map_err(|link_err| ConfigError::new(format!("{yaml_err}, {link_err}")));
+         }
+     };
+-    match proxies {
++    let proxies = match proxies {
+         None | Some(Value::Null) => Err(ConfigError::new("file must have a `proxies` field")),
+         Some(Value::Array(items)) => items
+             .into_iter()
+@@ -597,7 +619,8 @@ pub fn parse_provider_content_bounded(
+         Some(_) => Err(ConfigError::new(
+             "yaml: unmarshal errors: cannot unmarshal a non-sequence into proxies",
+         )),
+-    }
++    }?;
++    Ok((proxies, None))
+ }
+ 
+ #[cfg(test)]
+@@ -1055,6 +1078,48 @@ mod tests {
          assert!(parse_provider_content_bounded(b"garbage without links", None, limit).is_err());
      }
  
@@ -2657,6 +2901,18 @@ index 74a5dba..628ed27 100644
 +        // and a flow-style Clash document is not claimed as ajson.
 +        let empty = br#"{"anywhere": 1, "proxies": [{"name": "x", "protocol": "direct"}]}"#;
 +        assert!(parse_provider_content_bounded(empty, None, limit).is_err());
++        // Usage comes back beside the proxies, with no info node
++        // polluting the provider's node set.
++        let with_usage = br#"{"anywhere": 1,
++            "usage": {"upload": 1, "download": 2, "total": 100, "expire": 1798675200},
++            "proxies": [
++                {"name": "nw", "protocol": "nowhere", "server": "n.example.com", "port": 8848,
++                 "key": "0123456789abcdef0123456789abcdef"}
++            ]}"#;
++        let (proxies, usage) =
++            parse_provider_content_bounded_with_usage(with_usage, None, limit).unwrap();
++        assert_eq!(proxies.len(), 1);
++        assert_eq!(usage.unwrap().download, Some(2));
 +        let flow = br#"{"proxies": [{"name": "a", "type": "direct"}]}"#;
 +        assert_eq!(
 +            parse_provider_content_bounded(flow, None, limit)
@@ -2964,10 +3220,36 @@ index c03a808..517da5f 100644
      fn type_errors_in_scalars_are_hard_errors() {
          assert!(parse_raw(b"mixed-port: abc\n").is_err());
 diff --git a/crates/config/src/share_link/decode.rs b/crates/config/src/share_link/decode.rs
-index d6a1ab8..60fb395 100644
+index d6a1ab8..87cf9dd 100644
 --- a/crates/config/src/share_link/decode.rs
 +++ b/crates/config/src/share_link/decode.rs
-@@ -22,6 +22,17 @@ pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
+@@ -14,6 +14,25 @@ pub fn decode_subscription_text(text: &str) -> Result<Vec<Map>> {
+ }
+ 
+ pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
++    let (mut proxies, usage) = decode_subscription_bytes_with_usage(bytes)?;
++    // The converted list is what the host writes into a profile; the
++    // usage rides along as a trailing read-only node because no
++    // metadata channel reaches the profile the host displays.
++    if let Some(usage) = usage
++        && let Some(node) = crate::ajson::usage_info_node(&usage, &proxies)
++    {
++        proxies.push(node);
++    }
++    Ok(proxies)
++}
++
++/// As [`decode_subscription_bytes`], but also returns the ajson
++/// document's usage (absent for every other subscription shape) and
++/// does not append the usage info node, for callers that carry the
++/// usage through a real channel instead.
++pub fn decode_subscription_bytes_with_usage(
++    bytes: &[u8],
++) -> Result<(Vec<Map>, Option<crate::AjsonUsage>)> {
+     let decoded = if bytes.windows(3).any(|window| window == b"://") {
+         None
+     } else {
+@@ -22,6 +41,18 @@ pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
              .and_then(|text| decode_base64_std(text).or_else(|| decode_base64_url(text)))
      };
      let data = decoded.as_deref().unwrap_or(bytes);
@@ -2980,27 +3262,39 @@ index d6a1ab8..60fb395 100644
 +    if let Ok(text) = std::str::from_utf8(data)
 +        && crate::ajson::is_ajson(text)
 +    {
-+        return Ok(crate::ajson::parse_ajson(text)?.raw.proxies);
++        let parsed = crate::ajson::parse_ajson(text)?;
++        return Ok((parsed.raw.proxies, parsed.usage));
 +    }
      let mut proxies = Vec::new();
      let mut names: HashMap<String, u32> = HashMap::new();
      for raw in data.split(|&byte| byte == b'\n') {
+@@ -46,7 +77,7 @@ pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
+             "convert v2ray subscribe error: format invalid",
+         ));
+     }
+-    Ok(proxies)
++    Ok((proxies, None))
+ }
+ 
+ fn trim_line_breaks(mut bytes: &[u8]) -> &[u8] {
 diff --git a/crates/config/src/share_link/mod.rs b/crates/config/src/share_link/mod.rs
-index 98018ec..79bf997 100644
+index 98018ec..4b93d81 100644
 --- a/crates/config/src/share_link/mod.rs
 +++ b/crates/config/src/share_link/mod.rs
-@@ -12,6 +12,9 @@ pub use decode::decode_subscription_text as decode_subscription;
+@@ -10,7 +10,10 @@ use crate::Map;
  
- pub use decode::decode_subscription_bytes;
+ pub use decode::decode_subscription_text as decode_subscription;
  
+-pub use decode::decode_subscription_bytes;
++pub use decode::{decode_subscription_bytes, decode_subscription_bytes_with_usage};
++
 +/// The Xray `extra` mapping, shared with the ajson reader.
 +pub(crate) use xhttp::apply_extra as apply_xhttp_extra;
-+
+ 
  pub fn decode_link(line: &str) -> Vec<Map> {
      decode::decode_subscription_text(line).unwrap_or_default()
- }
 diff --git a/crates/config/src/share_link/tests.rs b/crates/config/src/share_link/tests.rs
-index 28846bf..57ae8bd 100644
+index 28846bf..2dcf8b1 100644
 --- a/crates/config/src/share_link/tests.rs
 +++ b/crates/config/src/share_link/tests.rs
 @@ -451,6 +451,46 @@ fn subscriptions_accept_url_safe_base64() {
@@ -3050,6 +3344,40 @@ index 28846bf..57ae8bd 100644
  #[test]
  fn hysteria2_port_hopping_links() {
      let proxies =
+@@ -778,3 +818,33 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query()
+     assert_eq!(ssr("remarks=bm9kZQ")[0]["name"], "node");
+     assert!(ssr("remarks=bm9kZQ&bad=%zz").is_empty());
+ }
++
++#[test]
++fn an_ajson_usage_rides_the_convert_list_as_a_trailing_node() {
++    let text = r#"{"anywhere": 1,
++        "usage": {"upload": 1073741824, "download": 1073741824,
++                  "total": 107374182400, "expire": 1798675200},
++        "proxies": [
++            {"name": "nw", "protocol": "nowhere", "server": "n.example.com", "port": 8848,
++             "key": "0123456789abcdef0123456789abcdef"}
++        ]}"#;
++    let proxies = decode_subscription(text).unwrap();
++    assert_eq!(proxies.len(), 2);
++    assert_eq!(proxies[0]["name"], "nw");
++    assert_eq!(proxies[1]["type"], "ss");
++    assert_eq!(proxies[1]["server"], "127.0.0.1");
++    assert!(
++        proxies[1]["name"]
++            .as_str()
++            .unwrap()
++            .starts_with("用量 已用 2/100 GB"),
++        "{}",
++        proxies[1]["name"]
++    );
++    // The with-usage variant returns the figures and no info node, for
++    // callers carrying usage through a real channel (providers).
++    let (proxies, usage) =
++        super::decode::decode_subscription_bytes_with_usage(text.as_bytes()).unwrap();
++    assert_eq!(proxies.len(), 1);
++    assert_eq!(usage.unwrap().total, Some(107374182400));
++}
 diff --git a/crates/config/tests/golden/proxies_t1.json b/crates/config/tests/golden/proxies_t1.json
 index 5073729..49e89b0 100644
 --- a/crates/config/tests/golden/proxies_t1.json
@@ -3083,6 +3411,171 @@ index f06289f..6678b5b 100644
    - {name: sq, type: shadowquic, server: 192.0.2.25, port: 443, username: u, password: p, sni: example.test}
    - {name: naive, type: naive, server: 192.0.2.26, port: 443, username: u, password: p, sni: example.test, insecure-concurrency: 2, headers: {X-Foo: bar}, udp: true, udp-over-tcp: true}
 +  - {name: nowhere, type: nowhere, server: 192.0.2.27, port: 8848, key: 0123456789abcdef0123456789abcdef, network: tcp, morph: true, grade: core, cipher: aes, prelude-policy: fade, udp: true}
+diff --git a/crates/engine/src/ops.rs b/crates/engine/src/ops.rs
+index 99252a2..0fbf7b6 100644
+--- a/crates/engine/src/ops.rs
++++ b/crates/engine/src/ops.rs
+@@ -271,10 +271,20 @@ pub fn validate_proxies(proxies: &[Map]) -> Vec<ValidationIssue> {
+     issues
+ }
+ 
+-pub async fn convert_proxies(scope: CallerScope, path: String) -> Result<Vec<Map>, Failure> {
++pub async fn convert_proxies(
++    scope: CallerScope,
++    path: String,
++) -> Result<(Vec<Map>, Option<concord_config::AjsonUsage>), Failure> {
+     on_parse_stack(move || {
+         let bytes = read_within(&scope, &path, u64::MAX)?;
+-        share_link::decode_subscription_bytes(&bytes).map_err(Failure::Config)
++        let (mut proxies, usage) =
++            share_link::decode_subscription_bytes_with_usage(&bytes).map_err(Failure::Config)?;
++        if let Some(usage) = usage
++            && let Some(node) = concord_config::usage_info_node(&usage, &proxies)
++        {
++            proxies.push(node);
++        }
++        Ok((proxies, usage))
+     })
+     .await?
+ }
+diff --git a/crates/engine/tests/profile_read_bound.rs b/crates/engine/tests/profile_read_bound.rs
+index f70c823..5c06925 100644
+--- a/crates/engine/tests/profile_read_bound.rs
++++ b/crates/engine/tests/profile_read_bound.rs
+@@ -143,8 +143,9 @@ async fn a_subscription_is_not_held_to_the_profile_limit() {
+     let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+     file.set_len(u64::from(u32::MAX) + 4).unwrap();
+     let path = path.to_str().unwrap().to_string();
+-    let proxies = concord_engine::ops::convert_proxies(CallerScope::Standalone, path)
++    let (proxies, usage) = concord_engine::ops::convert_proxies(CallerScope::Standalone, path)
+         .await
+         .unwrap();
+     assert_eq!(proxies.len(), 1);
++    assert_eq!(usage, None);
+ }
+diff --git a/crates/group/src/provider/mod.rs b/crates/group/src/provider/mod.rs
+index 2095c64..71f09a8 100644
+--- a/crates/group/src/provider/mod.rs
++++ b/crates/group/src/provider/mod.rs
+@@ -12,7 +12,10 @@ use concord_common::budget::{ByteBudget, DEFAULT_RESOURCE_LIMIT};
+ use concord_common::sync::lock;
+ use concord_common::{CoreEvent, Fetch, Refresh, ResourceKind, ResourcePhase, ResourceUpdate};
+ use concord_config::LoadReport;
+-use concord_config::provider::{ProxyProviderDef, ProxySource, parse_provider_content_bounded};
++use concord_config::provider::{
++    ProxyProviderDef, ProxySource, parse_provider_content_bounded,
++    parse_provider_content_bounded_with_usage,
++};
+ use concord_download::{FetchRequest, download_spilled};
+ use md5::{Digest, Md5};
+ use serde_json::{Map, Value};
+@@ -154,7 +157,11 @@ pub(crate) fn items_from_maps(
+             }
+         }
+     }
+-    Ok(Content { items, report })
++    Ok(Content {
++        items,
++        report,
++        usage: None,
++    })
+ }
+ 
+ fn items_from_bytes(
+@@ -166,9 +173,12 @@ fn items_from_bytes(
+     decrypt_limit: u64,
+ ) -> Result<Content, ProviderError> {
+     let key = Some(def.age_secret_key.as_str()).filter(|key| !key.is_empty());
+-    let maps =
+-        parse_provider_content_bounded(bytes, key, decrypt_limit).map_err(ProviderError::Config)?;
+-    items_from_maps(def, factory, home, provider, maps).map_err(ProviderError::Content)
++    let (maps, usage) = parse_provider_content_bounded_with_usage(bytes, key, decrypt_limit)
++        .map_err(ProviderError::Config)?;
++    let mut content =
++        items_from_maps(def, factory, home, provider, maps).map_err(ProviderError::Content)?;
++    content.usage = usage;
++    Ok(content)
+ }
+ 
+ fn parse_provider_source(
+@@ -390,6 +400,29 @@ impl ProxyProvider {
+         }
+     }
+ 
++    /// Merges usage carried by the content itself (ajson) over the
++    /// response-header figures, field by field, and persists the
++    /// merged result in the same sidecar the header path uses.
++    fn save_usage(&self, usage: concord_config::AjsonUsage) {
++        let mut info = self.state().info.unwrap_or_default();
++        if let Some(value) = usage.upload {
++            info.upload = value;
++        }
++        if let Some(value) = usage.download {
++            info.download = value;
++        }
++        if let Some(value) = usage.total {
++            info.total = value;
++        }
++        if let Some(value) = usage.expire {
++            info.expire = value;
++        }
++        self.save_info(&format!(
++            "upload={}; download={}; total={}; expire={}",
++            info.upload, info.download, info.total, info.expire
++        ));
++    }
++
+     fn restore_info(&self) {
+         let Some(path) = self.file_path() else {
+             return;
+@@ -433,6 +466,9 @@ impl ProxyProvider {
+     }
+ 
+     fn apply(&self, content: Content) {
++        if let Some(usage) = content.usage {
++            self.save_usage(usage);
++        }
+         let version = self.nodes.load().version().wrapping_add(1);
+         self.nodes
+             .store(Arc::new(ProviderNodes::new(version, content)));
+diff --git a/crates/group/src/provider/nodes.rs b/crates/group/src/provider/nodes.rs
+index 64bd2a6..e09727a 100644
+--- a/crates/group/src/provider/nodes.rs
++++ b/crates/group/src/provider/nodes.rs
+@@ -9,6 +9,9 @@ use crate::node::{Ghost, Item, Leaf, Node};
+ pub(crate) struct Content {
+     pub items: Vec<Item>,
+     pub report: LoadReport,
++    /// Usage carried by the content itself (ajson), applied over the
++    /// response-header figures when the content is published.
++    pub usage: Option<concord_config::AjsonUsage>,
+ }
+ 
+ /// What a provider holds right now. A new content gives a new value with the
+@@ -23,7 +26,7 @@ pub struct ProviderNodes {
+ 
+ impl ProviderNodes {
+     pub(crate) fn new(version: u32, content: Content) -> Self {
+-        let Content { items, report } = content;
++        let Content { items, report, .. } = content;
+         let mut live = HashMap::new();
+         let mut ghosts = HashMap::new();
+         for (index, item) in items.iter().enumerate() {
+diff --git a/crates/proto/src/types/proxy.rs b/crates/proto/src/types/proxy.rs
+index 034c3ed..a171016 100644
+--- a/crates/proto/src/types/proxy.rs
++++ b/crates/proto/src/types/proxy.rs
+@@ -164,6 +164,10 @@ dto! {
+ 
+     pub struct ProxyList {
+         pub proxies: Vec<Json>,
++        /// Subscription usage when the converted document carries it
++        /// (ajson); absent for every other subscription shape.
++        #[serde(default, skip_serializing_if = "Option::is_none")]
++        pub subscription_info: Option<SubscriptionInfo>,
+     }
+ 
+     pub struct EncodeLinksParams {
 diff --git a/crates/proxy/src/build.rs b/crates/proxy/src/build.rs
 index d364fa3..39e0415 100644
 --- a/crates/proxy/src/build.rs

@@ -1,0 +1,634 @@
+# Nowhere 整合进 FlClash（Concord）— 报告
+
+日期：2026-12-21（合入与互通测试同日）。状态：**第一阶段（TCP 载体）已合入并与上游 Portal 完成 loopback 互通（Morph 开/关两轮）；第二阶段 QUIC 载体已实现并通过定向编译/单元测试，但本 VM 禁止一切 UDP sendto，QUIC 互通未能在本机验证（互通测试已写好，UDP 可用环境/真机可跑）。Android 打包已完成（换核路线，见文末「Android 打包」）。** patch 见 `nowhere-concord.patch`（含互通测试代码）。
+
+## 一句话结论
+
+Nowhere 的客户端（上游叫 Vector，Portal 是服务端）完全可以作为 Concord 的一个
+`type: nowhere` outbound 整合：许可证同为 GPL-3.0、Concord 已有全部所需依赖
+（tokio/rustls/quinn/aes/chacha20/sha2/hmac）、接入点只有 8 处机械改动。
+协议核心（认证、Morph、线格式、配置解析）已写成独立 crate 并通过上游固定
+测试向量；剩下的是 Concord 胶水层（TLS/QUIC 传输 + trait 实现）和真机互通测试。
+
+## 完成度清单
+
+| 部分 | 状态 |
+|---|---|
+| Nowhere 线协议研究（NW3/Morph/认证/帧格式） | ✅ `notes-nowhere-protocol.md` |
+| Concord 架构接入点研究 | ✅ `notes-concord-arch.md` |
+| v3.6.1→v3.6.2 线协议 diff | ✅ 仅重构，无线格式变化（用户服务端 3.6.1 兼容） |
+| 协议核心实现 `nowhere-core`（零依赖） | ✅ 编译通过，16/16 测试过 |
+| 上游向量验证（auth/Morph 密钥/AES TCP+UDP/prelude） | ✅ 全部命中 |
+| Clash 配置格式设计 | ✅ 见下 |
+| Concord 副本合入（config/proxy/common/tls 改动） | ✅ 8 处改动 + tls exporter 接口，见下 |
+| Concord cargo check/test | ✅ 定向验证通过，见「编译验证结果」 |
+| QUIC 载体（用户 udp 节点） | ✅ 已实现（第二阶段），定向编译/单元测试通过；互通未验证（VM 禁 UDP），见文末 |
+| Android 打包 / FlClash UI 表单 | ✅ 换核 APK 已产出（文末）；UI 表单未做（订阅 YAML 直通不需要改 app） |
+| 与真实 Portal 互通测试 | ✅ loopback 完成（TCP 路径），见「互通测试结果」；UoT 数据路径受 VM 限制未全验 |
+
+## 协议原理（摘要，详见 notes-nowhere-protocol.md）
+
+- 角色：Vector（客户端）→ Portal（服务端，用户新加坡节点）→ 目标；Egress 是
+  远程出口，客户端整合不需要。
+- 载体二选一：TCP = TLS 1.3（ALPN `nw3`，每 Flow 一条连接，不复用）；
+  UDP = QUIC（单连接多路复用，stream 开 Flow，DATAGRAM 载 UDP 包）。
+- 认证：Shared Key（32 位小写 hex，按 ASCII 字节用）经 HMAC 链派生角色钥匙；
+  AuthFrame = HMAC(vector_key, transport_byte ‖ TLS exporter)[..16]，绑定连接
+  不可重放。无版本字段、无能力协商，靠 ALPN + TLS 1.3 区分。
+- Flow：1 字节 FlowStart（0=TCP，1=UDP）+ SOCKS5 式目标地址（域名原样发给
+  出口解析），等 1 字节 SetupResult=READY 后才许发载荷（提前发会让 Flow 失败）。
+  TCP 载荷裸字节流；UDP body = 目标地址 ‖ 载荷，TCP 载体上用 UoT
+  （u16 长度前缀），QUIC 上用 DATAGRAM（4 字节头 + 分片/重组）。
+- Morph：配置预共享、不协商的掩码层。TCP 先发 64 字节认证 prelude + 12 字节
+  nonce，之后 TLS 流按记录结构选择性 XOR（Core：记录头全掩、appdata 载荷
+  不掩；Full：全掩）；UDP 每包 12 字节 nonce 前缀，Core 只掩首 25+尾 16 字节。
+  AES-128-CTR 与 ChaCha20 两种 mask cipher，**TCP 与 UDP 的 AES 初始化不同**
+  （已在实现中区分并用上游向量验证）。fade 只是 prelude 底图外观，不上线。
+  配置不一致时静默失败（挂到握手超时），排障先对配置。
+- 证书：Portal 默认自签名（SAN=localhost），客户端靠 `pin`（叶子证书 SHA-256）
+  验证；也可 CA 证书 + SNI。**用户节点是哪种、pin/sni 实际值未知，是连通的
+  前置未知项。**
+- 许可证：上游 GPL-3.0-only，与 Concord（GPL-3.0-or-later）整合兼容；
+  移植文件保留版权/SPDX 声明、标注修改。
+
+## 已实现：nowhere-core（`nowhere-core/`）
+
+零依赖 Rust crate（SHA256/HMAC/AES-128/ChaCha20 自实现，合入 Concord 时换成
+其已有 crate），模块：
+
+- `auth.rs`：Shared Key 校验、角色钥匙派生、AuthFrame。
+- `morph.rs`：Morph 密钥派生、TCP 记录掩码状态机（Core/Full、方向区分、
+  任意分片）、UDP datagram 掩码/解掩码、认证 prelude 编解码、fade/full8/low7
+  底图策略。
+- `wire.rs`：FlowStart/SetupResult、Target 编解码（含域名校验）、UDP body、
+  UoT 帧、QUIC DATAGRAM 头与 flow_id 派生。
+- `config.rs`：节点选项结构 + `nowhere://` 分享链接解析（默认值 morph 开、
+  grade core、cipher aes，省略不等于关 Morph）。
+
+验证：`cargo test` 16/16 通过（Rust 1.100.1，与 Concord 要求的 1.100 匹配），
+其中 auth 四组向量、Morph 派生向量、AES TCP/UDP 向量（含 2^40 偏移 seek）、
+prelude 固定向量均与上游 `vectors.json`/测试期望值逐字节一致；另有 TCP Core
+分片往返、datagram Core 边界长度（1/40/41/42/139/1200）往返测试。
+实现中发现并修复一个真 bug：TCP Core 发送侧须在掩码前解析明文记录头、
+接收侧在解掩码后解析，状态机已按方向拆分。
+
+## 配置格式设计（Clash YAML）
+
+与上游分享链接/Anywhere 参数对齐，字段 kebab-case，登记为 Concord T1 类型
+（先例 naive）：
+
+```yaml
+proxies:
+  - name: SG-Nowhere-TCP
+    type: nowhere
+    server: <portal-host>
+    port: 8848
+    key: "<32位小写hex Shared Key>"
+    network: tcp          # tcp = TLS 载体；udp = QUIC 载体
+    morph: true           # 默认 true（上游 3.6.0 起）
+    grade: core           # core（默认）| full
+    cipher: aes           # aes（默认，AES-128-CTR）| chacha
+    prelude-policy: fade  # fade（默认）| full8 | low7，仅外观
+    sni: ""               # 空 = 用 server；自签名 pin 模式可不填
+    pin: "<64位小写hex 证书SHA-256>"  # 空 = 系统 CA 验证
+    udp: true             # TCP 载体上 UDP 走 UoT
+```
+
+用户现有两条节点（TCP/UDP 各一，8848，Morph 开、AES、fade）迁移时还差三个值：
+Shared Key 本身、证书模式与 pin/sni、Anywhere 的 grade 实际值（推定 core，
+未验证）。这些不确认，协议全对也连不上且失败是静默超时。
+
+## Concord 合入方案（待批准后执行，详见 notes-concord-arch.md）
+
+必改 8 处：`crates/config/src/proxy/types.rs`（NowhereOpts + ProxyKind 变体）、
+`parse.rs`（T1 登记 + parse_nowhere）、`crates/common/src/outbound.rs`
+（OutboundKind::Nowhere）、`crates/proxy/src/lib.rs` + `build.rs`（模块+分发）、
+新建 `crates/proxy/src/nowhere/`（mod/wire/udp/tests，nowhere-core 代码移植
+进来并换用 Concord 已有 aes/chacha20/sha2/hmac）、`cargo xtask schema`
+重新生成 schema、`docs/compatibility.md` 加专节。条件改：capabilities.rs
+minimal 补必填字段、golden 样例、share_link 支持 `nowhere://`。
+不需要新 crate、不改 engine/group/tunnel/api；FlClash app 不改也能用
+（订阅 YAML 直通 core），改 app 只为手工编辑表单。
+
+传输层要点（第一阶段 TCP 载体）：
+- 每 Flow 一条 TLS 连接：egress.dial →（Morph 开：发 prelude+nonce，套
+  TcpMasker 包装流）→ rustls TLS 1.3 + ALPN nw3 + pin verifier → exporter
+  → AuthFrame+FlowStart+Target → 等 READY（缓冲早期载荷）→ 裸流转发。
+- UDP 走 UoT：同连接上 u16 长度帧，PacketSession 适配 dgram::StreamSession。
+- 实例级 Identity + 原子递增 Counter（prelude 防重放），进程重启换 Identity。
+- barred/dialer-proxy：TCP 载体天然走 egress.dial；QUIC 阶段须接
+  egress.carrier，否则学 mieru 在构建时明确拒绝，不许静默直连。
+
+第二阶段 QUIC 载体：复用 proxy/src/quic.rs::QuicLink + concord-quic；
+增量是 Morph UDP socket（逐包 nonce 前缀、GSO/GRO）、auth-on-stream-0
+连接共享状态机、DATAGRAM 路由/分片重组/背压。工作量明显大于第一阶段。
+
+## 阻塞（需要用户批准）
+
+复制 Concord 到 `flclash-nowhere/concord` 时触发了系统执行风险检查，明确要求
+不得构建/运行/编辑该副本内容，除非用户确认。因此 Concord 合入与
+`cargo check -p concord-config -p concord-proxy` 尚未执行。批准后预计：
+合入 8 处改动 → 定向 check/test（config 解析、capabilities、nowhere 模块）→
+schema 重新生成 → 产出 patch。VM 1.5 CPU/6GB，proxy 首次构建含
+BoringSSL/aws-lc C 构建，会慢但可控（限制 jobs、只查涉及 crate）。
+
+## 剩余工作与风险
+
+1. 用户批准后：Concord 合入 + 编译验证（第一阶段 TCP 载体）。
+2. 互通测试：需要一个测试 Portal（自建或用户提供测试节点参数；不要用生产
+   节点密钥做开发测试）。本地可用上游服务端二进制做 loopback interop，
+   但运行上游二进制同样需要批准。
+3. QUIC 载体第二阶段（用户 udp 节点要用）。
+4. Android 打包：Concord 的 libconcord.so 构建 + FlClash 集成，属发布工程，
+   不在本机验证范围；app 表单支持可后补。
+5. 最大风险：Morph Core TCP 偏移记账在真实 TLS 分片/部分写下的正确性
+   （已用向量+往返测试覆盖核心逻辑，真实流仍需 interop 验证）；证书模式
+   未知项；Anywhere grade 默认值未验证。
+
+## 合入与编译验证结果（2026-12-21，用户批准后执行）
+
+合入内容（`concord/` 副本，git 已暂存未提交，patch 在 `nowhere-concord.patch`）：
+
+- `crates/common/src/outbound.rs`：`OutboundKind::Nowhere` + `wire_name` + `is_l3=false`。
+- `crates/config`：`NowhereOpts`（含 `skip-cert-verify`，报告初稿未列、合入时补上，避免用户写了静默失效）、
+  `ProxyKind::Nowhere`、`type_name`/`server` 臂；`parse/nowhere.rs` 新解析器（Morph 默认开、
+  未知 grade/cipher/network/prelude-policy 值 quarantine 而非忽略、`tls`/`alpn`/`client-fingerprint`/
+  `reality-opts` 主动 ignore 并说明）；T1 登记 `"nowhere"`；golden t1 样例 + bless 后 json。
+- `crates/tls/src/connector.rs`：新增 `TlsConnector::tls13_only` 与 `connect_exporter`
+  （rustls buffered 路径导出 32 字节 exporter，label 由调用方给、context 为空 `Some(&[])`；
+  非 rustls 后端明确报错不静默回退）。这是原 8 处清单外的一处：Concord 原有抽象不暴露 exporter，
+  unbuffered 连接也无导出 API，只能走 buffered 路径。
+- `crates/proxy/src/nowhere/`：`mod.rs` 胶水层（egress.dial → Morph prelude+掩码流 → TLS 1.3/ALPN nw3
+  → AuthFrame+FlowStart(+Target) → 等 READY 后才返回流，READY 前不发载荷；dial deadline 全程生效；
+  实例级 identity + 原子 counter；`network: udp` 构建时明确 unsupported 隔离，不静默走 TCP）、
+  `udp.rs` UoT 分帧（与核心 `encode_uot` 逐字节交叉校验）、`auth/cipher/hash/morph/wire.rs`
+  为 nowhere-core 逐字移植（仅改模块路径、clippy allow 标注、3 处 clippy 风格修正），
+  自实现加密未换 Concord 的 aes/chacha20/sha2/hmac——保向量一致优先，换 crate 列为后续清理项。
+- `lib.rs`/`build.rs`/`capabilities.rs` 登记与 minimal 样例；`schema/config-schema.json`
+  经 `cargo xtask schema` 重新生成；`docs/compatibility.md` 加 Nowhere 专节。
+
+验证结果（`-j 2`，`CARGO_INCREMENTAL=0`，工具链 1.100.0 按仓库 rust-toolchain 自动安装）：
+
+- `cargo check -p concord-common -p concord-config` ✅；`cargo check -p concord-tls -p concord-proxy` ✅（零警告）。
+- `cargo test -p concord-proxy --lib nowhere` ✅ 19/19（含上游 auth/Morph/AES/prelude 向量、掩码流 duplex 往返、UoT 往返、build 行为）。
+- `cargo test -p concord-proxy --lib capabilities` ✅ 2/2（nowhere 最小节点可 parse+build）。
+- `cargo test -p concord-config --lib nowhere` ✅ 3 个新解析测试；`--test golden` ✅ 3/3（bless 后人工审过 diff）。
+- `cargo xtask schema --check` ✅；`cargo clippy -p concord-common -p concord-config -p concord-tls -p concord-proxy --lib -- -D warnings` ✅；`cargo fmt --check`（四 crate）✅。
+- 未跑：全 workspace 构建、group/engine 等依赖 crate 测试、xtask 源代码检查全集（tunables/ratchets/stream_policy 等）、
+  clippy --all-targets、Android 目标构建。VM 资源所限，按定向范围验证；xtask 检查可能对新增常数/文件行数提出登记要求，合入上游前需补跑。
+
+## 剩余工作（更新）
+
+1. **互通测试**：需要自建测试 Portal（不要用生产节点密钥）。本地 loopback interop 需运行上游服务端二进制，
+   另行批准；在此之前「能编译、向量对」不等于「能连通」——Morph Core 偏移记账在真实 TLS 分片/部分写、
+   exporter 导出路径、READY 时序都还没被真实对端验证过。
+2. **QUIC 载体第二阶段**（用户 udp 节点）：Morph UDP socket、auth-on-stream-0、DATAGRAM 路由/分片；
+   核心 datagram 代码已移植并带向量测试，但传输胶水未写，`network: udp` 目前构建期隔离。
+3. **Android 打包**：libconcord.so 构建 + FlClash 集成属发布工程；订阅 YAML 直通不需要改 app，
+   手工编辑表单（customProxyTypes 等）可后补。
+4. **用户节点迁移未知项**（不变）：Shared Key 本身、证书模式与 pin/sni 实际值、Anywhere grade 实际值。
+   三个值不确认，协议全对也连不上且静默超时。
+5. 后续清理：自实现加密换 Concord 已有 crate；`nowhere://` 分享链接 decode/encode；
+   xtask 检查全集与 reference-choices 常数登记。
+
+## 互通测试结果（2026-12-21，用户批准本地自建 Portal 后执行）
+
+方法：上游克隆（v3.6.2）源码构建 Portal（debug，`cargo build --locked -j 2`，未用预编译
+二进制/安装脚本），本地生成测试 Shared Key（存 `integration/test-key.txt`，可删；报告不写明文），
+Portal 只监听 127.0.0.1 高位端口、自签名证书、pin 取自启动日志。客户端为合入后的
+concord-proxy Nowhere outbound（`nowhere/mod.rs` 内 env 驱动的 `#[ignore]` 互通测试，
+经公开的 parse+build 路径构造，真实拨号），echo 目标在测试进程内 loopback。
+一键复跑：`integration/interop.sh`（Morph 开/关两轮；可传参单轮/单项）。
+
+结果（debug 构建，耗时仅量级参考）：
+
+| 用例 | Morph 开（AES-128-CTR+core+fade，同用户节点参数） | Morph 关 |
+|---|---|---|
+| TCP echo 1KiB | ✅ ~47ms | ✅ ~4ms |
+| TCP echo 4MiB 完整性 | ✅ ~379ms | ✅ ~99ms |
+| TCP 8 并发 Flow ×256KiB | ✅ ~590ms | ✅ ~101ms |
+| TCP 域名目标（Portal 侧解析 localhost） | ✅ | （同代码路径，未单测） |
+| 错误 key | ✅ 失败不挂死，但吃满 10s dial deadline（Morph prelude 认证失败被 Portal 静默丢弃，属上游设计） | ✅ 2.3ms 被拒（TLS unexpected-eof） |
+| UDP UoT associate 握手（READY） | ✅ | ✅ |
+| UDP UoT echo 全路径 | ⚠️ 未验证：本 VM 禁止一切 UDP sendto（EPERM，含 loopback），Portal 发往 echo 目标的 datagram 被静默丢弃；上游 Vector 对照实验同样被环境拦截，非客户端 bug。帧格式已与上游源码逐项核对（u16 BE 长度 + target‖payload，ATYP 与上游一致）且有单元交叉校验；测试内含环境探针，UDP 可用环境会自动跑全路径 | 同左 |
+
+互通中未发现需修复的 bug；Morph Core 偏移记账在真实 TLS 分片下、exporter 导出、
+READY 时序、prelude 防重放均被真实对端验证。Portal 日志仅有客户端未发 TLS
+close_notify 的提示（流直接 drop），不影响转发；如需优雅关闭可后续在 shutdown 路径补。
+
+## 剩余工作（互通后更新）
+
+1. **QUIC 载体第二阶段**（用户 udp 节点）：Morph UDP socket、auth-on-stream-0、DATAGRAM
+   路由/分片；核心 datagram 代码已移植带向量测试，传输胶水未写，`network: udp` 构建期隔离。
+   注意本 VM 禁止 UDP 发送，QUIC 互通验证需换环境或真机。
+2. **UoT 全路径验证**：需在允许 UDP 的环境跑 `integration/interop.sh`（探针会自动放行）。
+3. **Android 打包**：libconcord.so + FlClash 集成；订阅 YAML 直通不需改 app，手工表单可后补。
+4. **用户节点迁移未知项**（不变）：Shared Key、证书模式与 pin/sni、Anywhere grade 实际值。
+5. 后续清理：自实现加密换 Concord 已有 crate；`nowhere://` 分享链接；xtask 检查全集。
+
+## 第二阶段：QUIC 载体（2026-12-21，用户选择继续）
+
+`network: udp` 从构建期 unsupported 改为正式支持，配置字段与 TCP 共用
+（key/morph/grade/cipher/prelude-policy/sni/pin/skip-cert-verify），无新增字段。
+实现严格对照上游 v3.6.2 源码（Vector 侧）：
+
+- **连接复用**：每节点一条共享 QUIC 连接（SessionSlot + 建连锁）；首 Flow 与
+  AuthFrame 流水线在 stream 0（auth 不单独发），后续 Flow 只写 FlowStart；
+  READY 前不发载荷；SetupResult 非 READY 时连接保留复用，传输错误则弃连接。
+  服务端发起流视为方向违规，close(1, "role direction violation")。
+- **认证**：QUIC exporter（label `EXPORTER-Nowhere-nw3-Auth`、空 context、32B）
+  + transport byte 2，与上游一致；ALPN 必须协商为 `nw3`；证书 pin/skip 语义与
+  TCP 侧共用同一 TlsOptions。
+- **传输参数**：上游 throughput 档（stream 窗口 4MiB、连接窗口认证前 64KiB
+  → 首 Flow SetupResult 后 32MiB、send 窗口 32MiB、bi 流额度 1/uni 0、
+  DATAGRAM 收发缓冲各 4MiB、keepalive 15s、idle 120s、BBR 默认参数）。
+  Morph 开时 MTU 发现上限 1452−12=1440、endpoint 最大 UDP 载荷减 12。
+- **Morph UDP socket**：经 concord-quic 新增的通用 `DatagramSeal` 扩展点接入
+  WrappedSocket（`ObfsSpec::Sealed` 工厂，每连接新状态）：12B prelude 在首包前
+  独立发出（发送失败不消耗、重试再发），每包 nonce 前缀（ChaCha20 keystream
+  切片、近 2^38 上限重播种），Core 短头只掩码头 25B+尾 16B、长头/Full 全掩码，
+  接收侧 ≤12B 包丢弃（吞对端 prelude）。
+- **DATAGRAM 路由**：flow_id=(stream_id>>2)+1；route 在写 FlowStart 前注册、
+  READY 后激活（READY 前到达的数据报丢弃）；DATA/FRAGMENT/CLOSE 帧严格解码；
+  分片重组按上游预算（64 槽、10s TTL、4MiB 共享队列预算、冲突删槽、满表淘汰
+  最旧）；每 Flow 队列 64；close 先移除 route 再发 CLOSE；控制流作存活信号
+  监视（读到任何结果/STOP_SENDING/route cancel 即结束 Flow）。
+- 常数已登记 `.agents/reference-choices.md`（Tunables + Wire 常数，basis B 引
+  上游 file:line），xtask tunables/reference 检查通过。
+
+与上游的已知偏差（均为 Concord 接口约束，线格式不变）：
+
+1. DATAGRAM 发送用同步 `send_datagram`（缓冲满丢最旧，同 Hysteria2），上游用
+   `send_datagram_wait` 背压；poll 型 PacketSession 无法等待。
+2. WrappedSocket 密封路径关闭 GSO（每包单独发送），线格式正确、吞吐略低；
+   GRO 接收按 stride 逐段解码。
+3. 握手/open-flow 超时用 Concord 的 dial deadline（隧道默认 5s），不用上游
+   key 派生 handshake timeout（3–30s）与 20s flow setup 超时；错误 key 在
+   Morph 开时表现为吃满 deadline 静默超时（同 TCP 侧）。
+4. 传输档位固定 throughput，不读上游 `NOW_TRANSPORT_MEMORY_PROFILE` 等 env。
+5. 多地址拨号走 Concord 的 dial_each 竞速（上游逐个顺序尝试）。
+
+验证结果（-j 2，定向）：
+
+- `cargo check -p concord-proxy -p concord-quic` ✅ 零警告；
+  `cargo clippy --lib -D warnings`（两 crate）✅；`cargo fmt --check` ✅。
+- nowhere 单元测试 27 passed / 7 ignored（新增：帧严格解码、route ready 前
+  丢弃/CLOSE cancel、乱序分片重组与冲突删槽、UDP prelude 形状、nonce 发生器
+  切片与重播种、Morph seal 往返、传输参数镜像、QUIC 节点构建）。
+- concord-quic 53 passed；3 个失败是既有真实 UDP socket 测试
+  （salamander/release），本 VM 禁 UDP 发送所致，与本次改动无关；新增的
+  prelude 顺序测试通过。concord-config 403 passed；capabilities 通过。
+- TCP 互通回归（Morph 开一轮）✅ 全过；QUIC 互通三项（TCP echo+并发、
+  DATAGRAM echo 含 4000B 分片、错误 key）已并入 `integration/interop.sh`
+  （udp 轮次，端口 18850/18851），本机因 UDP sendto 被禁打印 skip，未验证。
+
+未验证项：QUIC 与真实 Portal 的互通（握手/Retry、Morph socket、auth、
+DATAGRAM 全路径）、UoT 数据全路径、Android 打包。下一步是 Android 打包
+（见 NEXT-STEPS.md 路线 A），打包后按下面清单真机验证。
+
+### 真机验证清单（打包后，手机上测 UDP 节点）
+
+前置：先确认三个迁移未知项（Shared Key、证书 pin/sni 实际值、Anywhere 里
+grade 实际值；用户 QUIC 节点已知 Morph 开、AES-128-CTR、prelude fade、端口
+8848）。Shared Key 只填进手机上的订阅/YAML，不要发到聊天里。
+
+节点 YAML 模板（占位符替换为真实值）：
+
+```yaml
+- name: 新加坡-Nowhere-QUIC
+  type: nowhere
+  server: <服务器地址>
+  port: 8848
+  key: <32 位小写 hex Shared Key>
+  network: udp
+  morph: true
+  grade: core        # 以 Anywhere 实际值为准
+  cipher: aes
+  prelude-policy: fade
+  pin: <64 位小写 hex 叶证书 SHA256>   # 或按实际证书模式改 sni/去掉 pin
+  udp: true
+```
+
+步骤与预期现象：
+
+1. 停掉 Anywhere（不能与 FlClash 同时占 VPN），FlClash 导入含该节点的订阅，
+   选中节点。预期：节点不被置灰/警告（network: udp 已正式支持）。
+2. 节点测速/延迟测试。预期：约 78ms 量级（与 Anywhere 里 QUIC 节点一致）；
+   若一直超时，先查 key/grade/pin 是否与服务端一致（Morph 参数不匹配是
+   静默超时，无明确报错）。
+3. 浏览器打开任意 HTTPS 站点 + 看一段视频（TCP Flow 走 QUIC stream）。
+   预期：正常加载；并发多标签页不卡死（单连接多 Flow）。
+4. UDP 验证：用支持 QUIC 的应用（如 YouTube/Chrome 访问 HTTP/3 站点）或
+   DNS 查询走代理。预期：正常解析/播放，说明 DATAGRAM 路径通。
+5. 切到 TCP 节点（network: tcp）再切回 QUIC 节点各测一次。预期：切换后
+   首次请求略慢（新建连接+认证），之后恢复；无残留断流。
+6. 飞行模式开关一次或 WiFi↔5G 切换后继续浏览。预期：连接重建后恢复，
+   不需要重启 FlClash。
+7. （可选）故意改错 key 一位测速。预期：超时失败但不挂死 App；改回恢复。
+
+## Android 打包（2026-12-21，换核路线）
+
+产物：`FlClash-0.9.6-nowhere-arm64.apk`（49,406,131 字节，
+SHA256 `4e7b0808495d3b75fe7ca73c37571266db293840954e1bf84b93c248dd190050`），
+包名 `com.follow.clash`、versionName 0.9.6、minSdk 24，与官方版一致；
+签名为本地新密钥（v2+v3，apksigner verify 通过，zipalign 通过），
+**不能覆盖安装官方版**。
+
+路线与验证：
+
+- 官方 APK：GitHub concord-net/FlClash v0.9.6 release 的
+  `FlClash-0.9.6-android-arm64.apk`（49,437,143 字节），SHA256 与 release
+  digest 一致（`016b7f7d…`）。只替换 `lib/arm64-v8a/libconcord.so`，
+  其余文件（含 `libcore_jni.so`、`libconcord_tsnet.so`、Flutter 层）原样保留。
+- 内核构建：NDK r28c（28.2.13676358，与 FlClash 官方 ndkVersion 一致，
+  dl.google.com 官方渠道）、Rust 1.100.1 + aarch64-linux-android 目标，
+  `cargo build --release --locked -j 2 -p concord-android`，官方 release
+  profile（opt-z + fat LTO + codegen-units=1 + strip）未降级，耗时 12 分 42 秒。
+  环境变量按 Concord CI 的 android-ndk action 设置（API 24 clang、
+  CMAKE_TOOLCHAIN_FILE wrapper、BINDGEN sysroot、BORING_BSSL_RUST_CPPLIB=
+  c++_static、CONCORD_PRODUCT_NAME=FlClash）。构建脚本
+  `packaging/build-libconcord.sh`，换核签名脚本 `packaging/swap-and-sign.sh`。
+- ABI 对照（换核前验证）：我们编译的 libconcord.so 34,185,256 字节
+  （官方 34,183,480，差 +1,776 字节即 Nowhere 代码），SHA256
+  `db1f3b72dd094ffb48d4e59704f04f82ee4dfa70e44616193bc83d2b36af6902`；
+  导出符号与官方逐字一致（8 个 concord_* C ABI + blake3 内部符号），
+  NEEDED 同为 liblog/libdl/libm/libc，aarch64 stripped。APK 内嵌库哈希
+  与构建产物一致，库内含 nowhere 相关字符串 166 处。
+- Tailscale：本机构建未带 Go，tsnet 库未重编（构建警告，预期内）；
+  APK 内保留官方 `libconcord_tsnet.so`，核心运行时加载它且不校验哈希
+  （Android 官方构建本就不 pin）。Tailscale 功能未真机验证。
+- 签名密钥由构建者自备（RSA 4096），
+  签名密钥与密码由构建者自行保管，不随源码发布。
+  后续更新包必须用同一密钥签名才能覆盖安装本包，密钥文件勿删。
+
+安装步骤（真机）：
+
+1. 先在现有 FlClash 里备份配置/订阅（导出或截图留存订阅链接与设置）。
+2. 卸载官方 FlClash（签名不同，不能覆盖；卸载会清数据，所以先备份）。
+3. 安装 `FlClash-0.9.6-nowhere-arm64.apk`（系统会提示未知来源/风险，属重签名包正常现象）。
+4. 恢复订阅，节点 YAML 按上文模板填（TCP 节点 `network: tcp`、
+   QUIC 节点 `network: udp`，其余字段相同；Shared Key/pin 只填手机本地）。
+5. 验证顺序：先 TCP 节点（已 loopback 互通验证，预期延迟约 78ms、
+   浏览/视频正常），再 QUIC 节点（互通未验证，按上文真机清单测）；
+   静默超时先查 key/grade/cipher/pin 是否与服务端一致，再查节点是否被
+   订阅解析置灰（看 FlClash 日志/警告），最后才怀疑协议实现。
+6. 回滚：卸载本包、重装官方 0.9.6（或 0.9.7）即可，配置重新导入。
+
+未验证项：真机安装与启动、TCP/QUIC 节点连真实 Portal、Tailscale 加载、
+MITM/模块等其余功能在换核包上的回归。APK 只换了核心库，App 层为官方
+0.9.6 原样；与 0.9.7 的差异不在本包内。
+
+## FlClash 0.9.7 包（2026-12-21，用户要求基于最新版、AES + core）
+
+产物：`FlClash-0.9.7-nowhere-arm64.apk`（49,857,452 字节，
+SHA256 `60deb58fbfd2c1f33392b25b01ac515de44cd2a99d5f3ba50b7a05f9b8b01c2b`），
+包名 `com.follow.clash`、versionName 0.9.7、versionCode 2026124018、minSdk 24，
+与官方版一致；签名与上一版 0.9.6-nowhere 包同一把本地密钥（v2+v3，
+apksigner verify 通过，zipalign 通过），**可直接覆盖安装 0.9.6-nowhere 包**；
+官方版签名不同，仍须先卸载官方版。
+
+基线与 rebase：
+
+- FlClash v0.9.7 tag（`d488ab6`）的 concord 子模块指针为
+  `75f4014f32e149732979cf167485820199263400`，比 0.9.6 包的基线 `62ba5f9`
+  多 93 个提交。新副本在 `concord-097/`（git worktree），
+  rebase 后的 patch 为 `nowhere-concord-097.patch`（30 文件，+4233/−8）。
+- `git apply --3way` 冲突 8 个文件，全部是上游新增 EasyTier 协议占了与
+  Nowhere 相同的枚举/分发位置（`outbound.rs`、`types.rs`、`parse.rs`、
+  `build.rs`、`capabilities.rs`、schema），逐处 keep-both 解决；
+  `parse.rs` 未知类型的 quarantine 文案保留上游新格式。
+- `docs/compatibility.md`：Nowhere 小节移到「Outbounds mihomo Does Not Have」
+  下、linux-musl 章节之前，上游已改名的章节标题保留上游版。
+- `.agents/reference-choices.md` 上游已拆成索引 + 分文件：Nowhere 参考条目
+  随索引干净合入；11 行 Tunables 登记移入
+  `reference-choices/tunables/proxy.md`，9 行 Wire 常数移入
+  `reference-choices/wire.md`，均按字母序插在 `proxy::naive` 行之后。
+- 接口变化一处：`PacketSession::poll_send` 上游改为
+  `poll_send_with(cx, ticket, pkt, dst)`（ticket 用于撤回等待的 waker）。
+  Nowhere QUIC 发送是同步 `send_datagram`、从不 Pending，ticket 不使用，
+  只改签名；测试侧补 `PacketSessionExt` 导入。线格式与行为不变。
+
+验证结果（-j 2，定向）：
+
+- `cargo check` common/config/tls/quic/proxy ✅（适配 poll_send_with 后零错误）；
+  `cargo fmt --check` ✅。
+- nowhere 单元测试 27 passed / 7 ignored；config 解析 4 passed；
+  capabilities 2 passed；golden 3 passed；`cargo xtask schema` 重新生成无 diff，
+  `schema --check` ✅。
+- TCP loopback 互通回归一轮（Morph 开、grade core、cipher aes、fade，
+  `integration/interop-097.sh tcp 1`）：4/4 ✅（1KiB/4MiB echo、域名目标、
+  8 并发、错误 key 10s 超时不挂死；UoT associate READY ✅，UoT echo 全路径
+  仍因 VM 禁 UDP sendto 跳过）。QUIC 互通本机仍验不了，未验证。
+- 官方 APK：GitHub concord-net/FlClash v0.9.7 release 的
+  `FlClash-0.9.7-android-arm64.apk`（49,893,320 字节），SHA256 与 release
+  digest 一致（`691d481b…`）。只替换 `lib/arm64-v8a/libconcord.so`。
+- 内核构建：同 0.9.6 包工具链与官方 release profile 未降级
+  （`packaging/build-libconcord-097.sh`，14 分 19 秒）。自编译
+  libconcord.so 35,664,040 字节（官方 35,667,192，SHA256 `6300581b…`），
+  导出符号与官方逐字一致（8 个 concord_* C ABI + blake3），NEEDED 同为
+  liblog/libdl/libm/libc；APK 内嵌库哈希与构建产物一致，库内 nowhere
+  相关字符串 167 处。换核签名脚本 `packaging/swap-and-sign-097.sh`。
+- Tailscale 同 0.9.6 包：tsnet 未重编，保留官方 `libconcord_tsnet.so`，
+  未真机验证。
+
+节点配置（用户确认：Morph 开、AES、core；key/pin/server 只填手机本地）：
+
+```yaml
+proxies:
+  - name: 新加坡-Nowhere-TCP
+    type: nowhere
+    server: <服务器地址>
+    port: 8848
+    key: <32 位小写 hex Shared Key>
+    network: tcp
+    morph: true
+    grade: core
+    cipher: aes
+    prelude-policy: fade
+    pin: <64 位小写 hex 叶证书 SHA256>   # 或按实际证书模式改 sni/去掉 pin
+    udp: true
+  - name: 新加坡-Nowhere-QUIC
+    type: nowhere
+    server: <服务器地址>
+    port: 8848
+    key: <32 位小写 hex Shared Key>
+    network: udp
+    morph: true
+    grade: core
+    cipher: aes
+    prelude-policy: fade
+    pin: <64 位小写 hex 叶证书 SHA256>   # 或按实际证书模式改 sni/去掉 pin
+    udp: true
+```
+
+安装/升级：
+
+1. 已装 0.9.6-nowhere 包：直接覆盖安装本包，配置保留。
+2. 装的是官方版（0.9.6/0.9.7 均然）：先备份配置/订阅，卸载官方版，
+   再装本包，恢复订阅。签名不同不能覆盖，卸载清数据。
+3. 验证顺序同前：先 TCP 节点（预期约 78ms），再 QUIC 节点；
+   静默超时先查 key/grade/cipher/pin 与服务端一致性。
+4. 回滚：卸载本包重装官方 0.9.7。
+
+未验证项：真机安装/启动与覆盖升级、TCP/QUIC 连真实 Portal、Tailscale
+加载、其余功能回归。
+
+## QUIC 载体慢的根因与修复（2026-12-22，真机测速后）
+
+真机 Speedtest（新加坡，5G）：TCP 节点下载 917 Mbps / 上传 77.1 Mbps；UDP（QUIC）节点下载 89.5 Mbps / 上传 50.3 Mbps，空闲 ping 接近（125/133ms），UDP 下载负载延迟 2476ms。
+
+根因（两路独立源码审计 + 本机 bench 一致）：Morph 的 AES 是移植时自实现的软件 AES，`sbox()` 每字节现算 GF(2^8) 求逆、无查表（crates/proxy/src/nowhere/cipher.rs 旧版），且 UDP 每包新建 keystream 重做密钥扩展。实测整包 Core masking 约 152µs/包，单核约 6.6k pps，@1400B 约 73Mbps 上限——与真机 89.5Mbps 下载、负载延迟爆炸的签名吻合（driver 单任务逐包 unmask + ACK seal，排队推高延迟并污染 BBR 采样）。TCP 载体正常是因为 Core 只掩 TLS 记录头、密钥扩展每连接一次，每字节成本低约 50 倍。上游用 `aes` crate（ARMv8 硬件 AES），亚微秒级。传输参数（窗口/BBR/MTU/DATAGRAM 缓冲）与上游逐项一致，窗口升级、stream 额度、socket 缓冲均已排除。
+
+修复：
+1. AES 换 workspace `aes` crate（硬件加速），去掉 AesCtr/ChaCha20 构造时的冗余 refill。本机同法 bench：55ns/包（约 2700×）。
+2. Sealed socket 路径恢复 GSO：try_send 按 segment_size 逐段 seal（每段均匀 +overhead）后一次 sendmsg，max_transmit_segments 对 Seal 透传底层（Gecko 仍为 1）。上游 Morph socket 本就保留 GSO。
+
+验证：cargo check 零警告；clippy -D warnings 通过；fmt 通过；nowhere 单元测试 27 passed/7 ignored；concord-quic 58 passed，3 个失败为既有真实 UDP socket 测试（VM 禁 UDP，与本次无关）；TCP loopback 互通回归全过，QUIC 互通仍因 VM 禁 UDP 未验证。
+
+新包：FlClash-0.9.7-nowhere2-arm64.apk，49,853,356 字节，SHA256 9a9484bbdc0051ee728a94606553eb512ba22609a219350b4ec4eca56116829f，同 keystore 签名可覆盖安装。真机复测：同节点同服务器 Speedtest 对比 UDP 下载与负载延迟；预期下载大幅上升、负载延迟回落到与 TCP 同量级。若上传仍明显低，再查 vendored BBR explicit pacing。
+
+## UDP 剩余约 17% 差距的二次审计与修复（2026-12-22，nowhere3）
+
+真机复测（用户确认）：UDP 939/82.8 Mbps、下载负载延迟 559ms；TCP
+1130/88.6 Mbps、380ms。下载差 −16.9%、上传差 −6.5%。三路逐行对照
+（上游 Vector v3.6.2 / Concord Hysteria2 / 固有开销与拷贝路径）结论：
+
+### 参数对照要点
+
+| 项 | 上游 Vector | 我们（修复前） | Hysteria2 |
+|---|---|---|---|
+| stream/conn/send 窗口 | 4/32/32 MiB | 4/32/32 MiB（一致） | 8/20/16 MiB |
+| ACK 阈值/max_ack_delay | 每2包/25ms | 一致 | 一致 |
+| MTU 发现上限（Morph） | 1440 | 一致 | 1452（无 Morph） |
+| BBR 本体 | stock quinn-proto：无 explicit pacing，cwnd 时钟 | vendored：explicit pacing 按 bw 估计硬限速 | vendored explicit（或 Brutal） |
+| initial_rtt | 333ms | 333ms | 100ms |
+| socket 缓冲 | 系统默认 | 7MiB 请求（更大） | 7MiB 请求 |
+| 本地 CID | 8B | 0B（更省） | 0B |
+| DATAGRAM 缓冲 | 4/4 MiB | 一致 | ~2/1 MiB |
+
+下载发送方是 Portal（stock BBR），客户端参数层与上游逐项一致且
+socket/CID/driver 批量占优；下载差距不在参数劣势。上传发送方是我们，
+vendored explicit pacing 与上游 stock 存在实质差异。
+
+### 量化归因
+
+- 线上字节开销【确定】约 2.3pp：Morph nonce 12B/包 0.8pp +
+  QUIC 头/AEAD tag/STREAM 帧 vs TLS 记录摊薄 1.5pp。不可消除
+  （上游 Vector 同样承担）。
+- stream 窗口管线【嫌疑，高】：4MiB/stream，Speedtest 若 4 连接聚合
+  16MiB，队列把 RTT 推到数百 ms 后窗口/RTT 自限在 ~940Mbps 量级，
+  与实测吻合；Hy2 用 8MiB。连接数 ≥6 则此项排除。
+- explicit pacing【嫌疑，高，上传】：bw 估计滞后等比压低上传速率，
+  量级可解释上传 −6.5% 的大部；对下载无直接作用（ACK 不受准入）。
+- 每包 Box 分配+AES 密钥扩展【确定存在】：UDP AES 密钥为常数，
+  旧实现每包新建 AesCtr → Box 分配 + 全扩展，84k pps 下载 +
+  42k ACK/s ≈ 126k 次/秒。单项约 0.3–0.8µs/包，仅 CPU 饱和时
+  兑现为吞吐。
+- 单共享连接两级串行 driver vs TCP 多连接多核【结构性】：Hy2 同病；
+  负载延迟多出的 179ms 更像 BBR 排队 + ACK 时钟，非 CPU 队列。
+- 5G 单次测速波动【嫌疑】：±10–20% 常见，上传差仅 6.5% 暗示
+  下载 16.9% 含波动成分，需 A/B/A 交替复测压掉。
+- 已排除：窗口数值与升级时序（与上游一致）、ACK、MTU/GSO/GRO、
+  socket 缓冲、CID、DATAGRAM 队列（Speedtest TCP 流不走）、
+  TUN 成本（两载体相同）、relay 32KiB 缓冲。
+
+### 修复（nowhere3）
+
+1. stream 窗口 4→8 MiB（对齐 Hy2）、连接窗口 32→64 MiB（偏离上游
+   throughput 档，reference-choices 已登记理由；窗口是信用，
+   内存只缓冲 relay 未读部分）。
+2. vendored BBR 新增 `explicit_pacing(bool)` 开关（默认开，其余协议
+   不变）；Nowhere 关闭，回到 stock 式 cwnd 时钟 pacing，与上游
+   Vector 行为一致。代价：上传排队可能略升，换吞吐。
+3. UDP AES 扩展密钥按方向缓存（DatagramAes，Arc 共享），消除每包
+   Box 分配与密钥扩展；新增等价性单元测试（Core/Full ×
+   13/41/42/1400B 与未缓存路径逐字节一致）。
+
+验证：cargo check 零警告；clippy -D warnings 通过；nowhere 单元测试
+28 passed/7 ignored（新增缓存等价测试）；concord-quic 58 passed，
+3 个失败为既有真实 UDP socket 测试（VM 禁 UDP）；TCP loopback
+互通回归 4/4（Morph 开 AES+core+fade）；QUIC 互通仍因 VM 禁 UDP
+未验证。
+
+新包：FlClash-0.9.7-nowhere3-arm64.apk，49,857,452 字节，
+SHA256 92f7709cf1e8ccbbcd856ebcb5d21a932a1263563a4132b2a43e59cc4b232355，
+同 keystore 签名可覆盖安装 nowhere2。patch 已更新
+（nowhere-concord-097.patch，31 文件）。
+
+真机复测方法：同节点、同 Speedtest 服务器、同一网络，TCP/UDP
+交替各测 3 次取中位数（A/B/A/B/A/B 顺序压 5G 漂移）。预期：
+UDP 下载中位数应明显高于 939、与 TCP 差距收窄到个位数百分比
+（固有开销约 2.3pp + 波动）；上传回到 ~88Mbps 量级；负载延迟
+可能不降反升（关 explicit pacing 的代价），若延迟升幅不可接受
+再权衡。若 UDP 中位数仍低 TCP >10%，下一步查：测速连接数、
+current_mtu 是否探到 1440、FlClash 线程 CPU 是否单核打满。
+
+## UDP 剩余约 13% 差距的第三轮审计与修复（2026-12-22，nowhere4）
+
+真机复测（nowhere3）：UDP 下载 964 vs TCP 1105 Mbps，差约 −12.8%。
+三路审计结论：CPU 逐包成本已排除（硬件 AES 后单包成本远低于链路
+pps 需求）；vendored quinn-proto 接收方向与 stock 等价；可修复嫌疑
+剩窗口与 ACK 频率两项，另有客户端不可改项与波动。
+
+### 归因表
+
+| 项 | 量级/状态 | 客户端可改 |
+|---|---|---|
+| 固有线上字节开销（Morph nonce 12B/包 + QUIC 头/AEAD tag/STREAM 帧 vs TLS 记录摊薄） | 约 2.3pp【确定】 | 否，上游 Vector 同样承担 |
+| stream/conn 窗口自限（8/64 MiB，高负载 RTT + 少连接数时窗口/RTT 封顶；官方 anywhere-rs stream 窗自动增长至 64 MiB、conn 窗 512 MiB） | 【嫌疑】可解释剩余差距的大部 | 是，本次 16/128 MiB |
+| 本地 ACK 每 2 包一次（anywhere-rs 每 10 包）；但 conn driver 无界 drain 后每周期发一个 ACK，实际 ACK 速率远低于 42k/s | 【嫌疑，收益可能小】 | 是，本次对齐每 10 包 |
+| 上传方向 Portal ACK 频率（Portal 广播 min_ack_delay=1ms，支持 ACK_FREQUENCY） | 【嫌疑，上传】 | 是，本次请求每 10 包 |
+| Portal send_window 32 MiB | 【不可改】服务端参数 | 否 |
+| 单共享连接 BBR（下载发送方是 Portal 的 stock BBR，单连接单 cwnd 时钟 vs TCP 多连接多核） | 【结构性】 | 否（协议单连接设计） |
+| 5G 乱序/重排触发即时 ACK 与 BBR 采样噪声 | 【嫌疑】 | 部分（reordering 阈值保持 1 保丢包信号，未放宽） |
+| 5G 单次测速波动 | ±10–20% 常见【嫌疑】 | 否，靠交替中位数压掉 |
+
+### 修复（nowhere4）
+
+1. stream 窗口 8→16 MiB、conn 窗口 64→128 MiB（信用非内存；
+   reference-choices tunables/proxy.md 同步更新理由）。
+2. vendored quinn-proto `TransportConfig` 新增
+   `local_ack_eliciting_threshold` 旋钮（默认 1，其余协议不变）；
+   Data 空间 `PendingAcks` 初始化从 config 读取，Initial/Handshake
+   保持 1 不拖握手。Nowhere 设 9（每 10 包 ACK，对齐 anywhere-rs；
+   reordering_threshold 保持 1，max_ack_delay 25ms 不变）。
+   新增单元测试：阈值 9 时前 9 包不要求即时 ACK、第 10 包要求，
+   且乱序仍即时 ACK。
+3. Nowhere `TransportConfig` 设 `ack_frequency_config`
+   （threshold 9、reordering 1、max_ack_delay 不设即用 Portal
+   自己的 25ms），让 Portal 对上传每 10 包 ACK。
+4. 卫生项：MorphSeal prelude 检查加 AtomicBool 快路径，prelude
+   发出后每次 try_send（含 ACK 批次）不再取锁。双拷贝合一/XOR
+   向量化本次不做（改动面大、收益≈0）。
+5. debug 日志：QUIC 连接关闭时一行记录 frame_tx.acks、
+   frame_tx.ack_frequency、udp_rx/tx datagrams、path.current_mtu、
+   black_holes_detected、lost_packets（`nowhere quic connection
+   closed`），便于真机裁决 MTU/ACK 假设。
+
+验证：cargo check（concord-proxy/concord-quic）零警告；clippy
+-D warnings（concord-proxy/concord-quic/quinn-proto lib）通过；
+fmt（concord-proxy/concord-quic）通过——注：vendored
+datagrams.rs、streams/state.rs 两文件在改动前即非 rustfmt 干净，
+未纳入本次 diff；nowhere 单元测试 28 passed/7 ignored；
+quinn-proto pending_acks 测试 4 passed（含新增阈值测试，经
+vendor manifest 直跑）；xtask tunables/reference_choices/
+vendor_patches 43 passed；TCP loopback 互通回归 4/4（Morph 开
+AES+core+fade，`integration/interop-097.sh tcp 1`）。QUIC 互通
+仍因 VM 禁 UDP 未验证。
+
+新包：FlClash-0.9.7-nowhere4-arm64.apk，49,857,452 字节，
+SHA256 4a1014fb2c827f1c37891eefb232074976e9bf8cb81dc4246a83aa022669a9f8，
+同 keystore 签名（v2+v3 verify 通过，导出符号与官方一致）可覆盖
+安装 nowhere3。patch 已更新（nowhere-concord-097.patch，34 文件，
+新增 vendored transport/spaces/connection-mod 三文件）。打包脚本
+`packaging/swap-and-sign-nowhere4.sh`（build 仍用
+build-libconcord-097.sh）。
+
+真机复测方法：同节点、同 Speedtest 服务器、同一网络，TCP/UDP
+交替各测 3 次取中位数（A/B/A/B/A/B 压 5G 漂移）。预期：UDP 下载
+中位数与 TCP 差距收窄到个位数百分比（固有约 2.3pp + 波动）；
+若仍低 >10%，开 debug 日志、测完切一次节点或停代理触发连接关闭，
+看 `nowhere quic connection closed` 一行：current_mtu 是否探到
+1440（Morph 上限）、black_holes_detected 是否 >0、
+ack_frames_tx 与 udp_rx_datagrams 之比是否约 1:10（乱序多时更高）、
+lost_packets 量级，据此区分 MTU/ACK/丢包/窗口嫌疑。

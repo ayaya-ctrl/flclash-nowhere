@@ -1,0 +1,4997 @@
+diff --git a/.agents/reference-choices.md b/.agents/reference-choices.md
+index b13311f..13af838 100644
+--- a/.agents/reference-choices.md
++++ b/.agents/reference-choices.md
+@@ -45,6 +45,7 @@ commit. xtask's
+ - sing-box `v1.15.0-alpha.13` (`824dbcf`), the TUN reference (`performance.md`), with the versions its `go.mod` pins:
+   sing-tun `611d83b7`, sing `v0.9.7-0.20261023115510` (`03a6cce6`), sing-anytls `580984e4`,
+   sing-shadowsocks2 `a69d1086`.
++- Nowhere `v3.6.2` (NodePassProject/Nowhere), the NW3 protocol owner and the `nowhere` outbound's wire and tuning reference (`src/vector/client/quic.rs`, `src/transport/quic.rs`, `src/transport/morph/udp.rs`, `src/protocol/datagram.rs`, `src/protocol/reassembly.rs`, `src/common/config.rs`).
+ - naiveproxy `v154.0.8037.49-5` (`d04efe1e`), the NaiveProxy protocol owner and the `naive` outbound's wire reference:
+   padding negotiation and framing (`src/net/tools/naive/`) and Chromium's HTTP/2 and QUIC proxy sockets
+   (`src/net/spdy/`, `src/net/quic/`). sing-box `v1.15.0-alpha.13` `protocol/naive` over cronet-go `b3c2ed82`
+diff --git a/.agents/reference-choices/tunables/proxy.md b/.agents/reference-choices/tunables/proxy.md
+index 33d0a93..0b9f0d4 100644
+--- a/.agents/reference-choices/tunables/proxy.md
++++ b/.agents/reference-choices/tunables/proxy.md
+@@ -146,6 +146,17 @@
+ | `proxy::naive::h3::MAX_FIELD_SECTION` | 256 KiB | B | naiveproxy `d04efe1e` sends SETTINGS_MAX_FIELD_SECTION_SIZE = 262144 over HTTP/3 (`crates/proxy/src/naive/testdata/naiveproxy-h3.txt`), the value of its HTTP/2 kSpdyMaxHeaderListSize = 256 * 1024 (naiveproxy `d04efe1e` `src/net/http/http_network_session.h:73`); same value. |
+ | `proxy::naive::h3::SESSION_WINDOW` | 15 MiB | B | cronet-go `b3c2ed82` passes a 15 MiB QUIC session window when `quic_session_receive_window` is unset (`naive_client.go:404-408`); same value. |
+ | `proxy::naive::h3::STREAM_WINDOW` | 6 MiB | B | cronet-go `b3c2ed82` passes a 6 MiB QUIC stream window when `stream_receive_window` is unset (`naive_client.go:400-408`); same value. |
++| `proxy::nowhere::datagram::FLOW_QUEUE` | 64 | B | Nowhere `v3.6.2` gives each UDP flow a 64-packet channel and drops past it (`src/transport/quic_runtime.rs:165`); same value. |
++| `proxy::nowhere::datagram::QUEUE_BYTES` | 4 MiB | B | Nowhere `v3.6.2` budgets queued UDP bodies and reassembly reservations at `NOW_QUIC_UDP_QUEUE_BYTES`, default 4 MiB (`src/common/config.rs:128-130`); same value, not configurable here. |
++| `proxy::nowhere::datagram::REASSEMBLY_SLOTS` | 64 | B | Nowhere `v3.6.2` caps concurrent fragment reassembly slots at 64, evicting the oldest (`src/protocol/reassembly.rs:24`); same value. |
++| `proxy::nowhere::datagram::REASSEMBLY_TTL` | 10 s | B | Nowhere `v3.6.2` expires a reassembly slot 10 s after creation (`src/protocol/reassembly.rs:26`); same value. |
++| `proxy::nowhere::quic::CONN_WINDOW` | 128 MiB | B | Deviation from Nowhere `v3.6.2` throughput profile (32 MiB, `src/transport/quic.rs:20`): quadrupled with STREAM_WINDOW so few-flow downloads are not window/RTT capped under queueing (device Speedtest UDP 964 vs TCP 1105 Mbit/s at 8/64 MiB); anywhere-rs auto-grows its connection window to 512 MiB. Receive window is credit, memory only buffers what the relay has not read. |
++| `proxy::nowhere::quic::DATAGRAM_BUFFER` | 4 MiB | B | Nowhere `v3.6.2` sizes both QUIC DATAGRAM buffers at 4 MiB (`src/vector/client/quic.rs:194-195`); same value. |
++| `proxy::nowhere::quic::IDLE_TIMEOUT` | 120 s | B | Nowhere `v3.6.2` defaults the QUIC idle timeout to 120 s (`src/common/config.rs:209-211`); same value. |
++| `proxy::nowhere::quic::KEEP_ALIVE` | 15 s | B | Nowhere `v3.6.2` sends QUIC keep-alives every 15 s (`src/vector/client/quic.rs:196`); same value. |
++| `proxy::nowhere::quic::PRE_AUTH_WINDOW` | 64 KiB | B | Nowhere `v3.6.2` holds the connection receive window at 64 KiB until the first flow's setup result, then opens it (`src/vector/client/quic.rs:190`); same value. |
++| `proxy::nowhere::quic::SEND_WINDOW` | 32 MiB | B | Nowhere `v3.6.2`'s default throughput profile sets the QUIC send window to 32 MiB (`src/transport/quic.rs:20`); same value. |
++| `proxy::nowhere::quic::STREAM_WINDOW` | 16 MiB | B | Deviation from Nowhere `v3.6.2` (4 MiB every profile, `src/transport/quic.rs:18-20`): doubled past Concord Hysteria2's 8 MiB after device Speedtest still showed UDP 964 vs TCP 1105 Mbit/s at 8 MiB; with few flows the per-stream aggregate window caps download once queueing inflates RTT, and anywhere-rs auto-grows its stream window to 64 MiB. |
+ | `proxy::openvpn::config::DEFAULT_MTU` | 1500 | B | mihomo `3f27ef39` sets the OpenVPN stack MTU to 1500 when `mtu` is unset (`adapter/outbound/openvpn.go:333-336`); same value. |
+ | `proxy::openvpn::config::MAX_MTU` | 65495 | B | Analogue: mihomo bounds no OpenVPN MTU; Concord's shared stack takes the WireGuard bound, wireguard-go MaxContentSize = 65495 (sing-box's wireguard-go `device/constants.go:32`), as `proxy::wireguard::config::MAX_MTU`. |
+ | `proxy::openvpn::config::TRANSITION_WINDOW` | 3600 s | B | mihomo `3f27ef39` keeps a retiring data key for transitionWindow = 3600 s unless `tran-window` sets it (`transport/openvpn/client.go:32`); same value. |
+diff --git a/.agents/reference-choices/wire.md b/.agents/reference-choices/wire.md
+index 37e1ce2..aae1d4d 100644
+--- a/.agents/reference-choices/wire.md
++++ b/.agents/reference-choices/wire.md
+@@ -29,6 +29,15 @@ tunables. `module::*` covers every constant in that module and its submodules th
+ | `proxy::naive::h2::MAX_WINDOW` | HTTP/2's largest flow-control window, 2^31 - 1 (RFC 9113 §6.9.1) |
+ | `proxy::naive::padding::*` | NaiveProxy padding protocol Variant1 (naiveproxy `d04efe1e`): frame header of a 16-bit payload length and an 8-bit padding length, 3 bytes (`src/net/tools/naive/naive_padding_framer.h:15-20`); padding at most 255; payload at most 65535 (`:28`, `:30` for the padding) and one write at most kMaxBufferSize = 64 KiB (`naive_padding_socket.cc:19`); only the first kFirstPaddings = 8 frames each way are padded (`naive_padding_socket.cc:20`); a client write under 100 bytes pads from 255 - len to 255 (`naive_padding_socket.cc:196-205`); a client frame of 201 to 1023 bytes goes out in writes of 100 to 200 bytes (`naive_padding_socket.cc:255-258`) |
+ | `proxy::naive::request::*` | NaiveProxy `padding` request header (naiveproxy `d04efe1e`): 16 to 32 characters, the first up to 16 picked by 4 random bits each from the first 17 printable characters, by code, that HPACK's Huffman code spends at least 8 bits on, the rest the 17th (`src/net/tools/naive/padding_utils.cc:18-46`, `naive_proxy_delegate.cc:64-66`) |
++| `proxy::nowhere::datagram::MAX_TARGET_LEN` | Longest NW3 target encoding, 257 bytes: domain form is atyp 1 + length 1 + 253-byte name + port 2 (Nowhere `v3.6.2` `src/protocol/request.rs`) |
++| `proxy::nowhere::hash::K` | SHA-256 round constants (FIPS 180-4 §4.2.2) |
++| `proxy::nowhere::morph::UDP_NONCE_STREAM_LIMIT` | Nowhere `v3.6.2` reseeds the Morph UDP nonce keystream after 2^38-64 generated bytes (`src/transport/morph/udp.rs`, `UDP_NONCE_STREAM_LIMIT`) |
++| `proxy::nowhere::quic::MORPH_OVERHEAD` | Morph's 12-byte per-datagram nonce prefix (Nowhere `v3.6.2` `src/transport/morph.rs`, `NONCE_LEN`) |
++| `proxy::nowhere::quic::MTU_UPPER_BOUND` | quinn's default MTU discovery upper bound 1452, which Nowhere `v3.6.2` lowers by the Morph prefix (`src/transport/morph/udp.rs`, `QUINN_DEFAULT_MTU_UPPER_BOUND`) |
++| `proxy::nowhere::udp::MAX_TARGET_LEN` | Longest NW3 target encoding, 257 bytes, as `proxy::nowhere::datagram::MAX_TARGET_LEN` |
++| `proxy::nowhere::wire::FRAGMENT_HEADER_LEN` | NW3 DATAGRAM fragment header, 12 bytes: base 4 + packet_id 4 + index 1 + count 1 + total_len 2 (Nowhere `v3.6.2` `src/protocol/datagram.rs`) |
++| `proxy::nowhere::wire::MAX_FLOW_ID` | NW3 DATAGRAM flow_id occupies the low 30 bits of the base header, at most 2^30-1 (Nowhere `v3.6.2` `src/protocol/flow.rs`) |
++| `proxy::nowhere::wire::UDP_BODY_MAX` | NW3 UDP body at most 65535 bytes (Nowhere `v3.6.2` `src/protocol/datagram.rs`) |
+ | `proxy::openvpn::config::MIN_MTU` | IPv6 minimum link MTU 1280, RFC 8200 §5, as `proxy::wireguard::config::MIN_MTU` |
+ | `proxy::openvpn::data::BLOCK` | AES block size 16 (FIPS 197 §3.1), the CBC IV and padding unit; mihomo DataChannelCBCIVSize = aes.BlockSize (`transport/openvpn/data.go:25`) |
+ | `proxy::openvpn::data::IMPLICIT_IV` | OpenVPN AEAD nonce = packet id (4) ‖ the first 8 bytes of the implicit IV from the key block; mihomo DataChannelIVSize = 12 (`transport/openvpn/data.go:24`) |
+diff --git a/crates/common/src/outbound.rs b/crates/common/src/outbound.rs
+index 589fa62..d047d1d 100644
+--- a/crates/common/src/outbound.rs
++++ b/crates/common/src/outbound.rs
+@@ -48,6 +48,7 @@ pub enum OutboundKind {
+     ShadowQuic,
+     Naive,
+     EasyTier,
++    Nowhere,
+ }
+ 
+ impl OutboundKind {
+@@ -83,6 +84,7 @@ impl OutboundKind {
+             OutboundKind::ShadowQuic => "ShadowQuic",
+             OutboundKind::Naive => "Naive",
+             OutboundKind::EasyTier => "EasyTier",
++            OutboundKind::Nowhere => "Nowhere",
+         }
+     }
+ 
+@@ -123,7 +125,8 @@ impl OutboundKind {
+             | OutboundKind::Mieru
+             | OutboundKind::AnyTls
+             | OutboundKind::ShadowQuic
+-            | OutboundKind::Naive => false,
++            | OutboundKind::Naive
++            | OutboundKind::Nowhere => false,
+         }
+     }
+ }
+diff --git a/crates/config/src/proxy/parse.rs b/crates/config/src/proxy/parse.rs
+index 1285e31..f43f602 100644
+--- a/crates/config/src/proxy/parse.rs
++++ b/crates/config/src/proxy/parse.rs
+@@ -11,6 +11,7 @@ use self::tls::{
+ mod easytier;
+ mod masque;
+ mod naive;
++mod nowhere;
+ mod transport;
+ use self::transport::{shadow_tls_opts, smux_opts, transport};
+ mod wireguard;
+@@ -54,6 +55,7 @@ pub const T1_PROXY_TYPES: &[&str] = &[
+     "gost-relay",
+     "naive",
+     "easytier",
++    "nowhere",
+ ];
+ pub const T2_PROXY_TYPES: &[&str] = &["tailscale", "zerotier", "sudoku", "trusttunnel"];
+ 
+@@ -248,6 +250,7 @@ fn parse_typed(
+         "shadowquic" => ProxyKind::ShadowQuic(Box::new(parse_shadowquic(f)?)),
+         "naive" => ProxyKind::Naive(Box::new(naive::parse(f, caps)?)),
+         "easytier" => ProxyKind::EasyTier(Box::new(easytier::parse(f)?)),
++        "nowhere" => ProxyKind::Nowhere(Box::new(nowhere::parse(f)?)),
+         _ => return quarantine(format!("unknown proxy type '{type_name}'")),
+     };
+     Ok((kind, common, smux))
+diff --git a/crates/config/src/proxy/parse/nowhere.rs b/crates/config/src/proxy/parse/nowhere.rs
+new file mode 100644
+index 0000000..75a2761
+--- /dev/null
++++ b/crates/config/src/proxy/parse/nowhere.rs
+@@ -0,0 +1,102 @@
++use super::*;
++
++/// Nowhere (NW3) options under the upstream share-link names. Morph is
++/// configuration-pre-shared and never negotiated, so every Morph field must
++/// be read here or the user would get an unknown-key warning for a field
++/// that silently does nothing.
++pub(super) fn parse(f: &mut Fields<'_>) -> R<NowhereOpts> {
++    let (server, port) = server_port(f)?;
++    for key in ["tls", "alpn", "client-fingerprint", "reality-opts"] {
++        f.ignore(key, "nowhere always uses TLS 1.3 with ALPN nw3");
++    }
++    let network = f.string("network")?.to_ascii_lowercase();
++    if !matches!(network.as_str(), "" | "tcp" | "udp") {
++        return quarantine("'network': nowhere network must be tcp or udp");
++    }
++    let grade = f.string("grade")?.to_ascii_lowercase();
++    if !matches!(grade.as_str(), "" | "core" | "full") {
++        return quarantine("'grade': nowhere morph grade must be core or full");
++    }
++    let cipher = f.string("cipher")?.to_ascii_lowercase();
++    if !matches!(cipher.as_str(), "" | "aes" | "chacha") {
++        return quarantine("'cipher': nowhere morph cipher must be aes or chacha");
++    }
++    let prelude_policy = f.string("prelude-policy")?.to_ascii_lowercase();
++    if !matches!(prelude_policy.as_str(), "" | "fade" | "full8" | "low7") {
++        return quarantine("'prelude-policy': must be fade, full8 or low7");
++    }
++    Ok(NowhereOpts {
++        server,
++        port,
++        key: f.req_string("key")?,
++        network,
++        // Upstream default since 3.6.0 is Morph on; omitting it is not off.
++        morph: f.opt_bool("morph")?.unwrap_or(true),
++        grade,
++        cipher,
++        prelude_policy,
++        sni: f.string("sni")?,
++        pin: f.string("pin")?,
++        skip_cert_verify: f.boolean("skip-cert-verify")?,
++    })
++}
++
++#[cfg(test)]
++mod tests {
++    #![allow(clippy::unwrap_used, reason = "test code")]
++
++    use serde_json::{Value, json};
++
++    use crate::proxy::{NowhereOpts, ProxyKind, ProxyParse};
++    use crate::{Capabilities, parse_proxy};
++
++    fn parse(value: Value) -> ProxyParse {
++        parse_proxy(value.as_object().unwrap(), &Capabilities::full()).unwrap()
++    }
++
++    fn nowhere(value: Value) -> NowhereOpts {
++        let ProxyParse::Ok(def) = parse(value) else {
++            panic!("nowhere was set aside");
++        };
++        let ProxyKind::Nowhere(opts) = &def.kind else {
++            panic!("not nowhere: {:?}", def.kind);
++        };
++        (**opts).clone()
++    }
++
++    #[test]
++    fn morph_defaults_on_when_omitted() {
++        let opts = nowhere(json!({
++            "name": "n", "type": "nowhere", "server": "example.com", "port": 8848,
++            "key": "0123456789abcdef0123456789abcdef"
++        }));
++        assert!(opts.morph);
++        assert_eq!(opts.network, "");
++        assert_eq!(opts.grade, "");
++    }
++
++    #[test]
++    fn reads_the_share_link_names() {
++        let opts = nowhere(json!({
++            "name": "n", "type": "nowhere", "server": "example.com", "port": 8848,
++            "key": "0123456789abcdef0123456789abcdef", "network": "udp",
++            "morph": false, "grade": "full", "cipher": "chacha",
++            "prelude-policy": "low7", "sni": "cdn.example.com",
++            "pin": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
++        }));
++        assert_eq!(opts.network, "udp");
++        assert!(!opts.morph);
++        assert_eq!(opts.grade, "full");
++        assert_eq!(opts.cipher, "chacha");
++        assert_eq!(opts.prelude_policy, "low7");
++    }
++
++    #[test]
++    fn an_unknown_morph_value_is_quarantined_not_ignored() {
++        let parsed = parse(json!({
++            "name": "n", "type": "nowhere", "server": "example.com", "port": 8848,
++            "key": "0123456789abcdef0123456789abcdef", "grade": "turbo"
++        }));
++        assert!(matches!(parsed, ProxyParse::Quarantined { .. }));
++    }
++}
+diff --git a/crates/config/src/proxy/types.rs b/crates/config/src/proxy/types.rs
+index ba02e1f..da698c5 100644
+--- a/crates/config/src/proxy/types.rs
++++ b/crates/config/src/proxy/types.rs
+@@ -475,6 +475,50 @@ pub struct NaiveOpts {
+     pub quic_congestion_control: String,
+ }
+ 
++/// NodePassProject/Nowhere (NW3) client options; mihomo has no such type.
++/// Field names follow the upstream share link and Anywhere's node form.
++/// Defaults since upstream 3.6.0: Morph on, grade `core`, cipher `aes`,
++/// prelude policy `fade`; omitting them means the defaults, not Morph off.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct NowhereOpts {
++    pub server: String,
++    pub port: u16,
++    /// Shared Key: 32 lowercase hex characters, used as ASCII bytes.
++    pub key: String,
++    /// `tcp` (TLS carrier) or `udp` (QUIC carrier); empty means `tcp`.
++    pub network: String,
++    pub morph: bool,
++    /// Morph grade: `core` or `full`; empty means `core`.
++    pub grade: String,
++    /// Morph mask cipher: `aes` or `chacha`; empty means `aes`.
++    pub cipher: String,
++    /// Morph prelude appearance: `fade`, `full8` or `low7`; empty means `fade`.
++    pub prelude_policy: String,
++    /// SNI override; empty uses the server host.
++    pub sni: String,
++    /// Leaf certificate SHA-256 pin, 64 lowercase hex; empty means CA verification.
++    pub pin: String,
++    pub skip_cert_verify: bool,
++}
++
++impl Default for NowhereOpts {
++    fn default() -> Self {
++        Self {
++            server: String::new(),
++            port: 0,
++            key: String::new(),
++            network: String::new(),
++            morph: true,
++            grade: String::new(),
++            cipher: String::new(),
++            prelude_policy: String::new(),
++            sni: String::new(),
++            pin: String::new(),
++            skip_cert_verify: false,
++        }
++    }
++}
++
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct WgPeer {
+     pub server: String,
+@@ -678,6 +722,7 @@ pub enum ProxyKind {
+     ShadowQuic(Box<ShadowQuicOpts>),
+     Naive(Box<NaiveOpts>),
+     EasyTier(Box<super::EasyTierOpts>),
++    Nowhere(Box<NowhereOpts>),
+ }
+ 
+ impl ProxyKind {
+@@ -708,6 +753,7 @@ impl ProxyKind {
+             ProxyKind::ShadowQuic(_) => "shadowquic",
+             ProxyKind::Naive(_) => "naive",
+             ProxyKind::EasyTier(_) => "easytier",
++            ProxyKind::Nowhere(_) => "nowhere",
+         }
+     }
+ 
+@@ -739,6 +785,7 @@ impl ProxyKind {
+             ProxyKind::Ssh(o) => Some((&o.server, o.port)),
+             ProxyKind::ShadowQuic(o) => Some((&o.server, o.port)),
+             ProxyKind::Naive(o) => Some((&o.server, o.port)),
++            ProxyKind::Nowhere(o) => Some((&o.server, o.port)),
+         }
+     }
+ }
+diff --git a/crates/config/tests/golden/proxies_t1.json b/crates/config/tests/golden/proxies_t1.json
+index 5073729..49e89b0 100644
+--- a/crates/config/tests/golden/proxies_t1.json
++++ b/crates/config/tests/golden/proxies_t1.json
+@@ -108,6 +108,19 @@
+       },
+       "udp": true,
+       "udp-over-tcp": true
++    },
++    {
++      "name": "nowhere",
++      "type": "nowhere",
++      "server": "192.0.2.27",
++      "port": 8848,
++      "key": "0123456789abcdef0123456789abcdef",
++      "network": "tcp",
++      "morph": true,
++      "grade": "core",
++      "cipher": "aes",
++      "prelude-policy": "fade",
++      "udp": true
+     }
+   ],
+   "proxy-groups": [],
+diff --git a/crates/config/tests/golden/proxies_t1.yaml b/crates/config/tests/golden/proxies_t1.yaml
+index f06289f..6678b5b 100644
+--- a/crates/config/tests/golden/proxies_t1.yaml
++++ b/crates/config/tests/golden/proxies_t1.yaml
+@@ -6,3 +6,4 @@ proxies:
+   - {name: ssh, type: ssh, server: 192.0.2.24, port: 22, username: u, password: p}
+   - {name: sq, type: shadowquic, server: 192.0.2.25, port: 443, username: u, password: p, sni: example.test}
+   - {name: naive, type: naive, server: 192.0.2.26, port: 443, username: u, password: p, sni: example.test, insecure-concurrency: 2, headers: {X-Foo: bar}, udp: true, udp-over-tcp: true}
++  - {name: nowhere, type: nowhere, server: 192.0.2.27, port: 8848, key: 0123456789abcdef0123456789abcdef, network: tcp, morph: true, grade: core, cipher: aes, prelude-policy: fade, udp: true}
+diff --git a/crates/proxy/src/build.rs b/crates/proxy/src/build.rs
+index d364fa3..39e0415 100644
+--- a/crates/proxy/src/build.rs
++++ b/crates/proxy/src/build.rs
+@@ -56,5 +56,6 @@ fn build_kind(def: &ProxyDef, ctx: &BuildCtx) -> Result<Arc<dyn Outbound>, Build
+         ProxyKind::ShadowQuic(opts) => crate::shadowquic::build(def, opts, ctx),
+         ProxyKind::Mieru(opts) => crate::mieru::build(def, opts, ctx),
+         ProxyKind::EasyTier(opts) => crate::easytier::build(def, opts, ctx),
++        ProxyKind::Nowhere(opts) => crate::nowhere::build(def, opts, ctx),
+     }
+ }
+diff --git a/crates/proxy/src/capabilities.rs b/crates/proxy/src/capabilities.rs
+index c896f31..5260dda 100644
+--- a/crates/proxy/src/capabilities.rs
++++ b/crates/proxy/src/capabilities.rs
+@@ -33,6 +33,7 @@ fn minimal(kind: &str) -> Value {
+         "ssh" => json!({"username": "u", "password": "p"}),
+         "mieru" => json!({"transport": "TCP", "username": "u", "password": "p"}),
+         "easytier" => json!({"network-name": "n", "peers": ["tcp://127.0.0.1:1"]}),
++        "nowhere" => json!({"key": "0123456789abcdef0123456789abcdef"}),
+         _ => json!({}),
+     };
+     let mut merged = base;
+diff --git a/crates/proxy/src/lib.rs b/crates/proxy/src/lib.rs
+index 76fb20c..cee5318 100644
+--- a/crates/proxy/src/lib.rs
++++ b/crates/proxy/src/lib.rs
+@@ -21,6 +21,7 @@ mod masque;
+ mod mieru;
+ mod naive;
+ mod node;
++mod nowhere;
+ mod openvpn;
+ mod quic;
+ mod reject;
+diff --git a/crates/proxy/src/nowhere/auth.rs b/crates/proxy/src/nowhere/auth.rs
+new file mode 100644
+index 0000000..e3ec310
+--- /dev/null
++++ b/crates/proxy/src/nowhere/auth.rs
+@@ -0,0 +1,121 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#![allow(
++    clippy::indexing_slicing,
++    reason = "ported verbatim from the vector-validated nowhere-core; fixed-size protocol buffers"
++)]
++//! NW3 authentication: Shared Key derivation and the exporter-bound AuthFrame.
++//! Protocol: NodePassProject/Nowhere `src/protocol/auth.rs` (GPL-3.0-only).
++
++use super::hash::{hmac_sha256, sha256};
++
++pub const ALPN: &[u8] = b"nw3";
++pub const AUTH_EXPORTER_LABEL: &[u8] = b"EXPORTER-Nowhere-nw3-Auth";
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum AuthTransport {
++    Tls = 1,
++    Quic = 2,
++}
++
++/// A validated Shared Key: exactly 32 lowercase hex chars, used as ASCII
++/// bytes (never hex-decoded), matching upstream `validated_shared_key`.
++pub fn validate_shared_key(key: &str) -> Option<[u8; 32]> {
++    let bytes = key.as_bytes();
++    if bytes.len() != 32
++        || !bytes
++            .iter()
++            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
++    {
++        return None;
++    }
++    let mut out = [0u8; 32];
++    out.copy_from_slice(bytes);
++    Some(out)
++}
++
++fn derive(auth_root: &[u8; 32], info: &[u8]) -> [u8; 32] {
++    let mut msg = Vec::with_capacity(info.len() + 1);
++    msg.extend_from_slice(info);
++    msg.push(0x01);
++    hmac_sha256(auth_root, &msg)
++}
++
++pub struct Credentials {
++    pub vector_key: [u8; 32],
++    #[allow(
++        dead_code,
++        reason = "QUIC carrier phase; validated against upstream vectors"
++    )]
++    pub egress_key: [u8; 32],
++}
++
++impl Credentials {
++    pub fn from_shared_key(shared_key_ascii: &[u8]) -> Self {
++        let salt = sha256(b"nowhere/nw3/auth-root");
++        let auth_root = hmac_sha256(&salt, shared_key_ascii);
++        Self {
++            vector_key: derive(&auth_root, b"vector-authentication"),
++            egress_key: derive(&auth_root, b"egress-authentication"),
++        }
++    }
++
++    /// Client (Vector) AuthFrame: 16 bytes, bound to this connection's
++    /// TLS exporter secret (32 bytes, empty context).
++    pub fn vector_auth_frame(&self, transport: AuthTransport, exporter: &[u8; 32]) -> [u8; 16] {
++        auth_frame(&self.vector_key, transport, exporter)
++    }
++}
++
++pub fn auth_frame(role_key: &[u8; 32], transport: AuthTransport, exporter: &[u8; 32]) -> [u8; 16] {
++    let mut msg = [0u8; 33];
++    msg[0] = transport as u8;
++    msg[1..].copy_from_slice(exporter);
++    let mac = hmac_sha256(role_key, &msg);
++    let mut out = [0u8; 16];
++    out.copy_from_slice(&mac[..16]);
++    out
++}
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test code")]
++mod tests {
++    use super::*;
++
++    fn unhex<const N: usize>(s: &str) -> [u8; N] {
++        std::array::from_fn(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
++    }
++
++    // Upstream fixed vectors: src/tests/protocol/vectors.json
++    #[test]
++    fn upstream_vectors() {
++        let creds = Credentials::from_shared_key(b"0123456789abcdef0123456789abcdef");
++        assert_eq!(
++            creds.vector_key,
++            unhex("1b5bddc7018f44cece1942211f94e5302c86827fda2e29bb4676ab667e5c95fb")
++        );
++        assert_eq!(
++            creds.egress_key,
++            unhex("ed65a35aa30c34a39c0c64ec1e0fd6d2d29aab3b25e9b62076caf0227566b9ce")
++        );
++        let exporter: [u8; 32] = std::array::from_fn(|i| i as u8);
++        assert_eq!(
++            creds.vector_auth_frame(AuthTransport::Tls, &exporter),
++            unhex("1a26d8eb72ead8a223b54fd1f04f8e32")
++        );
++        assert_eq!(
++            creds.vector_auth_frame(AuthTransport::Quic, &exporter),
++            unhex("7cbb323bd019bb51370c92a50a36a08f")
++        );
++        assert_eq!(
++            auth_frame(&creds.egress_key, AuthTransport::Tls, &exporter),
++            unhex("4c96702866b5d287ca58c7caffef0e0e")
++        );
++    }
++
++    #[test]
++    fn shared_key_validation() {
++        assert!(validate_shared_key("0123456789abcdef0123456789abcdef").is_some());
++        assert!(validate_shared_key("0123456789ABCDEF0123456789abcdef").is_none());
++        assert!(validate_shared_key("short").is_none());
++    }
++}
+diff --git a/crates/proxy/src/nowhere/cipher.rs b/crates/proxy/src/nowhere/cipher.rs
+new file mode 100644
+index 0000000..78cfe43
+--- /dev/null
++++ b/crates/proxy/src/nowhere/cipher.rs
+@@ -0,0 +1,229 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#![allow(
++    clippy::indexing_slicing,
++    reason = "ported verbatim from the vector-validated nowhere-core; fixed-size protocol buffers"
++)]
++//! AES-128 block encryption (the workspace `aes` crate, hardware AES on
++//! ARMv8) and ChaCha20 keystream. The original port carried a software
++//! AES whose sbox computed GF inverses per byte; at ~150 us per datagram
++//! it capped the QUIC carrier near 70 Mbit/s on device, so the block
++//! cipher now comes from the crate Concord already depends on.
++
++use aes::cipher::{BlockCipherEncrypt, KeyInit};
++
++#[derive(Clone)]
++pub struct Aes128 {
++    // Arc: the expanded key schedule is ~750 bytes; UDP masking reuses one
++    // expansion per direction instead of re-expanding (and heap-allocating)
++    // it for every datagram.
++    inner: std::sync::Arc<aes::Aes128>,
++}
++
++impl Aes128 {
++    pub fn new(key: &[u8; 16]) -> Self {
++        Self {
++            inner: std::sync::Arc::new(aes::Aes128::new(key.into())),
++        }
++    }
++
++    pub fn encrypt_block(&self, block: &mut [u8; 16]) {
++        self.inner.encrypt_block(block.into());
++    }
++}
++
++// ---------- Keystreams with absolute-offset seek ----------
++
++/// A seekable XOR keystream. `apply` XORs `buf` with the keystream starting
++/// at the current absolute offset and advances the offset.
++pub trait Keystream {
++    fn seek(&mut self, offset: u64);
++    #[allow(dead_code, reason = "kept with the ported keystream interface")]
++    fn offset(&self) -> u64;
++    fn apply(&mut self, buf: &mut [u8]);
++}
++
++/// AES-128-CTR, big-endian 128-bit counter starting at `initial_counter`.
++pub struct AesCtr {
++    aes: Aes128,
++    initial_counter: u128,
++    offset: u64,
++    block: [u8; 16],
++    block_pos: usize,
++}
++
++impl AesCtr {
++    pub fn with_expanded(aes: Aes128, initial_counter: u128) -> Self {
++        Self {
++            aes,
++            initial_counter,
++            offset: 0,
++            block: [0; 16],
++            block_pos: 16,
++        }
++    }
++
++    pub fn new(key: &[u8; 16], initial_counter: u128) -> Self {
++        // No refill yet: `apply` refills on first use and `apply_at`
++        // seeks first, so an eager block here is wasted work per packet.
++        Self {
++            aes: Aes128::new(key),
++            initial_counter,
++            offset: 0,
++            block: [0; 16],
++            block_pos: 16,
++        }
++    }
++
++    fn refill(&mut self) {
++        let counter = self.initial_counter + (self.offset / 16) as u128;
++        self.block = counter.to_be_bytes();
++        self.aes.encrypt_block(&mut self.block);
++        self.block_pos = (self.offset % 16) as usize;
++    }
++}
++
++impl Keystream for AesCtr {
++    fn seek(&mut self, offset: u64) {
++        self.offset = offset;
++        self.refill();
++    }
++    fn offset(&self) -> u64 {
++        self.offset
++    }
++    fn apply(&mut self, buf: &mut [u8]) {
++        for byte in buf.iter_mut() {
++            if self.block_pos >= 16 {
++                self.refill();
++            }
++            *byte ^= self.block[self.block_pos];
++            self.block_pos += 1;
++            self.offset += 1;
++        }
++    }
++}
++
++/// ChaCha20-IETF (32-byte key, 12-byte nonce, 32-bit counter from 0).
++pub struct ChaCha20 {
++    key: [u8; 32],
++    nonce: [u8; 12],
++    offset: u64,
++    block: [u8; 64],
++    block_pos: usize,
++}
++
++impl ChaCha20 {
++    pub fn new(key: &[u8; 32], nonce: &[u8; 12]) -> Self {
++        Self {
++            key: *key,
++            nonce: *nonce,
++            offset: 0,
++            block: [0; 64],
++            block_pos: 64,
++        }
++    }
++
++    fn refill(&mut self) {
++        let counter = (self.offset / 64) as u32;
++        let constants: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
++        let mut state = [0u32; 16];
++        state[..4].copy_from_slice(&constants);
++        for i in 0..8 {
++            state[4 + i] = u32::from_le_bytes([
++                self.key[i * 4],
++                self.key[i * 4 + 1],
++                self.key[i * 4 + 2],
++                self.key[i * 4 + 3],
++            ]);
++        }
++        state[12] = counter;
++        for i in 0..3 {
++            state[13 + i] = u32::from_le_bytes([
++                self.nonce[i * 4],
++                self.nonce[i * 4 + 1],
++                self.nonce[i * 4 + 2],
++                self.nonce[i * 4 + 3],
++            ]);
++        }
++        let mut x = state;
++        fn qr(x: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
++            x[a] = x[a].wrapping_add(x[b]);
++            x[d] ^= x[a];
++            x[d] = x[d].rotate_left(16);
++            x[c] = x[c].wrapping_add(x[d]);
++            x[b] ^= x[c];
++            x[b] = x[b].rotate_left(12);
++            x[a] = x[a].wrapping_add(x[b]);
++            x[d] ^= x[a];
++            x[d] = x[d].rotate_left(8);
++            x[c] = x[c].wrapping_add(x[d]);
++            x[b] ^= x[c];
++            x[b] = x[b].rotate_left(7);
++        }
++        for _ in 0..10 {
++            qr(&mut x, 0, 4, 8, 12);
++            qr(&mut x, 1, 5, 9, 13);
++            qr(&mut x, 2, 6, 10, 14);
++            qr(&mut x, 3, 7, 11, 15);
++            qr(&mut x, 0, 5, 10, 15);
++            qr(&mut x, 1, 6, 11, 12);
++            qr(&mut x, 2, 7, 8, 13);
++            qr(&mut x, 3, 4, 9, 14);
++        }
++        for i in 0..16 {
++            let v = x[i].wrapping_add(state[i]).to_le_bytes();
++            self.block[i * 4..i * 4 + 4].copy_from_slice(&v);
++        }
++        self.block_pos = (self.offset % 64) as usize;
++    }
++}
++
++impl Keystream for ChaCha20 {
++    fn seek(&mut self, offset: u64) {
++        self.offset = offset;
++        self.refill();
++    }
++    fn offset(&self) -> u64 {
++        self.offset
++    }
++    fn apply(&mut self, buf: &mut [u8]) {
++        for byte in buf.iter_mut() {
++            if self.block_pos >= 64 {
++                self.refill();
++            }
++            *byte ^= self.block[self.block_pos];
++            self.block_pos += 1;
++            self.offset += 1;
++        }
++    }
++}
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test code")]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn aes128_fips197() {
++        let key: [u8; 16] = std::array::from_fn(|i| i as u8);
++        let mut block: [u8; 16] = std::array::from_fn(|i| (i * 0x11) as u8);
++        Aes128::new(&key).encrypt_block(&mut block);
++        let expected = [
++            0x69, 0xc4, 0xe0, 0xd8, 0x6a, 0x7b, 0x04, 0x30, 0xd8, 0xcd, 0xb7, 0x80, 0x70, 0xb4,
++            0xc5, 0x5a,
++        ];
++        assert_eq!(block, expected);
++    }
++
++    #[test]
++    fn chacha20_rfc8439() {
++        let key: [u8; 32] = std::array::from_fn(|i| i as u8);
++        let nonce = [0, 0, 0, 9, 0, 0, 0, 0x4a, 0, 0, 0, 0];
++        let mut ks = ChaCha20::new(&key, &nonce);
++        // RFC 8439 A.1 vector #1 uses counter 1; seek to offset 64.
++        ks.seek(64);
++        let mut out = [0u8; 64];
++        ks.apply(&mut out);
++        let expected_start = [0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15];
++        assert_eq!(&out[..8], &expected_start);
++    }
++}
+diff --git a/crates/proxy/src/nowhere/datagram.rs b/crates/proxy/src/nowhere/datagram.rs
+new file mode 100644
+index 0000000..f2779ba
+--- /dev/null
++++ b/crates/proxy/src/nowhere/datagram.rs
+@@ -0,0 +1,675 @@
++//! QUIC DATAGRAM routing for the UDP carrier: one hub per connection hands
++//! DATA/FRAGMENT/CLOSE frames to the UDP flow they belong to, reassembling
++//! fragments under the upstream budgets (64 slots, 10 s TTL, a shared
++//! 4 MiB queue budget). Frames for unknown or not-yet-READY flows drop.
++
++use std::collections::HashMap;
++use std::io;
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::sync::{Arc, Mutex, Weak};
++use std::task::{Context, Poll};
++use std::time::{Duration, Instant};
++
++use bytes::Bytes;
++use concord_common::waiters::Ticket;
++use concord_common::{Address, PacketBuf, PacketSession};
++use concord_quic::DatagramHub;
++use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
++
++use super::udp::{address_of, target_of};
++use super::wire::{
++    DatagramFrame, DatagramKind, FRAGMENT_HEADER_LEN, datagram_header, decode_datagram,
++    encode_fragment_header,
++};
++use crate::util::lock;
++
++/// Connection-level UDP queue budget, upstream `NOW_QUIC_UDP_QUEUE_BYTES`.
++pub(super) const QUEUE_BYTES: usize = 4 * 1024 * 1024;
++const FLOW_QUEUE: usize = 64;
++const REASSEMBLY_SLOTS: usize = 64;
++const REASSEMBLY_TTL: Duration = Duration::from_secs(10);
++/// Longest target encoding: domain form is 1 + 1 + 253 + 2.
++const MAX_TARGET_LEN: usize = 257;
++
++pub(super) struct Budgeted {
++    body: Bytes,
++    _permit: OwnedSemaphorePermit,
++}
++
++struct Route {
++    sender: mpsc::Sender<Budgeted>,
++    ready: Arc<AtomicBool>,
++    cancelled: Arc<AtomicBool>,
++    wake: Arc<Notify>,
++}
++
++struct Slot {
++    created: Instant,
++    count: u8,
++    total_len: u16,
++    fragments: Vec<Option<Bytes>>,
++    received: usize,
++    retained: usize,
++    permit: OwnedSemaphorePermit,
++}
++
++struct HubState {
++    routes: HashMap<u32, Route>,
++    slots: HashMap<(u32, u32), Slot>,
++    reserved: usize,
++    closed: bool,
++}
++
++pub(super) struct Hub {
++    state: Mutex<HubState>,
++    budget: Arc<Semaphore>,
++}
++
++impl Hub {
++    pub(super) fn new() -> Self {
++        Hub {
++            state: Mutex::new(HubState {
++                routes: HashMap::new(),
++                slots: HashMap::new(),
++                reserved: 0,
++                closed: false,
++            }),
++            budget: Arc::new(Semaphore::new(QUEUE_BYTES)),
++        }
++    }
++
++    fn reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
++        let units = u32::try_from(bytes).ok()?.max(1);
++        self.budget.clone().try_acquire_many_owned(units).ok()
++    }
++
++    /// Registers a flow's route before its FlowStart is written; datagrams
++    /// drop until the handle is activated after READY.
++    pub(super) fn register(
++        self: &Arc<Self>,
++        flow_id: u32,
++    ) -> Option<(RouteHandle, mpsc::Receiver<Budgeted>)> {
++        let (sender, receiver) = mpsc::channel(FLOW_QUEUE);
++        let ready = Arc::new(AtomicBool::new(false));
++        let cancelled = Arc::new(AtomicBool::new(false));
++        let wake = Arc::new(Notify::new());
++        let mut state = lock(&self.state);
++        if state.closed || state.routes.contains_key(&flow_id) {
++            return None;
++        }
++        state.routes.insert(
++            flow_id,
++            Route {
++                sender,
++                ready: ready.clone(),
++                cancelled: cancelled.clone(),
++                wake: wake.clone(),
++            },
++        );
++        Some((
++            RouteHandle {
++                hub: Arc::downgrade(self),
++                flow_id,
++                ready,
++                cancelled,
++                wake,
++            },
++            receiver,
++        ))
++    }
++
++    fn remove(&self, flow_id: u32) {
++        let mut state = lock(&self.state);
++        if let Some(route) = state.routes.remove(&flow_id) {
++            route.cancelled.store(true, Ordering::Release);
++            route.wake.notify_waiters();
++        }
++        let removed: usize = state
++            .slots
++            .iter()
++            .filter(|(key, _)| key.0 == flow_id)
++            .map(|(_, slot)| usize::from(slot.total_len))
++            .sum();
++        state.slots.retain(|key, _| key.0 != flow_id);
++        state.reserved = state.reserved.saturating_sub(removed);
++    }
++
++    fn expire(state: &mut HubState, now: Instant) {
++        let mut released = 0usize;
++        state.slots.retain(|_, slot| {
++            let keep = now.saturating_duration_since(slot.created) <= REASSEMBLY_TTL;
++            if !keep {
++                released = released.saturating_add(usize::from(slot.total_len));
++            }
++            keep
++        });
++        state.reserved = state.reserved.saturating_sub(released);
++    }
++}
++
++impl DatagramHub for Hub {
++    fn dispatch(&self, datagram: &Bytes) {
++        let Some(frame) = decode_datagram(datagram) else {
++            return;
++        };
++        let flow_id = frame.flow_id();
++        let mut state = lock(&self.state);
++        let Some(route) = state.routes.get(&flow_id) else {
++            return;
++        };
++        if !route.ready.load(Ordering::Acquire) || route.cancelled.load(Ordering::Acquire) {
++            return;
++        }
++        let sender = route.sender.clone();
++        let packet = match frame {
++            DatagramFrame::Data { payload, .. } => {
++                let body = datagram.slice(payload);
++                self.reserve(body.len()).map(|permit| Budgeted {
++                    body,
++                    _permit: permit,
++                })
++            }
++            DatagramFrame::Fragment {
++                packet_id,
++                index,
++                count,
++                total_len,
++                payload,
++                ..
++            } => reassemble(
++                self,
++                &mut state,
++                flow_id,
++                Fragment {
++                    packet_id,
++                    index,
++                    count,
++                    total_len,
++                    payload: datagram.slice(payload),
++                },
++            ),
++            DatagramFrame::Close { .. } => {
++                if let Some(route) = state.routes.get(&flow_id) {
++                    route.cancelled.store(true, Ordering::Release);
++                    route.wake.notify_waiters();
++                }
++                None
++            }
++        };
++        if let Some(packet) = packet {
++            let _ = sender.try_send(packet);
++        }
++    }
++
++    fn close_all(&self) {
++        let mut state = lock(&self.state);
++        state.closed = true;
++        for route in state.routes.values() {
++            route.cancelled.store(true, Ordering::Release);
++            route.wake.notify_waiters();
++        }
++        state.routes.clear();
++        state.slots.clear();
++        state.reserved = 0;
++    }
++}
++
++struct Fragment {
++    packet_id: u32,
++    index: u8,
++    count: u8,
++    total_len: u16,
++    payload: Bytes,
++}
++
++/// Upstream `DatagramReassembler::push_with`: metadata or duplicate
++/// conflicts delete the whole slot, a full table evicts its oldest slot,
++/// and the byte budget is reserved at slot creation.
++fn reassemble(
++    hub: &Hub,
++    state: &mut HubState,
++    flow_id: u32,
++    fragment: Fragment,
++) -> Option<Budgeted> {
++    let now = Instant::now();
++    Hub::expire(state, now);
++    let key = (flow_id, fragment.packet_id);
++    if let Some(slot) = state.slots.get_mut(&key) {
++        if slot.count != fragment.count || slot.total_len != fragment.total_len {
++            drop_slot(state, &key);
++            return None;
++        }
++        let index = usize::from(fragment.index);
++        if let Some(existing) = slot.fragments.get(index).and_then(Option::as_ref) {
++            if *existing != fragment.payload {
++                drop_slot(state, &key);
++            }
++            return None;
++        }
++        let retained = slot.retained.saturating_add(fragment.payload.len());
++        if retained > usize::from(slot.total_len) {
++            drop_slot(state, &key);
++            return None;
++        }
++        if let Some(cell) = slot.fragments.get_mut(index) {
++            *cell = Some(fragment.payload);
++        }
++        slot.received += 1;
++        slot.retained = retained;
++        if slot.received < usize::from(slot.count) {
++            return None;
++        }
++        let slot = drop_slot(state, &key)?;
++        if slot.retained != usize::from(slot.total_len) {
++            return None;
++        }
++        let mut body = Vec::with_capacity(slot.retained);
++        for piece in slot.fragments.into_iter().flatten() {
++            body.extend_from_slice(&piece);
++        }
++        return Some(Budgeted {
++            body: Bytes::from(body),
++            _permit: slot.permit,
++        });
++    }
++    let total = usize::from(fragment.total_len);
++    if total > QUEUE_BYTES {
++        return None;
++    }
++    let oldest = if state.slots.len() >= REASSEMBLY_SLOTS {
++        state
++            .slots
++            .iter()
++            .min_by_key(|(_, slot)| slot.created)
++            .map(|(key, _)| *key)
++    } else {
++        None
++    };
++    let replaced = oldest
++        .and_then(|key| state.slots.get(&key))
++        .map_or(0, |slot| usize::from(slot.total_len));
++    if state
++        .reserved
++        .saturating_sub(replaced)
++        .saturating_add(total)
++        > QUEUE_BYTES
++    {
++        return None;
++    }
++    let permit = hub.reserve(total)?;
++    if let Some(oldest) = oldest {
++        drop_slot(state, &oldest);
++    }
++    state.reserved += total;
++    let mut fragments = vec![None; usize::from(fragment.count)];
++    let retained = fragment.payload.len();
++    if let Some(cell) = fragments.get_mut(usize::from(fragment.index)) {
++        *cell = Some(fragment.payload);
++    }
++    state.slots.insert(
++        key,
++        Slot {
++            created: now,
++            count: fragment.count,
++            total_len: fragment.total_len,
++            fragments,
++            received: 1,
++            retained,
++            permit,
++        },
++    );
++    None
++}
++
++fn drop_slot(state: &mut HubState, key: &(u32, u32)) -> Option<Slot> {
++    let slot = state.slots.remove(key)?;
++    state.reserved = state.reserved.saturating_sub(usize::from(slot.total_len));
++    Some(slot)
++}
++
++/// One UDP flow's route registration; dropping it removes the route.
++pub(super) struct RouteHandle {
++    hub: Weak<Hub>,
++    flow_id: u32,
++    ready: Arc<AtomicBool>,
++    cancelled: Arc<AtomicBool>,
++    wake: Arc<Notify>,
++}
++
++impl RouteHandle {
++    pub(super) fn activate(&self) {
++        self.ready.store(true, Ordering::Release);
++    }
++
++    pub(super) fn cancelled(&self) -> bool {
++        self.cancelled.load(Ordering::Acquire)
++    }
++
++    pub(super) fn cancel(&self) {
++        self.cancelled.store(true, Ordering::Release);
++        self.wake.notify_waiters();
++    }
++
++    pub(super) async fn cancelled_wait(&self) {
++        loop {
++            let notified = self.wake.notified();
++            if self.cancelled() {
++                return;
++            }
++            notified.await;
++        }
++    }
++
++    /// Removes the route and its reassembly state; the caller sends CLOSE
++    /// after this, as upstream does.
++    pub(super) fn remove(&self) {
++        if let Some(hub) = self.hub.upgrade() {
++            hub.remove(self.flow_id);
++        } else {
++            self.cancel();
++        }
++    }
++}
++
++impl Clone for RouteHandle {
++    fn clone(&self) -> Self {
++        RouteHandle {
++            hub: self.hub.clone(),
++            flow_id: self.flow_id,
++            ready: self.ready.clone(),
++            cancelled: self.cancelled.clone(),
++            wake: self.wake.clone(),
++        }
++    }
++}
++
++impl Drop for RouteHandle {
++    fn drop(&mut self) {
++        self.remove();
++    }
++}
++
++/// The datagrams of one UDP flow on a QUIC connection. Sending is the
++/// synchronous `send_datagram` (oldest queued datagrams drop under
++/// pressure, as in Hysteria2) rather than upstream's waiting send, which
++/// the poll-based `PacketSession` cannot express.
++pub(super) struct QuicPackets {
++    conn: quinn::Connection,
++    flow_id: u32,
++    packet_id: AtomicU32,
++    incoming: Mutex<Option<mpsc::Receiver<Budgeted>>>,
++    route: RouteHandle,
++    closed: AtomicBool,
++    _hold: Arc<dyn Send + Sync>,
++}
++
++impl QuicPackets {
++    pub(super) fn new(
++        conn: quinn::Connection,
++        flow_id: u32,
++        route: RouteHandle,
++        receiver: mpsc::Receiver<Budgeted>,
++        hold: Arc<dyn Send + Sync>,
++    ) -> Self {
++        QuicPackets {
++            conn,
++            flow_id,
++            packet_id: AtomicU32::new(1),
++            incoming: Mutex::new(Some(receiver)),
++            route,
++            closed: AtomicBool::new(false),
++            _hold: hold,
++        }
++    }
++
++    fn next_packet_id(&self) -> u32 {
++        let id = self.packet_id.fetch_add(1, Ordering::Relaxed).max(1);
++        if id == u32::MAX {
++            self.packet_id.store(1, Ordering::Relaxed);
++        }
++        id
++    }
++
++    fn send_body(&self, body: &[u8]) -> io::Result<()> {
++        // One retry with a fresh size reading, as upstream: the path MTU
++        // may have shrunk between sizing and sending.
++        for _ in 0..2 {
++            let Some(max) = self.conn.max_datagram_size() else {
++                return Err(io::Error::new(
++                    io::ErrorKind::BrokenPipe,
++                    "nowhere portal does not accept QUIC datagrams",
++                ));
++            };
++            match send_sized(
++                &self.conn,
++                self.flow_id,
++                &|| self.next_packet_id(),
++                body,
++                max,
++            ) {
++                Ok(()) => return Ok(()),
++                Err(SendFail::TooLarge) => continue,
++                Err(SendFail::Dropped) => return Ok(()),
++                Err(SendFail::Io(err)) => return Err(err),
++            }
++        }
++        Ok(())
++    }
++}
++
++enum SendFail {
++    TooLarge,
++    /// Fragmentation cannot carry the body; upstream drops it silently.
++    Dropped,
++    Io(io::Error),
++}
++
++fn send_sized(
++    conn: &quinn::Connection,
++    flow_id: u32,
++    next_packet_id: &dyn Fn() -> u32,
++    body: &[u8],
++    max: usize,
++) -> Result<(), SendFail> {
++    let send = |frame: Bytes| match conn.send_datagram(frame) {
++        Ok(()) => Ok(()),
++        Err(quinn::SendDatagramError::TooLarge) => Err(SendFail::TooLarge),
++        Err(err) => Err(SendFail::Io(io::Error::other(err))),
++    };
++    if body.len() + 4 <= max {
++        let mut frame = Vec::with_capacity(4 + body.len());
++        frame.extend_from_slice(&datagram_header(DatagramKind::Data, flow_id));
++        frame.extend_from_slice(body);
++        return send(Bytes::from(frame));
++    }
++    let Some(chunk) = max.checked_sub(FRAGMENT_HEADER_LEN).filter(|n| *n > 0) else {
++        return Err(SendFail::Dropped);
++    };
++    let count = body.len().div_ceil(chunk);
++    if !(2..=255).contains(&count) {
++        return Err(SendFail::Dropped);
++    }
++    let packet_id = next_packet_id();
++    let total_len = u16::try_from(body.len()).map_err(|_| SendFail::Dropped)?;
++    for (index, piece) in body.chunks(chunk).enumerate() {
++        let header = encode_fragment_header(
++            flow_id,
++            packet_id,
++            u8::try_from(index).map_err(|_| SendFail::Dropped)?,
++            u8::try_from(count).map_err(|_| SendFail::Dropped)?,
++            total_len,
++        )
++        .ok_or(SendFail::Dropped)?;
++        let mut frame = Vec::with_capacity(FRAGMENT_HEADER_LEN + piece.len());
++        frame.extend_from_slice(&header);
++        frame.extend_from_slice(piece);
++        send(Bytes::from(frame))?;
++    }
++    Ok(())
++}
++
++impl PacketSession for QuicPackets {
++    // Sends never pend (sync `send_datagram`, drop-oldest on a full buffer),
++    // so there is no wait for a ticket to withdraw.
++    fn poll_send_with(
++        &self,
++        _cx: &mut Context<'_>,
++        _ticket: Option<&mut Ticket>,
++        pkt: &mut PacketBuf,
++        dst: &Address,
++    ) -> Poll<io::Result<()>> {
++        if self.closed.load(Ordering::Acquire) || self.route.cancelled() {
++            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
++        }
++        // Upstream drops an oversized body without failing the flow.
++        let body = match super::wire::encode_udp_body(&target_of(dst), pkt.as_slice()) {
++            Ok(body) => body,
++            Err(_) => return Poll::Ready(Ok(())),
++        };
++        Poll::Ready(self.send_body(&body))
++    }
++
++    fn poll_recv(&self, cx: &mut Context<'_>, buf: &mut PacketBuf) -> Poll<io::Result<Address>> {
++        loop {
++            let packet = {
++                let mut guard = lock(&self.incoming);
++                match guard.as_mut() {
++                    Some(receiver) => match receiver.poll_recv(cx) {
++                        Poll::Ready(Some(packet)) => packet,
++                        Poll::Ready(None) => {
++                            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
++                        }
++                        Poll::Pending => return Poll::Pending,
++                    },
++                    None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
++                }
++            };
++            let Some((target, used)) = super::wire::Target::decode(&packet.body) else {
++                continue;
++            };
++            buf.extend_from_slice(packet.body.get(used..).unwrap_or_default());
++            return Poll::Ready(Ok(address_of(&target)));
++        }
++    }
++
++    fn headroom(&self) -> usize {
++        FRAGMENT_HEADER_LEN + MAX_TARGET_LEN
++    }
++
++    fn close(&self) {
++        if self.closed.swap(true, Ordering::AcqRel) {
++            return;
++        }
++        self.route.remove();
++        let close = datagram_header(DatagramKind::Close, self.flow_id);
++        let _ = self.conn.send_datagram(Bytes::copy_from_slice(&close));
++        *lock(&self.incoming) = None;
++    }
++}
++
++impl Drop for QuicPackets {
++    fn drop(&mut self) {
++        // No CLOSE on drop, matching upstream: the peer learns from the
++        // control stream ending. `close` is the explicit path.
++        self.route.cancel();
++        *lock(&self.incoming) = None;
++    }
++}
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test code")]
++mod tests {
++    use super::*;
++    use crate::nowhere::wire::Target;
++
++    fn body(target: &Target, payload: &[u8]) -> Vec<u8> {
++        let mut body = Vec::new();
++        target.encode_into(&mut body).unwrap();
++        body.extend_from_slice(payload);
++        body
++    }
++
++    fn data_frame(flow_id: u32, body: &[u8]) -> Bytes {
++        let mut frame = datagram_header(DatagramKind::Data, flow_id).to_vec();
++        frame.extend_from_slice(body);
++        Bytes::from(frame)
++    }
++
++    fn fragment_frame(
++        flow_id: u32,
++        packet_id: u32,
++        index: u8,
++        count: u8,
++        total: &[u8],
++        chunk: usize,
++    ) -> Bytes {
++        let start = usize::from(index) * chunk;
++        let piece = total.get(start..(start + chunk).min(total.len())).unwrap();
++        let header = encode_fragment_header(
++            flow_id,
++            packet_id,
++            index,
++            count,
++            u16::try_from(total.len()).unwrap(),
++        )
++        .unwrap();
++        let mut frame = header.to_vec();
++        frame.extend_from_slice(piece);
++        Bytes::from(frame)
++    }
++
++    #[test]
++    fn routes_drop_until_ready_and_for_unknown_flows() {
++        let hub = Arc::new(Hub::new());
++        let (route, mut receiver) = hub.register(3).unwrap();
++        let payload = body(&Target::Ip("1.2.3.4".parse().unwrap(), 53), b"dns");
++        hub.dispatch(&data_frame(3, &payload));
++        hub.dispatch(&data_frame(4, &payload));
++        assert!(receiver.try_recv().is_err(), "not ready yet");
++        route.activate();
++        hub.dispatch(&data_frame(3, &payload));
++        let got = receiver.try_recv().unwrap();
++        assert_eq!(got.body.as_ref(), payload.as_slice());
++        // CLOSE cancels the route; later datagrams drop.
++        hub.dispatch(&Bytes::copy_from_slice(&datagram_header(
++            DatagramKind::Close,
++            3,
++        )));
++        assert!(route.cancelled());
++        hub.dispatch(&data_frame(3, &payload));
++        assert!(receiver.try_recv().is_err());
++    }
++
++    #[test]
++    fn fragments_reassemble_out_of_order_and_conflicts_drop_the_slot() {
++        let hub = Arc::new(Hub::new());
++        let (route, mut receiver) = hub.register(1).unwrap();
++        route.activate();
++        let total = body(&Target::Domain("example.com".into(), 443), &vec![7u8; 2500]);
++        let chunk = 1000;
++        let count = u8::try_from(total.len().div_ceil(chunk)).unwrap();
++        for index in [2u8, 0, 1] {
++            hub.dispatch(&fragment_frame(1, 9, index, count, &total, chunk));
++        }
++        let got = receiver.try_recv().unwrap();
++        assert_eq!(got.body.as_ref(), total.as_slice());
++
++        // A duplicate fragment with different bytes kills the slot, so the
++        // remaining fragment cannot complete the packet.
++        hub.dispatch(&fragment_frame(1, 10, 0, count, &total, chunk));
++        let mut wrong = fragment_frame(1, 10, 0, count, &total, chunk).to_vec();
++        *wrong.last_mut().unwrap() ^= 0xff;
++        hub.dispatch(&Bytes::from(wrong));
++        for index in 1..count {
++            hub.dispatch(&fragment_frame(1, 10, index, count, &total, chunk));
++        }
++        assert!(receiver.try_recv().is_err());
++    }
++
++    #[test]
++    fn duplicate_route_registration_is_refused() {
++        let hub = Arc::new(Hub::new());
++        let (_route, _receiver) = hub.register(1).unwrap();
++        assert!(hub.register(1).is_none());
++    }
++}
+diff --git a/crates/proxy/src/nowhere/hash.rs b/crates/proxy/src/nowhere/hash.rs
+new file mode 100644
+index 0000000..c3dc4d1
+--- /dev/null
++++ b/crates/proxy/src/nowhere/hash.rs
+@@ -0,0 +1,125 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#![allow(
++    clippy::indexing_slicing,
++    reason = "ported verbatim from the vector-validated nowhere-core; fixed-size protocol buffers"
++)]
++//! SHA-256 / HMAC-SHA256, self-contained so this crate has zero dependencies.
++//! When merged into Concord, replace with its existing `sha2` + `hmac` crates.
++
++const K: [u32; 64] = [
++    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
++    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
++    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
++    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
++    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
++    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
++    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
++    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
++];
++
++pub fn sha256(data: &[u8]) -> [u8; 32] {
++    let mut h: [u32; 8] = [
++        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
++        0x5be0cd19,
++    ];
++    let bit_len = (data.len() as u64) * 8;
++    let mut msg = Vec::with_capacity(data.len() + 72);
++    msg.extend_from_slice(data);
++    msg.push(0x80);
++    while msg.len() % 64 != 56 {
++        msg.push(0);
++    }
++    msg.extend_from_slice(&bit_len.to_be_bytes());
++    for chunk in msg.as_chunks::<64>().0 {
++        let mut w = [0u32; 64];
++        for i in 0..16 {
++            w[i] = u32::from_be_bytes([
++                chunk[i * 4],
++                chunk[i * 4 + 1],
++                chunk[i * 4 + 2],
++                chunk[i * 4 + 3],
++            ]);
++        }
++        for i in 16..64 {
++            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
++            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
++            w[i] = w[i - 16]
++                .wrapping_add(s0)
++                .wrapping_add(w[i - 7])
++                .wrapping_add(s1);
++        }
++        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
++            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
++        for i in 0..64 {
++            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
++            let ch = (e & f) ^ ((!e) & g);
++            let t1 = hh
++                .wrapping_add(s1)
++                .wrapping_add(ch)
++                .wrapping_add(K[i])
++                .wrapping_add(w[i]);
++            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
++            let maj = (a & b) ^ (a & c) ^ (b & c);
++            let t2 = s0.wrapping_add(maj);
++            hh = g;
++            g = f;
++            f = e;
++            e = d.wrapping_add(t1);
++            d = c;
++            c = b;
++            b = a;
++            a = t1.wrapping_add(t2);
++        }
++        for (hi, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
++            *hi = hi.wrapping_add(v);
++        }
++    }
++    let mut out = [0u8; 32];
++    for (i, v) in h.iter().enumerate() {
++        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
++    }
++    out
++}
++
++pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
++    let mut block = [0u8; 64];
++    if key.len() > 64 {
++        block[..32].copy_from_slice(&sha256(key));
++    } else {
++        block[..key.len()].copy_from_slice(key);
++    }
++    let mut inner = Vec::with_capacity(64 + msg.len());
++    inner.extend(block.iter().map(|b| b ^ 0x36));
++    inner.extend_from_slice(msg);
++    let inner_hash = sha256(&inner);
++    let mut outer = Vec::with_capacity(64 + 32);
++    outer.extend(block.iter().map(|b| b ^ 0x5c));
++    outer.extend_from_slice(&inner_hash);
++    sha256(&outer)
++}
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test code")]
++mod tests {
++    use super::*;
++
++    fn hex(bytes: &[u8]) -> String {
++        bytes.iter().map(|b| format!("{b:02x}")).collect()
++    }
++
++    #[test]
++    fn sha256_abc() {
++        assert_eq!(
++            hex(&sha256(b"abc")),
++            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
++        );
++    }
++
++    #[test]
++    fn hmac_rfc4231_case1() {
++        assert_eq!(
++            hex(&hmac_sha256(&[0x0b; 20], b"Hi There")),
++            "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7"
++        );
++    }
++}
+diff --git a/crates/proxy/src/nowhere/mod.rs b/crates/proxy/src/nowhere/mod.rs
+new file mode 100644
+index 0000000..48f9076
+--- /dev/null
++++ b/crates/proxy/src/nowhere/mod.rs
+@@ -0,0 +1,457 @@
++//! Nowhere (NW3) client outbound, both carriers.
++//!
++//! Protocol: NodePassProject/Nowhere (GPL-3.0-only). The protocol core in
++//! the submodules is ported from the vector-validated `nowhere-core`;
++//! this file is the Concord glue for the TCP carrier: egress dial,
++//! optional Morph masking of the TLS byte stream, TLS 1.3 with ALPN
++//! `nw3`, exporter-bound AuthFrame, one Flow per connection, payload
++//! only after READY. The QUIC carrier (`network: udp`) lives in
++//! `quic.rs`/`datagram.rs`: one shared connection, AuthFrame on stream 0.
++
++mod auth;
++mod cipher;
++mod datagram;
++mod hash;
++mod morph;
++mod quic;
++mod udp;
++mod wire;
++
++use std::io;
++use std::pin::Pin;
++use std::sync::Arc;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::task::{Context, Poll};
++
++use async_trait::async_trait;
++use concord_common::{
++    Address, BoxRead, BoxStream, BoxWrite, DialCx, Outbound, OutboundInfo, OutboundKind,
++    PacketSession, Stream, split_with_lock,
++};
++use concord_config::proxy::{NowhereOpts, ProxyDef};
++use concord_tls::{TlsConnector, TlsOptions};
++use rand::{Rng, RngExt};
++use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
++
++use crate::ctx::{BuildCtx, BuildError};
++use crate::dgram::StreamSession;
++use crate::node::Egress;
++
++use auth::{AUTH_EXPORTER_LABEL, AuthTransport, Credentials, validate_shared_key};
++use morph::{
++    AuthenticatedPrelude, MaskDirection, MorphCipher, MorphGrade, MorphKeys, PreludePolicy,
++    TcpMasker, prelude_canvas,
++};
++use wire::{FlowKind, SetupResult};
++
++struct Nowhere {
++    info: OutboundInfo,
++    credentials: Credentials,
++    morph: Option<MorphSetup>,
++    carrier: Carrier,
++    tasks: concord_common::Tasks,
++}
++
++enum Carrier {
++    Tcp(Box<TcpCarrier>),
++    Quic(Arc<quic::Node>),
++}
++
++struct TcpCarrier {
++    egress: Egress,
++    server: Address,
++    sni_fallback: String,
++    tls: TlsConnector,
++}
++
++struct MorphSetup {
++    keys: MorphKeys,
++    grade: MorphGrade,
++    cipher: MorphCipher,
++    policy: PreludePolicy,
++    /// Per-instance prelude identity; the counter never repeats under it.
++    identity: u64,
++    counter: AtomicU64,
++}
++
++pub(crate) fn build(
++    def: &ProxyDef,
++    opts: &NowhereOpts,
++    ctx: &BuildCtx,
++) -> Result<Arc<dyn Outbound>, BuildError> {
++    let quic_carrier = opts.network.eq_ignore_ascii_case("udp");
++    let shared_key = validate_shared_key(&opts.key)
++        .ok_or_else(|| BuildError::invalid("nowhere key must be 32 lowercase hex characters"))?;
++    if !opts.pin.is_empty()
++        && !(opts.pin.len() == 64
++            && opts
++                .pin
++                .bytes()
++                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
++    {
++        return Err(BuildError::invalid(
++            "nowhere pin must be 64 lowercase hex characters",
++        ));
++    }
++    let grade = match opts.grade.as_str() {
++        "" | "core" => MorphGrade::Core,
++        "full" => MorphGrade::Full,
++        _ => return Err(BuildError::invalid("nowhere grade must be core or full")),
++    };
++    let cipher = match opts.cipher.as_str() {
++        "" | "aes" => MorphCipher::Aes,
++        "chacha" => MorphCipher::ChaCha,
++        _ => return Err(BuildError::invalid("nowhere cipher must be aes or chacha")),
++    };
++    let policy = match opts.prelude_policy.as_str() {
++        "" | "fade" => PreludePolicy::Fade,
++        "full8" => PreludePolicy::Full8,
++        "low7" => PreludePolicy::Low7,
++        _ => {
++            return Err(BuildError::invalid(
++                "nowhere prelude-policy must be fade, full8 or low7",
++            ));
++        }
++    };
++    let tls_options = TlsOptions {
++        server_name: Some(opts.sni.clone()).filter(|sni| !sni.is_empty()),
++        alpn: vec!["nw3".to_string()],
++        skip_cert_verify: opts.skip_cert_verify,
++        fingerprint: Some(opts.pin.clone()).filter(|pin| !pin.is_empty()),
++        ..TlsOptions::default()
++    };
++    let egress = Egress::new(&def.name, &def.common);
++    let morph = opts.morph.then(|| MorphSetup {
++        keys: MorphKeys::derive(&shared_key),
++        grade,
++        cipher,
++        policy,
++        identity: rand::rng().random::<u64>(),
++        counter: AtomicU64::new(1),
++    });
++    // The QUIC carrier carries UDP natively; the TCP carrier only when
++    // the node opts in, as with Trojan.
++    let udp = quic_carrier || def.common.udp;
++    let info = egress.info(OutboundKind::Nowhere, &opts.server, opts.port, udp);
++    let carrier = if quic_carrier {
++        let sni = if opts.sni.is_empty() {
++            opts.server.clone()
++        } else {
++            opts.sni.clone()
++        };
++        Carrier::Quic(Arc::new(quic::Node::new(quic::NodeParams {
++            egress,
++            server: Address::new(&opts.server, opts.port),
++            sni,
++            tls: &tls_options,
++            trust: ctx.trust.clone(),
++            credentials: Credentials::from_shared_key(&shared_key),
++            morph: morph.as_ref().map(MorphSetup::seal_spec),
++            tasks: ctx.tasks.clone(),
++        })?))
++    } else {
++        Carrier::Tcp(Box::new(TcpCarrier {
++            egress,
++            server: Address::new(&opts.server, opts.port),
++            sni_fallback: opts.server.clone(),
++            tls: TlsConnector::tls13_only(tls_options, ctx.trust.clone())?,
++        }))
++    };
++    Ok(Arc::new(Nowhere {
++        info,
++        credentials: Credentials::from_shared_key(&shared_key),
++        morph,
++        carrier,
++        tasks: ctx.tasks.clone(),
++    }))
++}
++
++impl Nowhere {
++    /// One TLS connection carrying one Flow, authenticated and READY.
++    /// `dst` is `None` for a UDP flow, which carries no target.
++    async fn open_flow(
++        &self,
++        cx: &DialCx<'_>,
++        kind: FlowKind,
++        dst: Option<&Address>,
++    ) -> io::Result<BoxStream> {
++        let limit = cx.remaining();
++        let opened = self.open_flow_inner(cx, kind, dst);
++        match limit {
++            Some(limit) => tokio::time::timeout(limit, opened)
++                .await
++                .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut))),
++            None => opened.await,
++        }
++    }
++
++    async fn open_flow_inner(
++        &self,
++        cx: &DialCx<'_>,
++        kind: FlowKind,
++        dst: Option<&Address>,
++    ) -> io::Result<BoxStream> {
++        let Carrier::Tcp(tcp) = &self.carrier else {
++            return Err(io::Error::other("nowhere tcp flow on a quic node"));
++        };
++        let TcpCarrier {
++            egress,
++            server,
++            sni_fallback,
++            tls,
++        } = &**tcp;
++        let raw = egress.dial(cx, server).await?;
++        let masked: BoxStream = match &self.morph {
++            Some(morph) => Box::new(morph.wrap(raw).await?),
++            None => raw,
++        };
++        let (mut tls, exporter) = tls
++            .connect_exporter(masked, sni_fallback, AUTH_EXPORTER_LABEL)
++            .await?;
++        if tls.negotiated_alpn() != Some(auth::ALPN) {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "nowhere portal did not negotiate ALPN nw3",
++            ));
++        }
++        let mut head = Vec::with_capacity(16 + 1 + 257);
++        head.extend_from_slice(
++            &self
++                .credentials
++                .vector_auth_frame(AuthTransport::Tls, &exporter),
++        );
++        head.push(kind as u8);
++        if let Some(dst) = dst {
++            udp::target_of(dst)
++                .encode_into(&mut head)
++                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
++        }
++        tls.write_all(&head).await?;
++        tls.flush().await?;
++        // No payload may precede READY: the portal fails the flow if
++        // target bytes arrive while it is still dialing.
++        let mut result = [0u8; 1];
++        tls.read_exact(&mut result).await?;
++        match SetupResult::decode(result[0]) {
++            Some(SetupResult::Ready) => Ok(Box::new(tls)),
++            Some(SetupResult::DialFailed) => Err(concord_common::CoreError::TargetRefused(
++                "nowhere portal dial failed".into(),
++            )
++            .into()),
++            Some(other) => Err(io::Error::other(format!(
++                "nowhere portal refused the flow: {other:?}"
++            ))),
++            None => Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "nowhere portal sent an unknown setup result",
++            )),
++        }
++    }
++}
++
++impl MorphSetup {
++    fn seal_spec(&self) -> quic::MorphSealSpec {
++        quic::MorphSealSpec {
++            keys: self.keys.clone(),
++            grade: self.grade,
++            cipher: self.cipher,
++            policy: self.policy,
++        }
++    }
++
++    /// Sends the authenticated prelude and nonce in the clear, then masks
++    /// the TLS byte stream in both directions.
++    async fn wrap(&self, mut raw: BoxStream) -> io::Result<MaskedStream> {
++        // ThreadRng is not Send; it must not live across an await.
++        let (nonce, mut canvas) = {
++            let mut rng = rand::rng();
++            let nonce: [u8; 12] = rng.random();
++            let canvas = prelude_canvas(self.policy, &mut |buf| rng.fill_bytes(buf));
++            (nonce, canvas)
++        };
++        let counter = self.counter.fetch_add(1, Ordering::Relaxed);
++        if counter >= (1 << 48) {
++            return Err(io::Error::other("nowhere morph prelude counter exhausted"));
++        }
++        self.keys.encode_prelude(
++            &mut canvas,
++            &nonce,
++            AuthenticatedPrelude {
++                identity: self.identity,
++                counter,
++            },
++        );
++        raw.write_all(&canvas).await?;
++        raw.write_all(&nonce).await?;
++        raw.flush().await?;
++        Ok(MaskedStream {
++            inner: raw,
++            tx: TcpMasker::new(
++                self.grade,
++                MaskDirection::Mask,
++                self.cipher,
++                &self.keys.tcp_c2s,
++                &nonce,
++            ),
++            rx: TcpMasker::new(
++                self.grade,
++                MaskDirection::Unmask,
++                self.cipher,
++                &self.keys.tcp_s2c,
++                &nonce,
++            ),
++            pending: Vec::new(),
++            pending_pos: 0,
++        })
++    }
++}
++
++#[async_trait]
++impl Outbound for Nowhere {
++    fn info(&self) -> &OutboundInfo {
++        &self.info
++    }
++
++    async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
++        match &self.carrier {
++            Carrier::Tcp(_) => self.open_flow(cx, FlowKind::Tcp, Some(dst)).await,
++            Carrier::Quic(node) => node.connect(cx, dst).await,
++        }
++    }
++
++    async fn associate(
++        &self,
++        cx: &DialCx<'_>,
++        hint: &Address,
++    ) -> io::Result<Arc<dyn PacketSession>> {
++        match &self.carrier {
++            Carrier::Tcp(_) => {
++                let stream = self.open_flow(cx, FlowKind::Udp, None).await?;
++                Ok(Arc::new(StreamSession::new(
++                    stream,
++                    udp::UotFrames,
++                    udp::UotFrames,
++                    hint.clone(),
++                    &self.tasks,
++                )))
++            }
++            Carrier::Quic(node) => node.associate(cx, hint).await,
++        }
++    }
++
++    fn reset_sessions(&self) {
++        if let Carrier::Quic(node) = &self.carrier {
++            node.reset();
++        }
++    }
++}
++
++/// The Morph-masked TLS byte stream. Writes are masked into a pending
++/// buffer first: masked bytes must reach the wire exactly once, in order,
++/// so a partial write keeps the masked tail instead of re-masking.
++struct MaskedStream {
++    inner: BoxStream,
++    tx: TcpMasker,
++    rx: TcpMasker,
++    pending: Vec<u8>,
++    pending_pos: usize,
++}
++
++impl MaskedStream {
++    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        while self.pending_pos < self.pending.len() {
++            let rest = self.pending.get(self.pending_pos..).unwrap_or_default();
++            match Pin::new(&mut self.inner).poll_write(cx, rest) {
++                Poll::Ready(Ok(0)) => {
++                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
++                }
++                Poll::Ready(Ok(n)) => self.pending_pos += n,
++                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
++                Poll::Pending => return Poll::Pending,
++            }
++        }
++        self.pending.clear();
++        self.pending_pos = 0;
++        Poll::Ready(Ok(()))
++    }
++}
++
++impl AsyncRead for MaskedStream {
++    fn poll_read(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        let before = buf.filled().len();
++        match Pin::new(&mut this.inner).poll_read(cx, buf) {
++            Poll::Ready(Ok(())) => {
++                let filled = buf.filled_mut();
++                if let Some(fresh) = filled.get_mut(before..) {
++                    this.rx.apply(fresh);
++                }
++                Poll::Ready(Ok(()))
++            }
++            other => other,
++        }
++    }
++}
++
++impl AsyncWrite for MaskedStream {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        data: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        let this = self.get_mut();
++        if this.pending_pos < this.pending.len() {
++            match this.poll_drain_pending(cx) {
++                Poll::Ready(Ok(())) => {}
++                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
++                // Backpressure: the masked tail has not reached the wire,
++                // so no new plaintext is consumed yet.
++                Poll::Pending => return Poll::Pending,
++            }
++        }
++        this.pending.extend_from_slice(data);
++        let start = this.pending.len() - data.len();
++        if let Some(fresh) = this.pending.get_mut(start..) {
++            this.tx.apply(fresh);
++        }
++        match this.poll_drain_pending(cx) {
++            // The bytes are consumed either way: written, or held masked
++            // in `pending` for the next poll. Never masked twice.
++            Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(data.len())),
++            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
++        }
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        match this.poll_drain_pending(cx) {
++            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
++            other => other,
++        }
++    }
++
++    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        match this.poll_drain_pending(cx) {
++            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
++            other => other,
++        }
++    }
++}
++
++impl Stream for MaskedStream {
++    concord_common::stream_policy!(own: into_split;
++        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
++            tcp, peer_addr, needs_handshake, direct, into_tcp);
++
++    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
++        split_with_lock(*self)
++    }
++}
++
++#[cfg(test)]
++mod tests;
+diff --git a/crates/proxy/src/nowhere/morph.rs b/crates/proxy/src/nowhere/morph.rs
+new file mode 100644
+index 0000000..d4da5f5
+--- /dev/null
++++ b/crates/proxy/src/nowhere/morph.rs
+@@ -0,0 +1,728 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#![allow(
++    clippy::indexing_slicing,
++    reason = "ported verbatim from the vector-validated nowhere-core; fixed-size protocol buffers"
++)]
++//! Morph transport masking: key derivation, TCP record masking, UDP datagram
++//! masking, and the authenticated TCP prelude.
++//! Protocol: NodePassProject/Nowhere `src/transport/morph/*` (GPL-3.0-only).
++//!
++//! Morph is configuration-pre-shared, never negotiated: both ends must agree
++//! on enabled / grade / cipher or the handshake fails silently.
++
++use super::cipher::{Aes128, AesCtr, ChaCha20, Keystream};
++use super::hash::hmac_sha256;
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub enum MorphGrade {
++    #[default]
++    Core,
++    Full,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub enum MorphCipher {
++    #[default]
++    Aes,
++    ChaCha,
++}
++
++#[derive(Clone)]
++pub struct MorphKeys {
++    pub tcp_c2s: [u8; 32],
++    pub tcp_s2c: [u8; 32],
++    pub udp_c2s: [u8; 32],
++    pub udp_s2c: [u8; 32],
++    pub tcp_prelude_auth: [u8; 32],
++    pub tcp_prelude_mask: [u8; 32],
++}
++
++impl MorphKeys {
++    pub fn derive(shared_key_ascii: &[u8]) -> Self {
++        let root = hmac_sha256(b"nowhere/nw3/morph", shared_key_ascii);
++        let sub = |info: &[u8]| {
++            let mut msg = Vec::with_capacity(info.len() + 1);
++            msg.extend_from_slice(info);
++            msg.push(0x01);
++            hmac_sha256(&root, &msg)
++        };
++        Self {
++            tcp_c2s: sub(b"tcp c2s"),
++            tcp_s2c: sub(b"tcp s2c"),
++            udp_c2s: sub(b"udp c2s"),
++            udp_s2c: sub(b"udp s2c"),
++            tcp_prelude_auth: sub(b"tcp prelude auth"),
++            tcp_prelude_mask: sub(b"tcp prelude mask"),
++        }
++    }
++}
++
++/// One direction's Morph keystream.
++///
++/// TCP and UDP initialise AES differently upstream (a classic porting trap):
++/// - TCP AES: key = HMAC(dir_key, nonce)[..16], counter block = 0.
++/// - UDP AES: key = dir_key[..16], counter block = nonce || 0u32.
++///   ChaCha20 is the same for both: key = dir_key, nonce = nonce.
++pub enum MorphStream {
++    Aes(AesCtr),
++    ChaCha(ChaCha20),
++}
++
++impl MorphStream {
++    pub fn tcp(cipher: MorphCipher, dir_key: &[u8; 32], nonce: &[u8; 12]) -> Self {
++        match cipher {
++            MorphCipher::Aes => {
++                let tmp = hmac_sha256(dir_key, nonce);
++                let mut key = [0u8; 16];
++                key.copy_from_slice(&tmp[..16]);
++                MorphStream::Aes(AesCtr::new(&key, 0))
++            }
++            MorphCipher::ChaCha => MorphStream::ChaCha(ChaCha20::new(dir_key, nonce)),
++        }
++    }
++
++    pub fn udp(cipher: MorphCipher, dir_key: &[u8; 32], nonce: &[u8; 12]) -> Self {
++        match cipher {
++            MorphCipher::Aes => {
++                let mut key = [0u8; 16];
++                key.copy_from_slice(&dir_key[..16]);
++                let mut counter = [0u8; 16];
++                counter[..12].copy_from_slice(nonce);
++                MorphStream::Aes(AesCtr::new(&key, u128::from_be_bytes(counter)))
++            }
++            MorphCipher::ChaCha => MorphStream::ChaCha(ChaCha20::new(dir_key, nonce)),
++        }
++    }
++
++    pub fn apply_at(&mut self, offset: u64, buf: &mut [u8]) {
++        match self {
++            MorphStream::Aes(ks) => {
++                ks.seek(offset);
++                ks.apply(buf);
++            }
++            MorphStream::ChaCha(ks) => {
++                ks.seek(offset);
++                ks.apply(buf);
++            }
++        }
++    }
++}
++
++/// Mask one UDP datagram payload (without the 12-byte nonce prefix) in place.
++///
++/// Core grade: short-header packets longer than 41 bytes mask only the first
++/// 25 and last 16 bytes (at absolute keystream offsets); everything else —
++/// Full grade, <=41 bytes, or (send side) QUIC long-header — is fully masked.
++/// On receive, `long_header` must be determined after unmasking the first
++/// 25 bytes; see `unmask_datagram`.
++pub fn mask_datagram(
++    grade: MorphGrade,
++    cipher: MorphCipher,
++    dir_key: &[u8; 32],
++    nonce: &[u8; 12],
++    buf: &mut [u8],
++) {
++    let mut stream = MorphStream::udp(cipher, dir_key, nonce);
++    mask_with(&mut stream, grade, buf);
++}
++
++/// Pre-expanded UDP AES keys for both directions. The UDP AES key is a
++/// constant (`dir_key[..16]`; only the counter varies with the nonce), so
++/// expanding it per datagram was a heap allocation plus a full key
++/// schedule on every packet of the QUIC carrier.
++pub struct DatagramAes {
++    c2s: Aes128,
++    s2c: Aes128,
++}
++
++impl DatagramAes {
++    pub fn new(cipher: MorphCipher, keys: &MorphKeys) -> Option<Self> {
++        if cipher != MorphCipher::Aes {
++            return None;
++        }
++        let expand = |dir_key: &[u8; 32]| {
++            let mut key = [0u8; 16];
++            key.copy_from_slice(&dir_key[..16]);
++            Aes128::new(&key)
++        };
++        Some(Self {
++            c2s: expand(&keys.udp_c2s),
++            s2c: expand(&keys.udp_s2c),
++        })
++    }
++
++    fn stream(aes: &Aes128, nonce: &[u8; 12]) -> MorphStream {
++        let mut counter = [0u8; 16];
++        counter[..12].copy_from_slice(nonce);
++        MorphStream::Aes(AesCtr::with_expanded(
++            aes.clone(),
++            u128::from_be_bytes(counter),
++        ))
++    }
++
++    pub fn mask(&self, grade: MorphGrade, nonce: &[u8; 12], buf: &mut [u8]) {
++        let mut stream = Self::stream(&self.c2s, nonce);
++        mask_with(&mut stream, grade, buf);
++    }
++
++    pub fn unmask(&self, grade: MorphGrade, nonce: &[u8; 12], buf: &mut [u8]) {
++        let mut stream = Self::stream(&self.s2c, nonce);
++        unmask_with(&mut stream, grade, buf);
++    }
++}
++
++fn mask_with(stream: &mut MorphStream, grade: MorphGrade, buf: &mut [u8]) {
++    let long_header = buf.first().is_some_and(|b| b & 0x80 != 0);
++    if grade == MorphGrade::Core && buf.len() > 41 && !long_header {
++        let tail_start = buf.len() - 16;
++        stream.apply_at(0, &mut buf[..25]);
++        stream.apply_at(tail_start as u64, &mut buf[tail_start..]);
++    } else {
++        stream.apply_at(0, buf);
++    }
++}
++
++fn unmask_with(stream: &mut MorphStream, grade: MorphGrade, buf: &mut [u8]) {
++    if grade == MorphGrade::Core && buf.len() > 41 {
++        stream.apply_at(0, &mut buf[..25]);
++        let long_header = buf[0] & 0x80 != 0;
++        if long_header {
++            stream.apply_at(25, &mut buf[25..]);
++        } else {
++            let tail_start = buf.len() - 16;
++            stream.apply_at(tail_start as u64, &mut buf[tail_start..]);
++        }
++    } else {
++        stream.apply_at(0, buf);
++    }
++}
++
++/// Unmask one received UDP datagram payload in place (nonce already stripped).
++pub fn unmask_datagram(
++    grade: MorphGrade,
++    cipher: MorphCipher,
++    dir_key: &[u8; 32],
++    nonce: &[u8; 12],
++    buf: &mut [u8],
++) {
++    let mut stream = MorphStream::udp(cipher, dir_key, nonce);
++    unmask_with(&mut stream, grade, buf);
++}
++
++/// TCP Morph masking state machine for one direction.
++///
++/// Full grade masks every byte. Core grade masks every TLS record header
++/// (5 bytes) and masks record payloads except application_data records
++/// ([23,3,3], payload <= 18432) whose payload passes through unmasked.
++/// Keystream position is the absolute byte offset after the bootstrap
++/// (prelude + nonce are not counted); skipped payload regions still advance
++/// the offset. Works for both directions because masking is XOR: on receive
++/// the header is unmasked first, which reveals the record layout.
++///
++/// Callers must apply this to exactly the bytes that go on / come off the
++/// wire, in order, with no gaps or repeats. For writes, mask a copy and
++/// retain any unwritten masked tail; never re-mask.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum MaskDirection {
++    /// Sending: input is plaintext; parse the record header before masking.
++    Mask,
++    /// Receiving: input is masked; parse the header after unmasking.
++    Unmask,
++}
++
++pub struct TcpMasker {
++    grade: MorphGrade,
++    direction: MaskDirection,
++    stream: MorphStream,
++    offset: u64,
++    state: TcpState,
++}
++
++enum TcpState {
++    Header { buf: [u8; 5], have: usize },
++    Payload { remaining: usize, mask: bool },
++}
++
++impl TcpMasker {
++    pub fn new(
++        grade: MorphGrade,
++        direction: MaskDirection,
++        cipher: MorphCipher,
++        dir_key: &[u8; 32],
++        nonce: &[u8; 12],
++    ) -> Self {
++        Self {
++            grade,
++            direction,
++            stream: MorphStream::tcp(cipher, dir_key, nonce),
++            offset: 0,
++            state: TcpState::Header {
++                buf: [0; 5],
++                have: 0,
++            },
++        }
++    }
++
++    pub fn apply(&mut self, buf: &mut [u8]) {
++        if self.grade == MorphGrade::Full {
++            self.stream.apply_at(self.offset, buf);
++            self.offset += buf.len() as u64;
++            return;
++        }
++        let mut pos = 0;
++        while pos < buf.len() {
++            match &mut self.state {
++                TcpState::Header { buf: hbuf, have } => {
++                    let take = (5 - *have).min(buf.len() - pos);
++                    if self.direction == MaskDirection::Mask {
++                        hbuf[*have..*have + take].copy_from_slice(&buf[pos..pos + take]);
++                    }
++                    self.stream.apply_at(self.offset, &mut buf[pos..pos + take]);
++                    if self.direction == MaskDirection::Unmask {
++                        hbuf[*have..*have + take].copy_from_slice(&buf[pos..pos + take]);
++                    }
++                    *have += take;
++                    self.offset += take as u64;
++                    pos += take;
++                    if *have == 5 {
++                        let len = u16::from_be_bytes([hbuf[3], hbuf[4]]) as usize;
++                        let app_data = hbuf[0] == 23 && hbuf[1] == 3 && hbuf[2] == 3;
++                        let mask = !(app_data && len <= 18432);
++                        self.state = if len == 0 {
++                            TcpState::Header {
++                                buf: [0; 5],
++                                have: 0,
++                            }
++                        } else {
++                            TcpState::Payload {
++                                remaining: len,
++                                mask,
++                            }
++                        };
++                    }
++                }
++                TcpState::Payload { remaining, mask } => {
++                    let take = (*remaining).min(buf.len() - pos);
++                    if *mask {
++                        self.stream.apply_at(self.offset, &mut buf[pos..pos + take]);
++                    }
++                    *remaining -= take;
++                    self.offset += take as u64;
++                    pos += take;
++                    if *remaining == 0 {
++                        self.state = TcpState::Header {
++                            buf: [0; 5],
++                            have: 0,
++                        };
++                    }
++                }
++            }
++        }
++    }
++}
++
++// ---------- Authenticated TCP prelude ----------
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub struct AuthenticatedPrelude {
++    pub identity: u64,
++    pub counter: u64, // 48-bit, starts at 1, never reused per identity
++}
++
++fn prelude_auth_input(prelude: &[u8; 64], nonce: &[u8; 12]) -> [u8; 62] {
++    let mut input = [0u8; 62];
++    input[..12].copy_from_slice(nonce);
++    input[12..44].copy_from_slice(&prelude[..32]);
++    for i in 0..32 {
++        if prelude[32 + i] & 0x80 != 0 {
++            input[44 + i / 8] |= 1 << (7 - i % 8);
++        }
++    }
++    input
++}
++
++impl MorphKeys {
++    /// Encode identity/counter/tag into the low 7 bits of prelude[32..64].
++    /// The first 32 bytes and the high bits of the last 32 (the "canvas"
++    /// from the prelude policy) are preserved.
++    pub fn encode_prelude(
++        &self,
++        prelude: &mut [u8; 64],
++        nonce: &[u8; 12],
++        auth: AuthenticatedPrelude,
++    ) {
++        let mut input = prelude_auth_input(prelude, nonce);
++        input[48..56].copy_from_slice(&auth.identity.to_be_bytes());
++        input[56..62].copy_from_slice(&auth.counter.to_be_bytes()[2..]);
++        let tag = hmac_sha256(&self.tcp_prelude_auth, &input);
++        let mask = hmac_sha256(&self.tcp_prelude_mask, &input[..48]);
++        let mut payload = [0u8; 28];
++        payload[..8].copy_from_slice(&auth.identity.to_be_bytes());
++        payload[8..14].copy_from_slice(&auth.counter.to_be_bytes()[2..]);
++        payload[14..].copy_from_slice(&tag[..14]);
++        for i in 0..28 {
++            payload[i] ^= mask[i];
++        }
++        for index in 0..32 {
++            let high = prelude[32 + index] & 0x80;
++            let mut low = 0u8;
++            for bit in 0..7 {
++                let offset = index * 7 + bit;
++                low = (low << 1) | ((payload[offset / 8] >> (7 - offset % 8)) & 1);
++            }
++            prelude[32 + index] = high | low;
++        }
++    }
++
++    /// Decode and verify a prelude (server side; kept for tests/interop).
++    #[allow(
++        dead_code,
++        reason = "QUIC carrier phase; validated against upstream vectors"
++    )]
++    pub fn decode_prelude(
++        &self,
++        prelude: &[u8; 64],
++        nonce: &[u8; 12],
++    ) -> Option<AuthenticatedPrelude> {
++        let input = prelude_auth_input(prelude, nonce);
++        let mask = hmac_sha256(&self.tcp_prelude_mask, &input[..48]);
++        let mut payload = [0u8; 28];
++        for index in 0..32 {
++            let low = prelude[32 + index] & 0x7f;
++            for bit in 0..7 {
++                let offset = index * 7 + bit;
++                if (low >> (6 - bit)) & 1 != 0 {
++                    payload[offset / 8] |= 1 << (7 - offset % 8);
++                }
++            }
++        }
++        for i in 0..28 {
++            payload[i] ^= mask[i];
++        }
++        let identity = u64::from_be_bytes(payload[..8].try_into().ok()?);
++        let mut counter_bytes = [0u8; 8];
++        counter_bytes[2..].copy_from_slice(&payload[8..14]);
++        let counter = u64::from_be_bytes(counter_bytes);
++        let mut full_input = input;
++        full_input[48..56].copy_from_slice(&identity.to_be_bytes());
++        full_input[56..62].copy_from_slice(&payload[8..14]);
++        let tag = hmac_sha256(&self.tcp_prelude_auth, &full_input);
++        // Constant-time compare of the 14-byte tag.
++        let mut diff = 0u8;
++        for i in 0..14 {
++            diff |= tag[i] ^ payload[14 + i];
++        }
++        if diff != 0 {
++            return None;
++        }
++        Some(AuthenticatedPrelude { identity, counter })
++    }
++}
++
++/// Prelude canvas policy: sender-local appearance only, never negotiated.
++/// `rand` fills bytes with CSPRNG output; range picks use rejection-free
++/// modulo (appearance only, uniformity is not security-critical).
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub enum PreludePolicy {
++    #[default]
++    Fade,
++    Full8,
++    Low7,
++}
++
++pub fn prelude_canvas(policy: PreludePolicy, rand: &mut dyn FnMut(&mut [u8])) -> [u8; 64] {
++    let mut canvas = [0u8; 64];
++    rand(&mut canvas);
++    match policy {
++        PreludePolicy::Full8 => canvas,
++        PreludePolicy::Low7 => {
++            for b in canvas.iter_mut() {
++                *b &= 0x7f;
++            }
++            canvas
++        }
++        PreludePolicy::Fade => {
++            let mut r = [0u8; 2];
++            rand(&mut r);
++            let a = 8 + (r[0] % 5) as usize; // [8,12]
++            let b = 16 + (r[1] % 17) as usize; // [16,32]
++            for (i, byte) in canvas.iter_mut().enumerate() {
++                if i < a {
++                    *byte = 0x20 + (*byte % 0x5f); // printable ASCII
++                } else if i < b {
++                    *byte &= 0x7f;
++                }
++            }
++            canvas
++        }
++    }
++}
++
++/// The 12-byte unauthenticated datagram a Morph QUIC client sends ahead of
++/// its first packet; the Portal drops anything this short. Appearance only,
++/// shaped by the same policy as the TCP canvas (fade: 2 printable bytes,
++/// 8 low-7-bit bytes, 2 full bytes).
++pub fn udp_prelude(policy: PreludePolicy, rand: &mut dyn FnMut(&mut [u8])) -> [u8; 12] {
++    let mut prelude = [0u8; 12];
++    rand(&mut prelude);
++    match policy {
++        PreludePolicy::Full8 => prelude,
++        PreludePolicy::Low7 => {
++            for b in prelude.iter_mut() {
++                *b &= 0x7f;
++            }
++            prelude
++        }
++        PreludePolicy::Fade => {
++            for b in prelude[..2].iter_mut() {
++                *b = 0x20 + (*b % 0x5f);
++            }
++            for b in prelude[2..10].iter_mut() {
++                *b &= 0x7f;
++            }
++            prelude
++        }
++    }
++}
++
++/// Per-datagram Morph nonces: consecutive 12-byte slices of a ChaCha20
++/// keystream under a random seed, reseeded before the stream runs out
++/// (upstream `UdpNonceGenerator`, limit 2^38-64 bytes).
++pub struct UdpNonceGenerator {
++    cipher: ChaCha20,
++    generated: u64,
++}
++
++const UDP_NONCE_STREAM_LIMIT: u64 = (1 << 38) - 64;
++
++impl UdpNonceGenerator {
++    pub fn from_seed(seed: [u8; 32]) -> Self {
++        Self {
++            cipher: ChaCha20::new(&seed, &[0u8; 12]),
++            generated: 0,
++        }
++    }
++
++    pub fn generate(&mut self, nonce: &mut [u8; 12], reseed: impl FnOnce() -> [u8; 32]) {
++        if UDP_NONCE_STREAM_LIMIT.saturating_sub(self.generated) < 12 {
++            *self = Self::from_seed(reseed());
++        }
++        nonce.fill(0);
++        self.cipher.apply(nonce);
++        self.generated += 12;
++    }
++}
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test code")]
++mod tests {
++    use super::*;
++
++    fn unhex<const N: usize>(s: &str) -> [u8; N] {
++        std::array::from_fn(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
++    }
++
++    // Upstream: src/tests/transport/morph.rs derives_fixed_hkdf_sha256_keys
++    #[test]
++    fn morph_key_derivation_vector() {
++        let keys = MorphKeys::derive(b"test portal key");
++        assert_eq!(
++            keys.tcp_c2s,
++            unhex("f3d2fabc455a59c400d09d400b5a0b9b221e2b157589fc87674b902111ea1014")
++        );
++        assert_eq!(
++            keys.tcp_s2c,
++            unhex("190cfc4c689b24d4bfc8431f46d9f2d1bcbf6222eed612a3ea12d04ff4e4af8c")
++        );
++        assert_eq!(
++            keys.udp_c2s,
++            unhex("20221bde5d70b44211a22c7e62967945d7d85bcde0d17a3b28d1fa686f8e5c1f")
++        );
++        assert_eq!(
++            keys.udp_s2c,
++            unhex("78938ee9245028e7de63ac27b0ab64c68df2961a2cf39da1394f0f242bf8b389")
++        );
++    }
++
++    // Upstream: src/tests/transport/morph/cipher.rs aes_matches_tcp_and_udp_vectors
++    #[test]
++    fn aes_tcp_and_udp_vectors() {
++        let keys = MorphKeys::derive(b"0123456789abcdef0123456789abcdef");
++        let nonce: [u8; 12] = std::array::from_fn(|i| i as u8);
++        let plain: [u8; 37] = std::array::from_fn(|i| i as u8);
++
++        for (key, offset, expected) in [
++            (
++                &keys.tcp_c2s,
++                0u64,
++                "8e59faa695f33a1a5ffc8369938132d677a1536e730205de8b4767a560fd155b7ed13833e3",
++            ),
++            (
++                &keys.tcp_s2c,
++                0,
++                "17a4869bfb790fa12b676b42a6ad4f40f8eaff0566051e81313ca1a59486b0f766ba989ce2",
++            ),
++            (
++                &keys.tcp_c2s,
++                (1 << 40) + 19,
++                "dda378cb6a89ab5e74c5081119eb5fe3a06c0ee6563feacd15afa86af9b77425f0519188a2",
++            ),
++        ] {
++            let mut stream = MorphStream::tcp(MorphCipher::Aes, key, &nonce);
++            let mut actual = plain;
++            let (first, second) = actual.split_at_mut(21);
++            stream.apply_at(offset, first);
++            stream.apply_at(offset + 21, second);
++            assert_eq!(actual, unhex::<37>(expected));
++        }
++
++        for (key, expected) in [
++            (
++                &keys.udp_c2s,
++                "4378463322b3680c1d1ad62068c536c0fc5e1eac063187dcb2cf48d0ab609405aa9f4fea6b",
++            ),
++            (
++                &keys.udp_s2c,
++                "2813cf0312ebdcc2beb4ff955b4667eb3ab282761d5d5ecc3b1b111d8531262cb6ea62744a",
++            ),
++        ] {
++            let mut actual = plain;
++            mask_datagram(MorphGrade::Full, MorphCipher::Aes, key, &nonce, &mut actual);
++            assert_eq!(actual, unhex::<37>(expected));
++        }
++    }
++
++    // Upstream: src/tests/transport/morph/prelude.rs independent_fixed_tag_and_encoded_tail_match
++    #[test]
++    fn prelude_vector() {
++        let keys = MorphKeys::derive(b"0123456789abcdef0123456789abcdef");
++        let mut prelude = [0u8; 64];
++        for (i, b) in prelude[..32].iter_mut().enumerate() {
++            *b = i as u8;
++        }
++        let high = 0xf00f_aa55u32;
++        for (i, b) in prelude[32..].iter_mut().enumerate() {
++            *b = (((high >> (31 - i)) & 1) << 7) as u8;
++        }
++        let nonce: [u8; 12] = std::array::from_fn(|i| i as u8);
++        let auth = AuthenticatedPrelude {
++            identity: 0x0123_4567_89ab_cdef,
++            counter: 1,
++        };
++        keys.encode_prelude(&mut prelude, &nonce, auth);
++        assert_eq!(
++            prelude[32..],
++            unhex::<32>("898f9c840e570537225e187fb7e4c990df489547d61b9e515bad2a8f4dd84d86")
++        );
++        assert_eq!(keys.decode_prelude(&prelude, &nonce), Some(auth));
++    }
++
++    #[test]
++    fn tcp_core_mask_roundtrip_across_fragments() {
++        let keys = MorphKeys::derive(b"0123456789abcdef0123456789abcdef");
++        let nonce = [7u8; 12];
++        // Fake TLS stream: handshake record + appdata record + alert record.
++        let mut plain = Vec::new();
++        plain.extend_from_slice(&[22, 3, 1, 0, 4, 1, 2, 3, 4]);
++        plain.extend_from_slice(&[23, 3, 3, 0, 6, 9, 9, 9, 9, 9, 9]);
++        plain.extend_from_slice(&[21, 3, 3, 0, 2, 1, 0]);
++        for cipher in [MorphCipher::Aes, MorphCipher::ChaCha] {
++            let mut wire = plain.clone();
++            let mut sender = TcpMasker::new(
++                MorphGrade::Core,
++                MaskDirection::Mask,
++                cipher,
++                &keys.tcp_c2s,
++                &nonce,
++            );
++            // Feed in awkward fragments, including split headers.
++            let mut pos = 0;
++            for size in [3usize, 1, 7, 2, 100] {
++                let end = (pos + size).min(wire.len());
++                sender.apply(&mut wire[pos..end]);
++                pos = end;
++            }
++            // Appdata payload must pass through unmasked in Core grade.
++            assert_eq!(&wire[14..20], &[9, 9, 9, 9, 9, 9]);
++            assert_ne!(wire, plain);
++            let mut receiver = TcpMasker::new(
++                MorphGrade::Core,
++                MaskDirection::Unmask,
++                cipher,
++                &keys.tcp_c2s,
++                &nonce,
++            );
++            receiver.apply(&mut wire);
++            assert_eq!(wire, plain);
++        }
++    }
++
++    #[test]
++    fn datagram_core_roundtrip() {
++        let keys = MorphKeys::derive(b"0123456789abcdef0123456789abcdef");
++        let nonce = [5u8; 12];
++        for len in [1usize, 40, 41, 42, 139, 1200] {
++            for first in [0x40u8, 0xc0] {
++                // short header / long header
++                let mut plain = vec![0xabu8; len];
++                plain[0] = first;
++                let mut wire = plain.clone();
++                mask_datagram(
++                    MorphGrade::Core,
++                    MorphCipher::Aes,
++                    &keys.udp_c2s,
++                    &nonce,
++                    &mut wire,
++                );
++                if len > 41 && first & 0x80 == 0 {
++                    // Middle stays unmasked in Core short-header case.
++                    assert_eq!(&wire[25..len - 16], &plain[25..len - 16]);
++                }
++                unmask_datagram(
++                    MorphGrade::Core,
++                    MorphCipher::Aes,
++                    &keys.udp_c2s,
++                    &nonce,
++                    &mut wire,
++                );
++                assert_eq!(wire, plain, "len={len} first={first:#x}");
++            }
++        }
++    }
++
++    #[test]
++    fn udp_prelude_follows_the_policy_shape() {
++        let fill = &mut |buf: &mut [u8]| buf.fill(0xff);
++        let fade = udp_prelude(PreludePolicy::Fade, fill);
++        assert!(fade[..2].iter().all(|b| (0x20..0x7f).contains(b)));
++        assert!(fade[2..10].iter().all(|b| b & 0x80 == 0));
++        assert_eq!(fade[10..], [0xff, 0xff]);
++        assert!(
++            udp_prelude(PreludePolicy::Low7, fill)
++                .iter()
++                .all(|b| b & 0x80 == 0)
++        );
++        assert_eq!(udp_prelude(PreludePolicy::Full8, fill), [0xff; 12]);
++    }
++
++    #[test]
++    fn nonce_generator_slices_one_keystream_and_reseeds() {
++        let seed = [3u8; 32];
++        let mut generator = UdpNonceGenerator::from_seed(seed);
++        let mut expected = ChaCha20::new(&seed, &[0u8; 12]);
++        for _ in 0..4 {
++            let mut nonce = [0u8; 12];
++            generator.generate(&mut nonce, || panic!("reseeded early"));
++            let mut want = [0u8; 12];
++            expected.apply(&mut want);
++            assert_eq!(nonce, want);
++        }
++        generator.generated = UDP_NONCE_STREAM_LIMIT - 6;
++        let mut nonce = [0u8; 12];
++        generator.generate(&mut nonce, || [4u8; 32]);
++        let mut fresh = UdpNonceGenerator::from_seed([4u8; 32]);
++        let mut want = [0u8; 12];
++        fresh.generate(&mut want, || panic!("reseeded early"));
++        assert_eq!(nonce, want);
++    }
++}
+diff --git a/crates/proxy/src/nowhere/quic.rs b/crates/proxy/src/nowhere/quic.rs
+new file mode 100644
+index 0000000..e3f6dd5
+--- /dev/null
++++ b/crates/proxy/src/nowhere/quic.rs
+@@ -0,0 +1,616 @@
++//! The QUIC carrier (`network: udp`): one shared connection per node,
++//! AuthFrame pipelined on stream 0 with the first flow, later flows as
++//! bare streams, UDP bodies as DATAGRAMs. Transport parameters mirror
++//! upstream's throughput profile; Morph masking sits below QUIC as a
++//! datagram seal on the socket.
++
++use std::io;
++use std::sync::atomic::{AtomicBool, Ordering};
++use std::sync::{Arc, Mutex};
++use std::time::Duration;
++
++use concord_common::{Address, BoxStream, DialCx, PacketSession, Tasks};
++use concord_quic::{DatagramHub, DatagramSeal, ObfsSpec, QuicStream, SharedConn, io_error};
++
++use super::auth::{AUTH_EXPORTER_LABEL, AuthTransport, Credentials};
++use super::datagram::{Hub, QuicPackets, RouteHandle};
++use super::morph::{
++    DatagramAes, MorphCipher, MorphGrade, MorphKeys, PreludePolicy, UdpNonceGenerator,
++};
++use super::udp::target_of;
++use super::wire::{FlowKind, SetupResult, udp_flow_id};
++use crate::node::Egress;
++use crate::quic::{LinkTransport, QuicLink, client_endpoint_config, quic_crypto};
++use crate::session_slot::SessionSlot;
++use crate::util::lock;
++
++const STREAM_WINDOW: u32 = 16 * 1024 * 1024;
++const CONN_WINDOW: u32 = 128 * 1024 * 1024;
++const SEND_WINDOW: u64 = 32 * 1024 * 1024;
++/// The connection receive window before authentication, upstream's cap.
++const PRE_AUTH_WINDOW: u32 = 64 * 1024;
++const DATAGRAM_BUFFER: usize = 4 * 1024 * 1024;
++const KEEP_ALIVE: Duration = Duration::from_secs(15);
++const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
++const MORPH_OVERHEAD: u16 = 12;
++/// quinn's default MTU discovery upper bound, which Morph lowers by its
++/// nonce prefix.
++const MTU_UPPER_BOUND: u16 = 1452;
++
++pub(super) struct NodeParams<'a> {
++    pub(super) egress: Egress,
++    pub(super) server: Address,
++    pub(super) sni: String,
++    pub(super) tls: &'a concord_tls::TlsOptions,
++    pub(super) trust: Arc<concord_tls::TrustStore>,
++    pub(super) credentials: Credentials,
++    pub(super) morph: Option<MorphSealSpec>,
++    pub(super) tasks: Tasks,
++}
++
++pub(super) struct Node {
++    link: QuicLink,
++    credentials: Credentials,
++    morph: bool,
++    current: SessionSlot<Session>,
++    dialing: tokio::sync::Mutex<()>,
++    tasks: Tasks,
++}
++
++pub(super) struct Session {
++    shared: SharedConn<Hub>,
++    cancelled: AtomicBool,
++    draining: AtomicBool,
++}
++
++impl Session {
++    fn alive(&self) -> bool {
++        self.shared.alive()
++            && !self.cancelled.load(Ordering::Acquire)
++            && !self.draining.load(Ordering::Acquire)
++    }
++
++    fn close(&self) {
++        self.cancelled.store(true, Ordering::Release);
++        self.shared
++            .quic
++            .conn
++            .close(quinn::VarInt::from_u32(0), b"shutdown");
++        self.shared.hub.close_all();
++    }
++}
++
++pub(super) struct Flow {
++    pub(super) send: quinn::SendStream,
++    pub(super) recv: quinn::RecvStream,
++    pub(super) session: Arc<Session>,
++    pub(super) udp: Option<(
++        u32,
++        RouteHandle,
++        tokio::sync::mpsc::Receiver<super::datagram::Budgeted>,
++    )>,
++}
++
++enum Started {
++    Ready(Box<Flow>),
++    /// Authenticated, but the Portal refused this flow; the connection
++    /// stays cached for the next one, as upstream keeps it.
++    Refused(SetupResult),
++}
++
++impl Node {
++    pub(super) fn new(params: NodeParams<'_>) -> Result<Self, crate::ctx::BuildError> {
++        let NodeParams {
++            egress,
++            server,
++            sni,
++            tls,
++            trust,
++            credentials,
++            morph,
++            tasks,
++        } = params;
++        let crypto = quic_crypto(tls, trust, &["nw3"])?;
++        let morph_enabled = morph.is_some();
++        let link = QuicLink {
++            egress,
++            server,
++            server_name: Some(sni),
++            crypto,
++            transport: LinkTransport::Fixed(Arc::new(transport_config(morph.is_some()))),
++            obfs: match morph {
++                Some(spec) => ObfsSpec::Sealed(Arc::new(move || spec.seal())),
++                None => ObfsSpec::None,
++            },
++            hop: None,
++            tasks: tasks.clone(),
++        };
++        Ok(Node {
++            link,
++            credentials,
++            morph: morph_enabled,
++            current: SessionSlot::default(),
++            dialing: tokio::sync::Mutex::new(()),
++            tasks,
++        })
++    }
++
++    pub(super) fn reset(&self) {
++        if let Some(session) = self.current.reset() {
++            session.close();
++        }
++    }
++
++    /// Opens one flow, establishing and authenticating the shared
++    /// connection first when there is none. The whole attempt runs under
++    /// the dial deadline the caller supplied.
++    pub(super) async fn open_flow(
++        &self,
++        cx: &DialCx<'_>,
++        kind: FlowKind,
++        dst: Option<&Address>,
++    ) -> io::Result<Flow> {
++        let opened = self.open_flow_inner(cx, kind, dst);
++        match cx.remaining() {
++            Some(limit) => tokio::time::timeout(limit, opened)
++                .await
++                .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut))),
++            None => opened.await,
++        }
++    }
++
++    async fn open_flow_inner(
++        &self,
++        cx: &DialCx<'_>,
++        kind: FlowKind,
++        dst: Option<&Address>,
++    ) -> io::Result<Flow> {
++        if cx.barred().is_none()
++            && let (Some(session), _) = self.current.get(Session::alive)
++        {
++            return finish(self.start_flow(&session, None, kind, dst).await);
++        }
++        // Establishment holds this lock through the first flow, as
++        // upstream does: the AuthFrame must land on stream 0, and no
++        // second flow may race it there.
++        let _turn = self.dialing.lock().await;
++        if cx.barred().is_none()
++            && let (Some(session), _) = self.current.get(Session::alive)
++        {
++            return finish(self.start_flow(&session, None, kind, dst).await);
++        }
++        let (_, ticket) = self.current.get(Session::alive);
++        let session = self.establish(cx).await?;
++        let auth = auth_frame(&self.credentials, &session.shared.quic.conn)?;
++        let started = match self.start_flow(&session, Some(auth), kind, dst).await {
++            Ok(started) => started,
++            Err(err) => {
++                session.close();
++                return Err(err);
++            }
++        };
++        session
++            .shared
++            .quic
++            .conn
++            .set_receive_window(CONN_WINDOW.into());
++        self.watch_direction(&session);
++        if cx.barred().is_none()
++            && let Err(err) = self.current.adopt(ticket, session.clone(), |s| s.close())
++        {
++            return Err(err);
++        }
++        finish(Ok(started))
++    }
++
++    async fn establish(&self, cx: &DialCx<'_>) -> io::Result<Arc<Session>> {
++        let morph = self.morph;
++        let quic = self
++            .link
++            .connect_any_endpoint(cx, move || endpoint_config(morph))
++            .await?;
++        if let Err(err) = require_nw3(&quic.conn) {
++            quic.conn.close(quinn::VarInt::from_u32(0), b"shutdown");
++            return Err(err);
++        }
++        Ok(Arc::new(Session {
++            shared: SharedConn::new(quic, Hub::new()),
++            cancelled: AtomicBool::new(false),
++            draining: AtomicBool::new(false),
++        }))
++    }
++
++    /// A server-initiated stream is a role direction violation; upstream
++    /// closes the connection with code 1.
++    fn watch_direction(&self, session: &Arc<Session>) {
++        // One debug line at close so a device run can settle the MTU/ACK
++        // questions (frame_tx.acks against udp_rx.datagrams, current_mtu
++        // against the 1440 Morph cap) from the log alone.
++        let stats_conn = session.shared.quic.conn.clone();
++        self.tasks.spawn(async move {
++            stats_conn.closed().await;
++            let stats = stats_conn.stats();
++            tracing::debug!(
++                ack_frames_tx = stats.frame_tx.acks,
++                ack_frequency_frames_tx = stats.frame_tx.ack_frequency,
++                udp_rx_datagrams = stats.udp_rx.datagrams,
++                udp_tx_datagrams = stats.udp_tx.datagrams,
++                current_mtu = stats.path.current_mtu,
++                black_holes_detected = stats.path.black_holes_detected,
++                lost_packets = stats.path.lost_packets,
++                "nowhere quic connection closed"
++            );
++        });
++        let conn = session.shared.quic.conn.clone();
++        let session = session.clone();
++        self.tasks.spawn(async move {
++            if conn.accept_bi().await.is_ok() {
++                session.cancelled.store(true, Ordering::Release);
++                conn.close(quinn::VarInt::from_u32(1), b"role direction violation");
++            }
++        });
++    }
++
++    async fn start_flow(
++        &self,
++        session: &Arc<Session>,
++        auth: Option<[u8; 16]>,
++        kind: FlowKind,
++        dst: Option<&Address>,
++    ) -> io::Result<Started> {
++        let conn = &session.shared.quic.conn;
++        let (mut send, mut recv) = conn.open_bi().await.map_err(io_error)?;
++        let flow_id = match udp_flow_id(u64::from(send.id())) {
++            Some(id) if !session.draining.load(Ordering::Acquire) => id,
++            _ => {
++                drain(session, &self.tasks);
++                return Err(io::Error::other("nowhere stream id exhausted"));
++            }
++        };
++        let udp = if kind == FlowKind::Udp {
++            if conn.max_datagram_size().is_none() {
++                return Err(io::Error::other(
++                    "nowhere portal does not accept QUIC datagrams",
++                ));
++            }
++            let (route, receiver) = session
++                .shared
++                .hub
++                .register(flow_id)
++                .ok_or_else(|| io::Error::other("nowhere udp route registration refused"))?;
++            Some((flow_id, route, receiver))
++        } else {
++            None
++        };
++        let mut head = Vec::with_capacity(16 + 1 + 257);
++        if let Some(auth) = auth {
++            head.extend_from_slice(&auth);
++        }
++        head.push(kind as u8);
++        if let Some(dst) = dst {
++            target_of(dst)
++                .encode_into(&mut head)
++                .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
++        }
++        send.write_all(&head).await.map_err(io_error)?;
++        // No payload may precede READY, on this carrier either.
++        let mut result = [0u8; 1];
++        recv.read_exact(&mut result).await.map_err(io_error)?;
++        match SetupResult::decode(result[0]) {
++            Some(SetupResult::Ready) => Ok(Started::Ready(Box::new(Flow {
++                send,
++                recv,
++                session: session.clone(),
++                udp,
++            }))),
++            Some(other) => Ok(Started::Refused(other)),
++            None => Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "nowhere portal sent an unknown setup result",
++            )),
++        }
++    }
++
++    pub(super) async fn connect(&self, cx: &DialCx<'_>, dst: &Address) -> io::Result<BoxStream> {
++        let flow = self.open_flow(cx, FlowKind::Tcp, Some(dst)).await?;
++        Ok(Box::new(QuicStream::new(
++            flow.send,
++            flow.recv,
++            Box::new(flow.session),
++        )))
++    }
++
++    pub(super) async fn associate(
++        &self,
++        cx: &DialCx<'_>,
++        _hint: &Address,
++    ) -> io::Result<Arc<dyn PacketSession>> {
++        let flow = self.open_flow(cx, FlowKind::Udp, None).await?;
++        let Some((flow_id, route, receiver)) = flow.udp else {
++            return Err(io::Error::other("nowhere udp flow has no route"));
++        };
++        route.activate();
++        let conn = flow.session.shared.quic.conn.clone();
++        let packets =
++            QuicPackets::new(conn, flow_id, route.clone(), receiver, flow.session.clone());
++        // The control stream carries nothing after READY; it is the
++        // flow's life signal, watched as upstream watches it.
++        let (mut send, mut recv) = (flow.send, flow.recv);
++        self.tasks.spawn(async move {
++            let mut byte = [0u8; 1];
++            tokio::select! {
++                _ = route.cancelled_wait() => {}
++                _ = recv.read(&mut byte) => {}
++                _ = send.stopped() => {}
++            }
++            route.cancel();
++            let _ = send.finish();
++            let _ = recv.stop(quinn::VarInt::from_u32(0));
++        });
++        Ok(Arc::new(packets))
++    }
++}
++
++fn finish(started: io::Result<Started>) -> io::Result<Flow> {
++    match started? {
++        Started::Ready(flow) => Ok(*flow),
++        Started::Refused(SetupResult::DialFailed) => Err(concord_common::CoreError::TargetRefused(
++            "nowhere portal dial failed".into(),
++        )
++        .into()),
++        Started::Refused(other) => Err(io::Error::other(format!(
++            "nowhere portal refused the flow: {other:?}"
++        ))),
++    }
++}
++
++/// Flow ids are nearly exhausted: refuse new flows and close the
++/// connection after a drain window, as upstream does.
++fn drain(session: &Arc<Session>, tasks: &Tasks) {
++    if session.draining.swap(true, Ordering::AcqRel) {
++        return;
++    }
++    let session = session.clone();
++    tasks.spawn(async move {
++        tokio::time::sleep(Duration::from_secs(5)).await;
++        session.close();
++    });
++}
++
++fn auth_frame(credentials: &Credentials, conn: &quinn::Connection) -> io::Result<[u8; 16]> {
++    let mut exporter = [0u8; 32];
++    conn.export_keying_material(&mut exporter, AUTH_EXPORTER_LABEL, b"")
++        .map_err(|err| io::Error::other(format!("nowhere exporter failed: {err:?}")))?;
++    Ok(credentials.vector_auth_frame(AuthTransport::Quic, &exporter))
++}
++
++fn require_nw3(conn: &quinn::Connection) -> io::Result<()> {
++    let negotiated = conn
++        .handshake_data()
++        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
++        .and_then(|data| data.protocol);
++    if negotiated.as_deref() == Some(super::auth::ALPN) {
++        Ok(())
++    } else {
++        Err(io::Error::new(
++            io::ErrorKind::InvalidData,
++            "nowhere portal did not negotiate ALPN nw3",
++        ))
++    }
++}
++
++fn transport_config(morph: bool) -> quinn::TransportConfig {
++    let mut config = quinn::TransportConfig::default();
++    config
++        .stream_receive_window(STREAM_WINDOW.into())
++        .receive_window(PRE_AUTH_WINDOW.into())
++        .send_window(SEND_WINDOW)
++        .max_concurrent_bidi_streams(1u32.into())
++        .max_concurrent_uni_streams(0u32.into())
++        .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER))
++        .datagram_send_buffer_size(DATAGRAM_BUFFER)
++        .keep_alive_interval(Some(KEEP_ALIVE))
++        // ACK every tenth ack-eliciting packet, as anywhere-rs does;
++        // reordering still ACKs immediately, max_ack_delay stays 25 ms.
++        .local_ack_eliciting_threshold(9)
++        .ack_frequency_config(Some({
++            // Ask the Portal to ACK our uploads every tenth packet too;
++            // it advertises min_ack_delay, so ACK_FREQUENCY is honoured.
++            // Reordering threshold 1 keeps the loss signal immediate and
++            // max_ack_delay stays the Portal's own (25 ms).
++            let mut ack = quinn::AckFrequencyConfig::default();
++            ack.ack_eliciting_threshold(9u32.into())
++                .reordering_threshold(1u32.into());
++            ack
++        }))
++        .max_idle_timeout(quinn::IdleTimeout::try_from(IDLE_TIMEOUT).ok())
++        .congestion_controller_factory(Arc::new({
++            // Upstream Vector links stock quinn-proto: its BBR publishes no
++            // explicit pacing rate, so sending is cwnd-clocked. Concord's
++            // vendored BBR paces explicitly from the bandwidth estimate,
++            // which caps upload when the estimate lags on 5G.
++            let mut bbr = quinn::congestion::BbrConfig::default();
++            bbr.explicit_pacing(false);
++            bbr
++        }));
++    if morph {
++        let mut discovery = quinn::MtuDiscoveryConfig::default();
++        discovery.upper_bound(MTU_UPPER_BOUND - MORPH_OVERHEAD);
++        config.mtu_discovery_config(Some(discovery));
++    }
++    config
++}
++
++fn endpoint_config(morph: bool) -> quinn::EndpointConfig {
++    let mut config = client_endpoint_config();
++    if morph {
++        let maximum = config
++            .get_max_udp_payload_size()
++            .saturating_sub(u64::from(MORPH_OVERHEAD));
++        if let Ok(maximum) = u16::try_from(maximum) {
++            let _ = config.max_udp_payload_size(maximum);
++        }
++    }
++    config
++}
++
++/// What a Morph QUIC socket needs, cloned into each connection's seal.
++#[derive(Clone)]
++pub(super) struct MorphSealSpec {
++    pub(super) keys: MorphKeys,
++    pub(super) grade: MorphGrade,
++    pub(super) cipher: MorphCipher,
++    pub(super) policy: PreludePolicy,
++}
++
++impl MorphSealSpec {
++    fn seal(&self) -> Box<dyn DatagramSeal> {
++        Box::new(MorphSeal {
++            aes: DatagramAes::new(self.cipher, &self.keys),
++            keys: self.keys.clone(),
++            grade: self.grade,
++            cipher: self.cipher,
++            prelude_pending: AtomicBool::new(true),
++            state: Mutex::new(SealState {
++                prelude: Some(super::morph::udp_prelude(self.policy, &mut |buf| {
++                    rand::Rng::fill_bytes(&mut rand::rng(), buf);
++                })),
++                nonces: UdpNonceGenerator::from_seed(rand::RngExt::random(&mut rand::rng())),
++            }),
++        })
++    }
++}
++
++struct SealState {
++    prelude: Option<[u8; 12]>,
++    nonces: UdpNonceGenerator,
++}
++
++/// Morph below QUIC: each datagram leaves as nonce prefix || masked packet
++/// and arrives the same way; anything no longer than the prefix drops,
++/// which is how the peer's prelude is swallowed.
++struct MorphSeal {
++    aes: Option<DatagramAes>,
++    keys: MorphKeys,
++    grade: MorphGrade,
++    cipher: MorphCipher,
++    /// Fast path for `prelude()`, checked on every send (ACK batches
++    /// included): once the prelude is out, no lock is taken.
++    prelude_pending: AtomicBool,
++    state: Mutex<SealState>,
++}
++
++impl DatagramSeal for MorphSeal {
++    fn overhead(&self) -> usize {
++        usize::from(MORPH_OVERHEAD)
++    }
++
++    fn seal(&self, payload: &[u8], out: &mut Vec<u8>) {
++        let mut nonce = [0u8; 12];
++        lock(&self.state)
++            .nonces
++            .generate(&mut nonce, || rand::RngExt::random(&mut rand::rng()));
++        out.extend_from_slice(&nonce);
++        let start = out.len();
++        out.extend_from_slice(payload);
++        if let Some(packet) = out.get_mut(start..) {
++            match &self.aes {
++                Some(aes) => aes.mask(self.grade, &nonce, packet),
++                None => super::morph::mask_datagram(
++                    self.grade,
++                    self.cipher,
++                    &self.keys.udp_c2s,
++                    &nonce,
++                    packet,
++                ),
++            }
++        }
++    }
++
++    fn open(&self, packet: &mut [u8]) -> Option<usize> {
++        if packet.len() <= usize::from(MORPH_OVERHEAD) {
++            return None;
++        }
++        let mut nonce = [0u8; 12];
++        nonce.copy_from_slice(packet.get(..12)?);
++        let body = packet.get_mut(12..)?;
++        match &self.aes {
++            Some(aes) => aes.unmask(self.grade, &nonce, body),
++            None => super::morph::unmask_datagram(
++                self.grade,
++                self.cipher,
++                &self.keys.udp_s2c,
++                &nonce,
++                body,
++            ),
++        }
++        packet.copy_within(12.., 0);
++        Some(packet.len() - 12)
++    }
++
++    fn prelude(&self) -> Option<Vec<u8>> {
++        if !self.prelude_pending.load(Ordering::Acquire) {
++            return None;
++        }
++        lock(&self.state).prelude.map(|prelude| prelude.to_vec())
++    }
++
++    fn prelude_sent(&self) {
++        self.prelude_pending.store(false, Ordering::Release);
++        lock(&self.state).prelude = None;
++    }
++}
++
++// The seal's wire bytes are exercised through the morph core tests; this
++// checks the envelope around them.
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test code")]
++mod tests {
++    use super::*;
++
++    fn spec() -> MorphSealSpec {
++        MorphSealSpec {
++            keys: MorphKeys::derive(b"0123456789abcdef0123456789abcdef"),
++            grade: MorphGrade::Core,
++            cipher: MorphCipher::Aes,
++            policy: PreludePolicy::Fade,
++        }
++    }
++
++    #[test]
++    fn morph_seal_round_trips_and_drops_short_packets() {
++        let client = spec().seal();
++        let mut wire = Vec::new();
++        let plain: Vec<u8> = (0..1200u32).map(|i| i as u8).collect();
++        let mut packet = plain.clone();
++        packet[0] = 0x40; // short header
++        client.seal(&packet, &mut wire);
++        assert_eq!(wire.len(), packet.len() + 12);
++        assert_ne!(&wire[12..], packet.as_slice());
++
++        // The Portal side unmasks with the c2s key; emulate by swapping.
++        let mut server_spec = spec();
++        std::mem::swap(&mut server_spec.keys.udp_c2s, &mut server_spec.keys.udp_s2c);
++        let server = server_spec.seal();
++        let opened = server.open(&mut wire).unwrap();
++        assert_eq!(&wire[..opened], packet.as_slice());
++
++        assert!(server.open(&mut [0u8; 12]).is_none());
++        assert!(client.prelude().is_some());
++        client.prelude_sent();
++        assert!(client.prelude().is_none());
++    }
++
++    #[test]
++    fn transport_mirrors_the_upstream_profile() {
++        let config = transport_config(true);
++        let debug = format!("{config:?}");
++        assert!(debug.contains("max_concurrent_bidi_streams: 1"), "{debug}");
++        assert!(debug.contains("max_concurrent_uni_streams: 0"), "{debug}");
++        assert!(
++            debug.contains("local_ack_eliciting_threshold: 9"),
++            "{debug}"
++        );
++        assert!(debug.contains("ack_eliciting_threshold: 9"), "{debug}");
++    }
++}
+diff --git a/crates/proxy/src/nowhere/tests.rs b/crates/proxy/src/nowhere/tests.rs
+new file mode 100644
+index 0000000..41956cd
+--- /dev/null
++++ b/crates/proxy/src/nowhere/tests.rs
+@@ -0,0 +1,469 @@
++#![allow(clippy::unwrap_used, reason = "test code")]
++
++use super::*;
++use concord_common::PacketSessionExt;
++use concord_config::proxy::ProxyKind;
++use concord_config::{Capabilities, ProxyParse, parse_proxy};
++use serde_json::json;
++
++fn def(value: serde_json::Value) -> ProxyDef {
++    let Ok(ProxyParse::Ok(def)) = parse_proxy(value.as_object().unwrap(), &Capabilities::full())
++    else {
++        panic!("nowhere was set aside");
++    };
++    *def
++}
++
++fn ctx() -> BuildCtx {
++    BuildCtx::new(
++        concord_tls::TrustStore::new(b"", Vec::new()),
++        crate::testing::test_tasks(),
++    )
++}
++
++#[test]
++fn builds_tcp_and_quic_nodes() {
++    let tcp = def(json!({
++        "name": "n", "type": "nowhere", "server": "127.0.0.1", "port": 8848,
++        "key": "0123456789abcdef0123456789abcdef", "udp": true
++    }));
++    let ProxyKind::Nowhere(opts) = &tcp.kind else {
++        panic!("not nowhere");
++    };
++    let outbound = build(&tcp, opts, &ctx()).unwrap();
++    assert_eq!(outbound.info().kind, OutboundKind::Nowhere);
++    assert!(outbound.info().udp);
++
++    let udp = def(json!({
++        "name": "n", "type": "nowhere", "server": "127.0.0.1", "port": 8848,
++        "key": "0123456789abcdef0123456789abcdef", "network": "udp"
++    }));
++    let ProxyKind::Nowhere(opts) = &udp.kind else {
++        panic!("not nowhere");
++    };
++    let outbound = build(&udp, opts, &ctx()).unwrap();
++    assert_eq!(outbound.info().kind, OutboundKind::Nowhere);
++    assert!(outbound.info().udp, "the quic carrier carries udp natively");
++}
++
++#[test]
++fn a_bad_key_is_invalid_not_unsupported() {
++    let node = def(json!({
++        "name": "n", "type": "nowhere", "server": "127.0.0.1", "port": 8848,
++        "key": "not-a-key"
++    }));
++    let ProxyKind::Nowhere(opts) = &node.kind else {
++        panic!("not nowhere");
++    };
++    assert!(matches!(build(&node, opts, &ctx()), Err(err) if !err.is_unsupported()));
++}
++
++#[tokio::test]
++async fn masked_stream_round_trips_through_a_duplex() {
++    let keys = MorphKeys::derive(b"0123456789abcdef0123456789abcdef");
++    let nonce = [9u8; 12];
++    let (near, far) = tokio::io::duplex(1 << 16);
++    let mut masked = MaskedStream {
++        inner: Box::new(near),
++        tx: TcpMasker::new(
++            MorphGrade::Core,
++            MaskDirection::Mask,
++            MorphCipher::Aes,
++            &keys.tcp_c2s,
++            &nonce,
++        ),
++        rx: TcpMasker::new(
++            MorphGrade::Core,
++            MaskDirection::Unmask,
++            MorphCipher::Aes,
++            &keys.tcp_s2c,
++            &nonce,
++        ),
++        pending: Vec::new(),
++        pending_pos: 0,
++    };
++    // A fake TLS stream: handshake record, then an appdata record.
++    let plain: &[u8] = &[22, 3, 1, 0, 4, 1, 2, 3, 4, 23, 3, 3, 0, 3, 7, 7, 7];
++    masked.write_all(plain).await.unwrap();
++    masked.flush().await.unwrap();
++    let mut wire = vec![0u8; plain.len()];
++    let mut far = far;
++    far.read_exact(&mut wire).await.unwrap();
++    assert_ne!(wire, plain);
++    let mut check = TcpMasker::new(
++        MorphGrade::Core,
++        MaskDirection::Unmask,
++        MorphCipher::Aes,
++        &keys.tcp_c2s,
++        &nonce,
++    );
++    check.apply(&mut wire);
++    assert_eq!(wire, plain);
++}
++
++// ---- Live interop against a real upstream Portal on loopback ----
++//
++// Ignored by default: they need a Portal started by the interop harness
++// script, which sets
++// NW_INTEROP_PORT / NW_INTEROP_KEY / NW_INTEROP_PIN / NW_INTEROP_MORPH.
++// The echo targets are started in-process on 127.0.0.1, so the whole
++// path is client -> Portal -> echo -> Portal -> client.
++
++use std::net::SocketAddr;
++use std::time::{Duration, Instant};
++
++use concord_common::{Initiator, PacketBuf};
++
++fn interop_env(name: &str) -> String {
++    std::env::var(name).unwrap_or_else(|_| panic!("{name} not set; run via interop.sh"))
++}
++
++fn interop_outbound(key: &str) -> Arc<dyn Outbound> {
++    let port: u16 = interop_env("NW_INTEROP_PORT").parse().unwrap();
++    let morph = interop_env("NW_INTEROP_MORPH") == "1";
++    let network = std::env::var("NW_INTEROP_NETWORK").unwrap_or_else(|_| "tcp".into());
++    let node = def(json!({
++        "name": "interop", "type": "nowhere", "server": "127.0.0.1", "port": port,
++        "key": key, "pin": interop_env("NW_INTEROP_PIN"),
++        "network": network,
++        "morph": morph, "grade": "core", "cipher": "aes",
++        "prelude-policy": "fade", "udp": true
++    }));
++    let ProxyKind::Nowhere(opts) = &node.kind else {
++        panic!("not nowhere");
++    };
++    build(&node, opts, &ctx()).unwrap()
++}
++
++async fn tcp_echo_target() -> SocketAddr {
++    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
++    let addr = listener.local_addr().unwrap();
++    tokio::spawn(async move {
++        loop {
++            let Ok((mut sock, _)) = listener.accept().await else {
++                return;
++            };
++            tokio::spawn(async move {
++                let (mut read, mut write) = sock.split();
++                let _ = tokio::io::copy(&mut read, &mut write).await;
++            });
++        }
++    });
++    addr
++}
++
++fn pattern(len: usize, seed: u8) -> Vec<u8> {
++    (0..len)
++        .map(|i| (i as u32).wrapping_mul(31).wrapping_add(seed as u32) as u8)
++        .collect()
++}
++
++async fn echo_round_trip(
++    outbound: &Arc<dyn Outbound>,
++    env: &concord_common::DialEnv,
++    target: SocketAddr,
++    payload: Vec<u8>,
++) {
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++    let cx = DialCx::new(env, Initiator::Other, Some(deadline));
++    let stream = outbound
++        .connect(&cx, &Address::Socket(target))
++        .await
++        .unwrap();
++    let (mut read, mut write) = stream.into_split();
++    let expected = payload.clone();
++    let writer = tokio::spawn(async move {
++        write.write_all(&payload).await.unwrap();
++        write.flush().await.unwrap();
++        write
++    });
++    let mut got = vec![0u8; expected.len()];
++    tokio::time::timeout(Duration::from_secs(30), read.read_exact(&mut got))
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(got, expected, "echo payload corrupted");
++    let _write = writer.await.unwrap();
++}
++
++#[tokio::test]
++#[ignore = "needs a local Portal; run via integration/interop.sh"]
++async fn interop_tcp_echo_small_and_large() {
++    let outbound = interop_outbound(&interop_env("NW_INTEROP_KEY"));
++    let env = crate::testing::test_env();
++    let target = tcp_echo_target().await;
++    let started = Instant::now();
++    echo_round_trip(&outbound, &env, target, pattern(1024, 1)).await;
++    println!("small echo ok in {:?}", started.elapsed());
++    let started = Instant::now();
++    echo_round_trip(&outbound, &env, target, pattern(4 << 20, 2)).await;
++    println!("4MiB echo ok in {:?}", started.elapsed());
++    // Domain target: the Portal resolves the name at the exit.
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++    let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
++    let mut stream = outbound
++        .connect(&cx, &Address::new("localhost", target.port()))
++        .await
++        .unwrap();
++    let payload = pattern(4096, 3);
++    stream.write_all(&payload).await.unwrap();
++    stream.flush().await.unwrap();
++    let mut got = vec![0u8; payload.len()];
++    tokio::time::timeout(Duration::from_secs(10), stream.read_exact(&mut got))
++        .await
++        .unwrap()
++        .unwrap();
++    assert_eq!(got, payload, "domain-target echo corrupted");
++    println!("domain target echo ok");
++}
++
++#[tokio::test]
++#[ignore = "needs a local Portal; run via integration/interop.sh"]
++async fn interop_tcp_concurrent_flows() {
++    let outbound = interop_outbound(&interop_env("NW_INTEROP_KEY"));
++    let env = Arc::new(crate::testing::test_env());
++    let target = tcp_echo_target().await;
++    let started = Instant::now();
++    let mut joins = tokio::task::JoinSet::new();
++    for seed in 0..8u8 {
++        let outbound = outbound.clone();
++        let env = env.clone();
++        joins.spawn(async move {
++            echo_round_trip(&outbound, &env, target, pattern(256 << 10, seed)).await;
++        });
++    }
++    while let Some(done) = joins.join_next().await {
++        done.unwrap();
++    }
++    println!("8 concurrent flows ok in {:?}", started.elapsed());
++}
++
++#[tokio::test]
++#[ignore = "needs a local Portal; run via integration/interop.sh"]
++async fn interop_wrong_key_fails_without_hanging() {
++    let mut wrong = interop_env("NW_INTEROP_KEY");
++    // Flip the last hex digit, keeping the key well-formed.
++    let last = wrong.pop().unwrap();
++    wrong.push(if last == '0' { '1' } else { '0' });
++    let outbound = interop_outbound(&wrong);
++    let env = crate::testing::test_env();
++    let target = tcp_echo_target().await;
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++    let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
++    let started = Instant::now();
++    let result = tokio::time::timeout(
++        Duration::from_secs(15),
++        outbound.connect(&cx, &Address::Socket(target)),
++    )
++    .await;
++    let elapsed = started.elapsed();
++    match result {
++        Ok(Err(err)) => println!("wrong key refused in {elapsed:?}: {err}"),
++        Ok(Ok(_)) => panic!("wrong key connected"),
++        Err(_) => panic!("wrong key hung past 15s instead of failing"),
++    }
++}
++
++#[tokio::test]
++#[ignore = "needs a local Portal; run via integration/interop.sh"]
++async fn interop_udp_uot_echo() {
++    let outbound = interop_outbound(&interop_env("NW_INTEROP_KEY"));
++    let env = crate::testing::test_env();
++    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let target = echo.local_addr().unwrap();
++    tokio::spawn(async move {
++        let mut buf = vec![0u8; 65535];
++        loop {
++            let Ok((n, from)) = echo.recv_from(&mut buf).await else {
++                return;
++            };
++            let _ = echo.send_to(&buf[..n], from).await;
++        }
++    });
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++    let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
++    let session = outbound
++        .associate(&cx, &Address::Socket(target))
++        .await
++        .unwrap();
++    println!("UoT associate READY ok");
++    // Some sandboxes block UDP sendto outright (EPERM), which also
++    // stops the Portal's datagram to the echo target; the full path
++    // cannot be verified there. Probe and say so instead of timing out.
++    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++    if let Err(err) = probe.send_to(b"probe", target) {
++        println!("skipping UoT echo: local UDP send blocked ({err})");
++        return;
++    }
++    let payload = pattern(1200, 7);
++    let mut pkt = PacketBuf::from_slice(&payload);
++    session
++        .send(&mut pkt, &Address::Socket(target))
++        .await
++        .unwrap();
++    let mut buf = PacketBuf::take();
++    let from = tokio::time::timeout(
++        Duration::from_secs(10),
++        std::future::poll_fn(|cx| session.poll_recv(cx, &mut buf)),
++    )
++    .await
++    .unwrap()
++    .unwrap();
++    assert_eq!(buf.as_slice(), payload.as_slice(), "UDP echo corrupted");
++    println!("UoT UDP echo ok, from {from:?}");
++}
++
++/// QUIC needs real UDP; where the sandbox blocks sendto the whole
++/// carrier is unverifiable, so say so instead of failing.
++fn udp_send_blocked() -> bool {
++    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
++    match probe.send_to(b"probe", "127.0.0.1:9") {
++        Ok(_) => false,
++        Err(err) => {
++            println!("skipping QUIC interop: local UDP send blocked ({err})");
++            true
++        }
++    }
++}
++
++#[tokio::test]
++#[ignore = "needs a local Portal and UDP; run via integration/interop.sh"]
++async fn interop_quic_tcp_echo_and_concurrent_flows() {
++    if udp_send_blocked() {
++        return;
++    }
++    let outbound = interop_outbound(&interop_env("NW_INTEROP_KEY"));
++    let env = Arc::new(crate::testing::test_env());
++    let target = tcp_echo_target().await;
++    // First flow authenticates on stream 0; the rest share the
++    // connection.
++    echo_round_trip(&outbound, &env, target, pattern(1024, 1)).await;
++    echo_round_trip(&outbound, &env, target, pattern(4 << 20, 2)).await;
++    println!("quic tcp echo ok");
++    let mut joins = tokio::task::JoinSet::new();
++    for seed in 0..8u8 {
++        let outbound = outbound.clone();
++        let env = env.clone();
++        joins.spawn(async move {
++            echo_round_trip(&outbound, &env, target, pattern(256 << 10, seed)).await;
++        });
++    }
++    while let Some(done) = joins.join_next().await {
++        done.unwrap();
++    }
++    println!("quic 8 concurrent flows ok");
++}
++
++#[tokio::test]
++#[ignore = "needs a local Portal and UDP; run via integration/interop.sh"]
++async fn interop_quic_udp_datagram_echo() {
++    if udp_send_blocked() {
++        return;
++    }
++    let outbound = interop_outbound(&interop_env("NW_INTEROP_KEY"));
++    let env = crate::testing::test_env();
++    let echo = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
++    let target = echo.local_addr().unwrap();
++    tokio::spawn(async move {
++        let mut buf = vec![0u8; 65535];
++        loop {
++            let Ok((n, from)) = echo.recv_from(&mut buf).await else {
++                return;
++            };
++            let _ = echo.send_to(&buf[..n], from).await;
++        }
++    });
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
++    let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
++    let session = outbound
++        .associate(&cx, &Address::Socket(target))
++        .await
++        .unwrap();
++    // Small enough for one DATA frame, then large enough to fragment.
++    for len in [120usize, 4000] {
++        let payload = pattern(len, 7);
++        let mut pkt = PacketBuf::from_slice(&payload);
++        session
++            .send(&mut pkt, &Address::Socket(target))
++            .await
++            .unwrap();
++        let mut buf = PacketBuf::take();
++        let from = tokio::time::timeout(
++            Duration::from_secs(10),
++            std::future::poll_fn(|cx| session.poll_recv(cx, &mut buf)),
++        )
++        .await
++        .unwrap()
++        .unwrap();
++        assert_eq!(
++            buf.as_slice(),
++            payload.as_slice(),
++            "datagram echo corrupted"
++        );
++        println!("quic datagram echo {len}B ok, from {from:?}");
++    }
++    session.close();
++}
++
++#[tokio::test]
++#[ignore = "needs a local Portal and UDP; run via integration/interop.sh"]
++async fn interop_quic_wrong_key_fails_without_hanging() {
++    if udp_send_blocked() {
++        return;
++    }
++    let mut wrong = interop_env("NW_INTEROP_KEY");
++    let last = wrong.pop().unwrap();
++    wrong.push(if last == '0' { '1' } else { '0' });
++    let outbound = interop_outbound(&wrong);
++    let env = crate::testing::test_env();
++    let target = tcp_echo_target().await;
++    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
++    let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
++    let started = Instant::now();
++    let result = tokio::time::timeout(
++        Duration::from_secs(15),
++        outbound.connect(&cx, &Address::Socket(target)),
++    )
++    .await;
++    match result {
++        Ok(Err(err)) => println!("quic wrong key refused in {:?}: {err}", started.elapsed()),
++        Ok(Ok(_)) => panic!("wrong key connected"),
++        Err(_) => panic!("wrong key hung past 15s instead of failing"),
++    }
++}
++
++#[test]
++fn cached_datagram_aes_matches_uncached_masking() {
++    let keys = morph::MorphKeys::derive(b"0123456789abcdef0123456789abcdef");
++    let cached = morph::DatagramAes::new(morph::MorphCipher::Aes, &keys).unwrap();
++    assert!(morph::DatagramAes::new(morph::MorphCipher::ChaCha, &keys).is_none());
++    let nonce = [7u8; 12];
++    for len in [13usize, 41, 42, 1400] {
++        for grade in [morph::MorphGrade::Core, morph::MorphGrade::Full] {
++            let plain: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
++            let mut expected = plain.clone();
++            morph::mask_datagram(
++                grade,
++                morph::MorphCipher::Aes,
++                &keys.udp_c2s,
++                &nonce,
++                &mut expected,
++            );
++            let mut actual = plain.clone();
++            cached.mask(grade, &nonce, &mut actual);
++            assert_eq!(actual, expected, "mask len={len} grade={grade:?}");
++            // Round-trip through the cached s2c direction against a peer
++            // masking with the same direction key.
++            let mut wire = plain.clone();
++            morph::mask_datagram(
++                grade,
++                morph::MorphCipher::Aes,
++                &keys.udp_s2c,
++                &nonce,
++                &mut wire,
++            );
++            cached.unmask(grade, &nonce, &mut wire);
++            assert_eq!(wire, plain, "unmask len={len} grade={grade:?}");
++        }
++    }
++}
+diff --git a/crates/proxy/src/nowhere/udp.rs b/crates/proxy/src/nowhere/udp.rs
+new file mode 100644
+index 0000000..e67bc96
+--- /dev/null
++++ b/crates/proxy/src/nowhere/udp.rs
+@@ -0,0 +1,122 @@
++//! UDP-over-TLS framing for the TCP carrier: u16 BE body length, then a
++//! body of target address || payload (see `wire::encode_udp_body`).
++
++use std::io;
++
++use concord_common::{Address, PacketBuf};
++
++use super::wire::{self, Target, UDP_BODY_MAX};
++use crate::dgram::{Decoded, Decoder, Encoder};
++
++/// Longest target encoding: domain form is 1 + 1 + 253 + 2.
++const MAX_TARGET_LEN: usize = 257;
++
++pub(super) fn target_of(dst: &Address) -> Target {
++    match dst {
++        Address::Socket(addr) => Target::Ip(addr.ip(), addr.port()),
++        Address::Domain(host, port) => Target::Domain(host.to_string(), *port),
++    }
++}
++
++pub(super) fn address_of(target: &Target) -> Address {
++    match target {
++        Target::Ip(ip, port) => Address::Socket(std::net::SocketAddr::new(*ip, *port)),
++        Target::Domain(host, port) => Address::new(host, *port),
++    }
++}
++
++pub(super) struct UotFrames;
++
++impl Encoder for UotFrames {
++    fn headroom(&self) -> usize {
++        2 + MAX_TARGET_LEN
++    }
++
++    fn encode(&self, pkt: &mut PacketBuf, dst: &Address) -> io::Result<()> {
++        let mut target = Vec::with_capacity(MAX_TARGET_LEN);
++        target_of(dst)
++            .encode_into(&mut target)
++            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
++        let body_len = target.len() + pkt.len();
++        if body_len > UDP_BODY_MAX {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidInput,
++                "datagram larger than a nowhere udp body",
++            ));
++        }
++        let head = pkt.prepend(2 + target.len());
++        let (len, addr) = head.split_at_mut(2);
++        len.copy_from_slice(&(body_len as u16).to_be_bytes());
++        addr.copy_from_slice(&target);
++        Ok(())
++    }
++}
++
++impl Decoder for UotFrames {
++    fn decode(&mut self, input: &mut [u8]) -> io::Result<Decoded> {
++        let Some(&[hi, lo]) = input.get(..2) else {
++            return Ok(Decoded::NeedMore);
++        };
++        let body_len = usize::from(u16::from_be_bytes([hi, lo]));
++        if input.len() < 2 + body_len {
++            return Ok(Decoded::NeedMore);
++        }
++        let body = input.get(2..2 + body_len).unwrap_or_default();
++        let Some((target, used)) = Target::decode(body) else {
++            return Err(io::Error::new(
++                io::ErrorKind::InvalidData,
++                "bad nowhere udp body",
++            ));
++        };
++        Ok(Decoded::Packet {
++            addr: Some(address_of(&target)),
++            payload: 2 + used..2 + body_len,
++            consumed: 2 + body_len,
++        })
++    }
++}
++
++// Keep the wire encoder referenced: the frame layout above must stay the
++// one `encode_uot` produces.
++const _: fn(&[u8], &mut Vec<u8>) -> Result<(), &'static str> = wire::encode_uot;
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test code")]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn uot_frames_round_trip() {
++        let dst = Address::new("example.com", 53);
++        let mut pkt = PacketBuf::with_headroom(UotFrames.headroom());
++        pkt.extend_from_slice(b"hello");
++        UotFrames.encode(&mut pkt, &dst).unwrap();
++        let mut wire = pkt.as_slice().to_vec();
++        // Cross-check against the core encoder byte for byte.
++        let body = wire::encode_udp_body(&target_of(&dst), b"hello").unwrap();
++        let mut expected = Vec::new();
++        wire::encode_uot(&body, &mut expected).unwrap();
++        assert_eq!(wire, expected);
++
++        let Decoded::Packet {
++            addr,
++            payload,
++            consumed,
++        } = UotFrames.decode(&mut wire).unwrap()
++        else {
++            panic!("expected a packet");
++        };
++        assert_eq!(addr, Some(dst));
++        assert_eq!(&wire[payload], b"hello");
++        assert_eq!(consumed, wire.len());
++    }
++
++    #[test]
++    fn a_short_frame_waits_for_more() {
++        let mut wire = vec![0u8, 10, 1, 2, 3];
++        assert!(matches!(
++            UotFrames.decode(&mut wire).unwrap(),
++            Decoded::NeedMore
++        ));
++    }
++}
+diff --git a/crates/proxy/src/nowhere/wire.rs b/crates/proxy/src/nowhere/wire.rs
+new file mode 100644
+index 0000000..7925380
+--- /dev/null
++++ b/crates/proxy/src/nowhere/wire.rs
+@@ -0,0 +1,404 @@
++// SPDX-License-Identifier: GPL-3.0-only
++#![allow(
++    clippy::indexing_slicing,
++    reason = "ported verbatim from the vector-validated nowhere-core; fixed-size protocol buffers"
++)]
++//! NW3 flow wire format: FlowStart, Target address, SetupResult, UoT framing,
++//! QUIC DATAGRAM header/fragmentation.
++//! Protocol: NodePassProject/Nowhere `src/protocol/*` (GPL-3.0-only).
++
++use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum FlowKind {
++    Tcp = 0,
++    Udp = 1,
++}
++
++impl FlowKind {
++    #[allow(
++        dead_code,
++        reason = "QUIC carrier phase; validated against upstream vectors"
++    )]
++    pub fn decode(byte: u8) -> Self {
++        // Upstream reads only bit 0; other bits are reserved/ignored.
++        if byte & 1 == 0 {
++            FlowKind::Tcp
++        } else {
++            FlowKind::Udp
++        }
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum SetupResult {
++    Ready = 0,
++    InvalidRequest = 1,
++    FlowLimit = 2,
++    DialFailed = 3,
++    InternalError = 4,
++}
++
++impl SetupResult {
++    pub fn decode(byte: u8) -> Option<Self> {
++        Some(match byte {
++            0 => Self::Ready,
++            1 => Self::InvalidRequest,
++            2 => Self::FlowLimit,
++            3 => Self::DialFailed,
++            4 => Self::InternalError,
++            _ => return None,
++        })
++    }
++}
++
++#[derive(Clone, PartialEq, Eq, Debug)]
++pub enum Target {
++    Ip(IpAddr, u16),
++    Domain(String, u16),
++}
++
++pub fn validate_domain(domain: &str) -> bool {
++    if domain.is_empty() || domain.len() > 253 || !domain.is_ascii() {
++        return false;
++    }
++    domain.split('.').all(|label| {
++        !label.is_empty()
++            && label.len() <= 63
++            && !label.starts_with('-')
++            && !label.ends_with('-')
++            && label
++                .bytes()
++                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
++    })
++}
++
++impl Target {
++    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), &'static str> {
++        match self {
++            Target::Ip(IpAddr::V4(ip), port) => {
++                if *port == 0 {
++                    return Err("port must not be 0");
++                }
++                out.push(0x01);
++                out.extend_from_slice(&ip.octets());
++                out.extend_from_slice(&port.to_be_bytes());
++            }
++            Target::Ip(IpAddr::V6(ip), port) => {
++                if *port == 0 {
++                    return Err("port must not be 0");
++                }
++                out.push(0x04);
++                out.extend_from_slice(&ip.octets());
++                out.extend_from_slice(&port.to_be_bytes());
++            }
++            Target::Domain(domain, port) => {
++                if *port == 0 || !validate_domain(domain) {
++                    return Err("invalid domain target");
++                }
++                out.push(0x03);
++                out.push(domain.len() as u8);
++                out.extend_from_slice(domain.as_bytes());
++                out.extend_from_slice(&port.to_be_bytes());
++            }
++        }
++        Ok(())
++    }
++
++    /// Decode from the front of `buf`; returns (target, bytes consumed).
++    pub fn decode(buf: &[u8]) -> Option<(Target, usize)> {
++        match *buf.first()? {
++            0x01 => {
++                if buf.len() < 7 {
++                    return None;
++                }
++                let ip = Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
++                let port = u16::from_be_bytes([buf[5], buf[6]]);
++                (port != 0).then_some((Target::Ip(IpAddr::V4(ip), port), 7))
++            }
++            0x04 => {
++                if buf.len() < 19 {
++                    return None;
++                }
++                let mut octets = [0u8; 16];
++                octets.copy_from_slice(&buf[1..17]);
++                let port = u16::from_be_bytes([buf[17], buf[18]]);
++                (port != 0).then_some((Target::Ip(IpAddr::V6(Ipv6Addr::from(octets)), port), 19))
++            }
++            0x03 => {
++                let len = *buf.get(1)? as usize;
++                if buf.len() < 2 + len + 2 {
++                    return None;
++                }
++                let domain = std::str::from_utf8(&buf[2..2 + len]).ok()?;
++                if !validate_domain(domain) {
++                    return None;
++                }
++                let port = u16::from_be_bytes([buf[2 + len], buf[3 + len]]);
++                (port != 0).then_some((Target::Domain(domain.to_owned(), port), 2 + len + 2))
++            }
++            _ => None,
++        }
++    }
++}
++
++/// UDP body = Target || payload. Body limit 65535 bytes.
++pub const UDP_BODY_MAX: usize = 65535;
++
++pub fn encode_udp_body(target: &Target, payload: &[u8]) -> Result<Vec<u8>, &'static str> {
++    let mut body = Vec::with_capacity(payload.len() + 24);
++    target.encode_into(&mut body)?;
++    body.extend_from_slice(payload);
++    if body.len() > UDP_BODY_MAX {
++        return Err("udp body too large");
++    }
++    Ok(body)
++}
++
++/// UoT (UDP over TLS stream) framing: u16 BE body length || body.
++pub fn encode_uot(body: &[u8], out: &mut Vec<u8>) -> Result<(), &'static str> {
++    if body.len() > UDP_BODY_MAX {
++        return Err("udp body too large");
++    }
++    out.extend_from_slice(&(body.len() as u16).to_be_bytes());
++    out.extend_from_slice(body);
++    Ok(())
++}
++
++// ---------- QUIC DATAGRAM ----------
++
++pub const MAX_FLOW_ID: u32 = (1 << 30) - 1;
++
++/// flow_id is derived from the control stream id, never negotiated:
++/// client stream 0 -> 1, 4 -> 2, 8 -> 3, ...
++pub fn udp_flow_id(stream_id: u64) -> Option<u32> {
++    let id = (stream_id >> 2) + 1;
++    if id > MAX_FLOW_ID as u64 {
++        None
++    } else {
++        Some(id as u32)
++    }
++}
++
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub enum DatagramKind {
++    Data = 0,
++    Fragment = 1,
++    Close = 2,
++}
++
++pub fn datagram_header(kind: DatagramKind, flow_id: u32) -> [u8; 4] {
++    (((kind as u32) << 30) | (flow_id & MAX_FLOW_ID)).to_be_bytes()
++}
++
++pub fn parse_datagram_header(buf: &[u8]) -> Option<(DatagramKind, u32)> {
++    if buf.len() < 4 {
++        return None;
++    }
++    let v = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
++    let kind = match v >> 30 {
++        0 => DatagramKind::Data,
++        1 => DatagramKind::Fragment,
++        2 => DatagramKind::Close,
++        _ => return None,
++    };
++    Some((kind, v & MAX_FLOW_ID))
++}
++
++/// Fragment header after the 4-byte datagram header:
++/// packet_id u32 BE || frag_index u8 || frag_count u8 || total_len u16 BE.
++pub const FRAGMENT_HEADER_LEN: usize = 4 + 4 + 1 + 1 + 2;
++
++pub fn encode_fragment_header(
++    flow_id: u32,
++    packet_id: u32,
++    index: u8,
++    count: u8,
++    total_len: u16,
++) -> Option<[u8; FRAGMENT_HEADER_LEN]> {
++    if flow_id == 0 || flow_id > MAX_FLOW_ID || packet_id == 0 {
++        return None;
++    }
++    if count < 2 || index >= count || total_len < u16::from(count) {
++        return None;
++    }
++    let mut out = [0u8; FRAGMENT_HEADER_LEN];
++    out[..4].copy_from_slice(&datagram_header(DatagramKind::Fragment, flow_id));
++    out[4..8].copy_from_slice(&packet_id.to_be_bytes());
++    out[8] = index;
++    out[9] = count;
++    out[10..12].copy_from_slice(&total_len.to_be_bytes());
++    Some(out)
++}
++
++/// One decoded QUIC DATAGRAM; payload ranges index into the input.
++#[derive(Clone, PartialEq, Eq, Debug)]
++pub enum DatagramFrame {
++    Data {
++        flow_id: u32,
++        payload: std::ops::Range<usize>,
++    },
++    Fragment {
++        flow_id: u32,
++        packet_id: u32,
++        index: u8,
++        count: u8,
++        total_len: u16,
++        payload: std::ops::Range<usize>,
++    },
++    Close {
++        flow_id: u32,
++    },
++}
++
++impl DatagramFrame {
++    pub fn flow_id(&self) -> u32 {
++        match self {
++            DatagramFrame::Data { flow_id, .. }
++            | DatagramFrame::Fragment { flow_id, .. }
++            | DatagramFrame::Close { flow_id } => *flow_id,
++        }
++    }
++}
++
++/// Strict decode, mirroring upstream `decode_udp_frame`: flow_id 0, a CLOSE
++/// with a payload, and malformed fragment metadata are all rejected.
++pub fn decode_datagram(buf: &[u8]) -> Option<DatagramFrame> {
++    let (kind, flow_id) = parse_datagram_header(buf)?;
++    if flow_id == 0 {
++        return None;
++    }
++    match kind {
++        DatagramKind::Data => {
++            if buf.len() - 4 > UDP_BODY_MAX {
++                return None;
++            }
++            Some(DatagramFrame::Data {
++                flow_id,
++                payload: 4..buf.len(),
++            })
++        }
++        DatagramKind::Close => (buf.len() == 4).then_some(DatagramFrame::Close { flow_id }),
++        DatagramKind::Fragment => {
++            if buf.len() < FRAGMENT_HEADER_LEN {
++                return None;
++            }
++            let packet_id = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]);
++            let (index, count) = (buf[8], buf[9]);
++            let total_len = u16::from_be_bytes([buf[10], buf[11]]);
++            if packet_id == 0 || count < 2 || index >= count || total_len < u16::from(count) {
++                return None;
++            }
++            let payload_len = buf.len() - FRAGMENT_HEADER_LEN;
++            if payload_len == 0 || payload_len + usize::from(count) - 1 > usize::from(total_len) {
++                return None;
++            }
++            Some(DatagramFrame::Fragment {
++                flow_id,
++                packet_id,
++                index,
++                count,
++                total_len,
++                payload: FRAGMENT_HEADER_LEN..buf.len(),
++            })
++        }
++    }
++}
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test code")]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn target_roundtrip() {
++        for target in [
++            Target::Ip("1.2.3.4".parse().unwrap(), 443),
++            Target::Ip("2001:db8::1".parse().unwrap(), 53),
++            Target::Domain("example.com".into(), 8080),
++        ] {
++            let mut buf = Vec::new();
++            target.encode_into(&mut buf).unwrap();
++            let (decoded, used) = Target::decode(&buf).unwrap();
++            assert_eq!(decoded, target);
++            assert_eq!(used, buf.len());
++        }
++        assert!(
++            Target::Domain("-bad.com".into(), 80)
++                .encode_into(&mut Vec::new())
++                .is_err()
++        );
++        assert!(
++            Target::Ip("1.2.3.4".parse().unwrap(), 0)
++                .encode_into(&mut Vec::new())
++                .is_err()
++        );
++    }
++
++    #[test]
++    fn flow_id_vectors() {
++        // Upstream vectors.json udp_stream_ids
++        assert_eq!(udp_flow_id(0), Some(1));
++        assert_eq!(udp_flow_id(4), Some(2));
++        assert_eq!(udp_flow_id(4294967288), Some(1073741823));
++        assert_eq!(udp_flow_id(u64::MAX), None);
++    }
++
++    #[test]
++    fn datagram_header_roundtrip() {
++        for kind in [
++            DatagramKind::Data,
++            DatagramKind::Fragment,
++            DatagramKind::Close,
++        ] {
++            let h = datagram_header(kind, 12345);
++            assert_eq!(parse_datagram_header(&h), Some((kind, 12345)));
++        }
++        assert_eq!(parse_datagram_header(&[0xc0, 0, 0, 1]), None);
++    }
++
++    #[test]
++    fn datagram_frames_decode_strictly() {
++        let mut data = datagram_header(DatagramKind::Data, 7).to_vec();
++        data.extend_from_slice(b"body");
++        assert_eq!(
++            decode_datagram(&data),
++            Some(DatagramFrame::Data {
++                flow_id: 7,
++                payload: 4..8
++            })
++        );
++        // flow_id 0 and a CLOSE carrying a payload are rejected upstream.
++        assert_eq!(
++            decode_datagram(&datagram_header(DatagramKind::Data, 0)),
++            None
++        );
++        let mut close = datagram_header(DatagramKind::Close, 7).to_vec();
++        assert_eq!(
++            decode_datagram(&close),
++            Some(DatagramFrame::Close { flow_id: 7 })
++        );
++        close.push(0);
++        assert_eq!(decode_datagram(&close), None);
++
++        let header = encode_fragment_header(7, 42, 1, 3, 100).unwrap();
++        let mut fragment = header.to_vec();
++        fragment.extend_from_slice(&[9u8; 30]);
++        assert_eq!(
++            decode_datagram(&fragment),
++            Some(DatagramFrame::Fragment {
++                flow_id: 7,
++                packet_id: 42,
++                index: 1,
++                count: 3,
++                total_len: 100,
++                payload: 12..42
++            })
++        );
++        // packet_id 0, count < 2, index >= count, empty payload.
++        assert!(encode_fragment_header(7, 0, 0, 2, 10).is_none());
++        assert!(encode_fragment_header(7, 1, 0, 1, 10).is_none());
++        assert!(encode_fragment_header(7, 1, 2, 2, 10).is_none());
++        assert_eq!(decode_datagram(&header), None);
++    }
++}
+diff --git a/crates/proxy/src/quic.rs b/crates/proxy/src/quic.rs
+index cc166fc..3e0efeb 100644
+--- a/crates/proxy/src/quic.rs
++++ b/crates/proxy/src/quic.rs
+@@ -73,7 +73,7 @@ impl InboxSlot {
+ pub(crate) const HANDSHAKE_IDLE: Duration = Duration::from_secs(5);
+ const CLIENT_CID_LENGTH: usize = 0;
+ 
+-fn client_endpoint_config() -> EndpointConfig {
++pub(crate) fn client_endpoint_config() -> EndpointConfig {
+     let mut config = EndpointConfig::default();
+     config.cid_generator(|| {
+         Box::new(quinn_proto::RandomConnectionIdGenerator::new(
+@@ -306,13 +306,24 @@ impl QuicLink {
+     /// carries hysteria2, tuic and shadowquic: in order within a family, and the other
+     /// family after a short head start.
+     pub(crate) async fn connect_any(&self, cx: &DialCx<'_>) -> io::Result<QuicConn> {
++        self.connect_any_endpoint(cx, client_endpoint_config).await
++    }
++
++    /// Like `connect_any`, with the endpoint configuration each attempt
++    /// builds for itself (Nowhere's Morph carrier lowers the UDP payload
++    /// limit by its nonce prefix).
++    pub(crate) async fn connect_any_endpoint(
++        &self,
++        cx: &DialCx<'_>,
++        endpoint: impl Fn() -> EndpointConfig + Send + Sync,
++    ) -> io::Result<QuicConn> {
+         if self.egress.via().is_some() {
+-            return self.connect(cx).await;
++            return self.connect_endpoint(cx, endpoint()).await;
+         }
+         let proxy_cx = DialCx::new(cx.env, Initiator::Proxy, cx.deadline);
+         let sockets = &cx.env.sockets;
+         dial_each(&proxy_cx, &self.server, self.egress.version(), |addr| {
+-            self.connect_to(cx, sockets.ip4p(addr), client_endpoint_config())
++            self.connect_to(cx, sockets.ip4p(addr), endpoint())
+         })
+         .await
+     }
+diff --git a/crates/quic/src/lib.rs b/crates/quic/src/lib.rs
+index 6da0713..f312287 100644
+--- a/crates/quic/src/lib.rs
++++ b/crates/quic/src/lib.rs
+@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+ 
+ pub use self::bbr::{BbrProfile, factory as bbr_factory};
+ pub use self::congestion::{Brutal, SwitchFactory};
+-pub use self::obfs::GeckoRange;
++pub use self::obfs::{DatagramSeal, GeckoRange};
+ use self::obfs::{Gecko, Salamander, WeChat, XPlus};
+ pub use self::release::{Released, release_endpoint};
+ pub use self::session_socket::SessionSocket;
+@@ -141,6 +141,9 @@ pub enum ObfsSpec {
+         min: usize,
+         max: usize,
+     },
++    /// A seal the calling protocol builds per connection, for obfuscation
++    /// state this crate does not own.
++    Sealed(Arc<dyn Fn() -> Box<dyn DatagramSeal> + Send + Sync>),
+ }
+ 
+ impl ObfsSpec {
+@@ -154,6 +157,7 @@ impl ObfsSpec {
+                 Ok(gecko) => Obfs::Gecko(Mutex::new(gecko)),
+                 Err(_) => Obfs::None,
+             },
++            ObfsSpec::Sealed(make) => Obfs::Seal(make()),
+         }
+     }
+ 
+diff --git a/crates/quic/src/obfs.rs b/crates/quic/src/obfs.rs
+index 6802462..6af73b7 100644
+--- a/crates/quic/src/obfs.rs
++++ b/crates/quic/src/obfs.rs
+@@ -83,14 +83,26 @@ impl Salamander {
+     }
+ }
+ 
+-/// A stateless wrapper around each datagram that grows it by a fixed amount.
+-pub(crate) trait Seal: Send + Sync {
++/// A wrapper around each datagram that grows it by a fixed amount. A protocol
++/// whose obfuscation state lives outside this crate (Nowhere's Morph) supplies
++/// one through `ObfsSpec::Sealed`; each connection builds its own.
++pub trait DatagramSeal: Send + Sync {
+     fn overhead(&self) -> usize;
+     fn seal(&self, payload: &[u8], out: &mut Vec<u8>);
+     /// Decodes in place and moves the payload to the front.
+     fn open(&self, packet: &mut [u8]) -> Option<usize>;
++    /// A datagram to send once, ahead of the first sealed one, to the same
++    /// destination. It stays pending until the send succeeds, so a
++    /// `WouldBlock` retry offers it again; once sent it is gone even if the
++    /// sealed datagram behind it then fails.
++    fn prelude(&self) -> Option<Vec<u8>> {
++        None
++    }
++    fn prelude_sent(&self) {}
+ }
+ 
++pub(crate) use DatagramSeal as Seal;
++
+ impl Seal for Salamander {
+     fn overhead(&self) -> usize {
+         SALT_LEN
+diff --git a/crates/quic/src/socket.rs b/crates/quic/src/socket.rs
+index dafd1e8..2b5764d 100644
+--- a/crates/quic/src/socket.rs
++++ b/crates/quic/src/socket.rs
+@@ -542,10 +542,34 @@ impl AsyncUdpSocket for WrappedSocket {
+                 transmit.segment_size,
+             ),
+             Obfs::Seal(seal) => {
++                if let Some(prelude) = seal.prelude() {
++                    Self::send_raw(&*socket, transmit, to, &prelude, None)?;
++                    seal.prelude_sent();
++                }
++                // A seal grows every datagram by the same overhead, so a
++                // GSO batch stays uniform: seal segment by segment into
++                // one buffer and hand it down with the grown segment
++                // size, instead of one sendmsg per packet.
+                 let mut scratch = lock(&self.scratch);
+                 scratch.clear();
+-                seal.seal(transmit.contents, &mut scratch);
+-                Self::send_raw(&*socket, transmit, to, &scratch, None)
++                match transmit.segment_size {
++                    Some(segment) if segment > 0 && transmit.contents.len() > segment => {
++                        for chunk in transmit.contents.chunks(segment) {
++                            seal.seal(chunk, &mut scratch);
++                        }
++                        Self::send_raw(
++                            &*socket,
++                            transmit,
++                            to,
++                            &scratch,
++                            Some(segment + seal.overhead()),
++                        )
++                    }
++                    _ => {
++                        seal.seal(transmit.contents, &mut scratch);
++                        Self::send_raw(&*socket, transmit, to, &scratch, None)
++                    }
++                }
+             }
+             Obfs::Gecko(gecko) => {
+                 let mut datagrams = Vec::new();
+@@ -585,10 +609,11 @@ impl AsyncUdpSocket for WrappedSocket {
+     }
+ 
+     fn max_transmit_segments(&self) -> usize {
+-        if self.obfuscating() {
+-            1
+-        } else {
+-            self.current_socket().max_transmit_segments()
++        match &self.obfs {
++            // Gecko splits one packet into variable-size datagrams, so
++            // it cannot batch; a fixed-overhead seal can (see try_send).
++            Obfs::Gecko(_) => 1,
++            Obfs::None | Obfs::Seal(_) => self.current_socket().max_transmit_segments(),
+         }
+     }
+ 
+@@ -1315,4 +1340,57 @@ mod tests {
+         let (data, _) = receive_within(&socket, REAL_RECV_LIMIT).await;
+         assert_eq!(data, b"reply");
+     }
++
++    struct PreludeSeal {
++        pending: Mutex<Option<Vec<u8>>>,
++    }
++
++    impl crate::DatagramSeal for PreludeSeal {
++        fn overhead(&self) -> usize {
++            1
++        }
++
++        fn seal(&self, payload: &[u8], out: &mut Vec<u8>) {
++            out.push(0xaa);
++            out.extend_from_slice(payload);
++        }
++
++        fn open(&self, packet: &mut [u8]) -> Option<usize> {
++            if packet.len() <= 1 {
++                return None;
++            }
++            packet.copy_within(1.., 0);
++            Some(packet.len() - 1)
++        }
++
++        fn prelude(&self) -> Option<Vec<u8>> {
++            lock(&self.pending).clone()
++        }
++
++        fn prelude_sent(&self) {
++            *lock(&self.pending) = None;
++        }
++    }
++
++    #[tokio::test(start_paused = true)]
++    async fn a_seal_prelude_goes_out_once_ahead_of_the_first_datagram() {
++        let net = TestNet::new();
++        let peer = net.bind_peer();
++        let socket = WrappedSocket::new(
++            net.bind_socket(),
++            Obfs::Seal(Box::new(PreludeSeal {
++                pending: Mutex::new(Some(b"prelude!".to_vec())),
++            })),
++            None,
++            &concord_common::Tasks::current(Default::default(), Default::default()),
++        );
++        send(&socket, peer.addr, b"one").await;
++        send(&socket, peer.addr, b"two").await;
++        let (first, _) = peer.recv_from(PAUSED_RECV_LIMIT).await;
++        let (second, _) = peer.recv_from(PAUSED_RECV_LIMIT).await;
++        let (third, _) = peer.recv_from(PAUSED_RECV_LIMIT).await;
++        assert_eq!(first, b"prelude!");
++        assert_eq!(second, b"\xaaone");
++        assert_eq!(third, b"\xaatwo");
++    }
+ }
+diff --git a/crates/tls/src/connector.rs b/crates/tls/src/connector.rs
+index 7ff9c80..10ee8d6 100644
+--- a/crates/tls/src/connector.rs
++++ b/crates/tls/src/connector.rs
+@@ -223,6 +223,33 @@ impl TlsConnector {
+         })
+     }
+ 
++    /// Like `new`, but the hello offers TLS 1.3 only, for protocols whose
++    /// authentication binds to the TLS 1.3 exporter secret. Plain rustls
++    /// backend: no client fingerprint, REALITY or JLS.
++    pub fn tls13_only(options: TlsOptions, trust: Arc<TrustStore>) -> Result<Self, TlsError> {
++        let policy = Arc::new(CertPolicy::new(&options, trust)?);
++        let client_auth = load_client_auth(&options)?;
++        let alpn = options
++            .alpn
++            .iter()
++            .map(|proto| proto.as_bytes().to_vec())
++            .collect();
++        let config = rustls_backend::client_config(
++            policy,
++            alpn,
++            client_auth,
++            true,
++            options.ech_config_list.as_deref(),
++        )?;
++        Ok(Self {
++            server_name: options.server_name.filter(|name| !name.is_empty()),
++            engine: Engine::Rustls(config),
++            fingerprint: None,
++            ech: None,
++            retry: EchRetry::default(),
++        })
++    }
++
+     pub fn backend(&self) -> Backend {
+         match self.engine {
+             Engine::Rustls(_) => Backend::Rustls,
+@@ -259,6 +286,37 @@ impl TlsConnector {
+             .map_err(EchFailure::into_error)
+     }
+ 
++    /// Connects and also returns 32 bytes of TLS exporter keying material
++    /// for `label` with an empty context (RFC 8446 exporter, the form
++    /// NW3-style connection-bound authentication uses). Only the plain
++    /// rustls backend can export; other engines are an error, never a
++    /// silent fallback. The connection stays on the buffered rustls path.
++    pub async fn connect_exporter(
++        &self,
++        io: BoxStream,
++        sni_fallback: &str,
++        label: &[u8],
++    ) -> io::Result<(TlsConn, [u8; 32])> {
++        let name = self.resolve_name(sni_fallback)?;
++        let Engine::Rustls(config) = &self.engine else {
++            return Err(io::Error::new(
++                io::ErrorKind::Unsupported,
++                "tls exporter needs the rustls backend",
++            ));
++        };
++        let stream = rustls_backend::connect_buffered(config, name, io).await?;
++        let mut exporter = [0u8; 32];
++        stream
++            .get_ref()
++            .1
++            .export_keying_material(&mut exporter, label, Some(&[]))
++            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
++        Ok((
++            TlsConn::Buffered(crate::buffered::BufferedTls::rustls(stream)),
++            exporter,
++        ))
++    }
++
+     /// Like `connect`, for a caller that never takes the transport back: the
+     /// TLS layer reads as much as it wants from it per call.
+     pub async fn connect_unaligned(
+diff --git a/docs/compatibility.md b/docs/compatibility.md
+index 098bca8..a784174 100644
+--- a/docs/compatibility.md
++++ b/docs/compatibility.md
+@@ -881,6 +881,23 @@ requests on a new connection before the tunnels) and its tunnel rotation are not
+ the network changes, the node drops its HTTP/2 connections without a GOAWAY frame, where Chromium sends one first;
+ HTTP/3 connections are closed with a CONNECTION_CLOSE.
+ 
++### Nowhere (`type: nowhere`)
++
++NodePassProject/Nowhere (NW3) client outbound; mihomo has no such type. Options follow the upstream
++share link and Anywhere's node form: `key` (the 32-character lowercase hex Shared Key, required),
++`network` (`tcp` for the TLS carrier, `udp` for the QUIC carrier), `morph` (default on, as upstream
++since 3.6.0; leaving it out does not turn Morph off), `grade` (`core` or `full`), `cipher` (`aes`
++or `chacha`), `prelude-policy` (`fade`, `full8` or `low7`, appearance only), `sni`, `pin` (the leaf
++certificate's SHA-256 as 64 lowercase hex; without it the certificate is verified against the system
++roots) and `skip-cert-verify`. Morph is configuration-pre-shared and never negotiated: the node's
++Morph settings must match the Portal's exactly or the handshake fails silently. The TCP carrier
++dedicates one TLS 1.3 connection (ALPN `nw3`) to each flow and carries UDP as UDP-over-TLS when the
++node sets `udp: true`. The QUIC carrier (`network: udp`) keeps one shared connection per node: the
++AuthFrame rides stream 0 with the first flow, later flows are bare streams, and UDP bodies travel
++as QUIC DATAGRAMs (fragmented past the path MTU), so the node always offers UDP. Its transport
++parameters follow upstream's throughput profile and are not configurable; a server-initiated stream
++closes the connection as a role direction violation, as upstream does.
++
+ ## `linux-musl` Builds
+ 
+ Official releases for `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` enable jemalloc.
+diff --git a/schema/config-schema.json b/schema/config-schema.json
+index 0e3011e..b37904a 100644
+--- a/schema/config-schema.json
++++ b/schema/config-schema.json
+@@ -537,7 +537,8 @@
+       "rematch",
+       "gost-relay",
+       "naive",
+-      "easytier"
++      "easytier",
++      "nowhere"
+     ],
+     "t2": [
+       "tailscale",
+diff --git a/vendor/quinn-proto/src/config/transport.rs b/vendor/quinn-proto/src/config/transport.rs
+index 622c8a1..f05325a 100644
+--- a/vendor/quinn-proto/src/config/transport.rs
++++ b/vendor/quinn-proto/src/config/transport.rs
+@@ -48,6 +48,8 @@ pub struct TransportConfig {
+     pub(crate) mtu_discovery_config: Option<MtuDiscoveryConfig>,
+     pub(crate) pad_to_mtu: bool,
+     pub(crate) ack_frequency_config: Option<AckFrequencyConfig>,
++    // Concord: local ACK threshold knob, see `local_ack_eliciting_threshold`.
++    pub(crate) local_ack_eliciting_threshold: u64,
+ 
+     pub(crate) persistent_congestion_threshold: u32,
+     pub(crate) keep_alive_interval: Option<Duration>,
+@@ -259,6 +261,18 @@ impl TransportConfig {
+         self
+     }
+ 
++    /// Concord: ack-eliciting packets this endpoint tolerates in the Data
++    /// space before an ACK is required, i.e. one ACK per `value + 1`
++    /// packets. Defaults to 1 (every other packet, stock quinn-proto).
++    /// This is the local counterpart of [`AckFrequencyConfig`], which only
++    /// controls the peer; a peer may still override it by sending an
++    /// ACK_FREQUENCY frame. Reordering behaviour and `max_ack_delay` are
++    /// unchanged.
++    pub fn local_ack_eliciting_threshold(&mut self, value: u64) -> &mut Self {
++        self.local_ack_eliciting_threshold = value;
++        self
++    }
++
+     /// Number of consecutive PTOs after which network is considered to be experiencing persistent congestion.
+     pub fn persistent_congestion_threshold(&mut self, value: u32) -> &mut Self {
+         self.persistent_congestion_threshold = value;
+@@ -421,6 +435,7 @@ impl Default for TransportConfig {
+             mtu_discovery_config: Some(MtuDiscoveryConfig::default()),
+             pad_to_mtu: false,
+             ack_frequency_config: None,
++            local_ack_eliciting_threshold: 1,
+ 
+             persistent_congestion_threshold: 3,
+             keep_alive_interval: None,
+@@ -460,6 +475,7 @@ impl fmt::Debug for TransportConfig {
+             mtu_discovery_config,
+             pad_to_mtu,
+             ack_frequency_config,
++            local_ack_eliciting_threshold,
+             persistent_congestion_threshold,
+             keep_alive_interval,
+             crypto_buffer_size,
+@@ -491,6 +507,10 @@ impl fmt::Debug for TransportConfig {
+             .field("mtu_discovery_config", mtu_discovery_config)
+             .field("pad_to_mtu", pad_to_mtu)
+             .field("ack_frequency_config", ack_frequency_config)
++            .field(
++                "local_ack_eliciting_threshold",
++                local_ack_eliciting_threshold,
++            )
+             .field(
+                 "persistent_congestion_threshold",
+                 persistent_congestion_threshold,
+diff --git a/vendor/quinn-proto/src/congestion/bbr/mod.rs b/vendor/quinn-proto/src/congestion/bbr/mod.rs
+index 241215a..1d3b9d3 100644
+--- a/vendor/quinn-proto/src/congestion/bbr/mod.rs
++++ b/vendor/quinn-proto/src/congestion/bbr/mod.rs
+@@ -528,6 +528,11 @@ impl Controller for Bbr {
+         reason = "crates/quic/tests/quinn_bbr.rs compiles this file outside quinn-proto, where ControllerMetrics is non_exhaustive"
+     )]
+     fn metrics(&self, path_min_rtt: Option<Duration>) -> ControllerMetrics {
++        if !self.config.explicit_pacing {
++            let mut metrics = ControllerMetrics::default();
++            metrics.congestion_window = self.window();
++            return metrics;
++        }
+         // Concord: BBR paces explicitly from its first packet, with the references' rate floor
+         // and mihomo's 4 ms burst (mihomo `bbr_sender.go:606-653`, `pacer.go:12,53-58`; sing-quic
+         // `bbr_sender.go:610-657`).
+@@ -600,6 +605,7 @@ pub struct BbrConfig {
+     initial_window: u64,
+     reference: BbrReference,
+     tuning: BbrTuning,
++    explicit_pacing: bool,
+ }
+ 
+ impl BbrConfig {
+@@ -615,6 +621,16 @@ impl BbrConfig {
+         self
+     }
+ 
++    /// Concord: opt out of explicit-rate pacing, falling back to the
++    /// stock window-based pacer (1.25 * cwnd / smoothed_rtt). Nowhere's
++    /// upstream Vector links stock quinn-proto, whose BBR never publishes
++    /// an explicit rate; matching it keeps upload from being capped by
++    /// bandwidth-estimate lag on variable-rate links.
++    pub fn explicit_pacing(&mut self, enabled: bool) -> &mut Self {
++        self.explicit_pacing = enabled;
++        self
++    }
++
+     /// Default limit on the amount of outstanding data in bytes.
+     ///
+     /// Recommended value: `min(10 * max_datagram_size, max(2 * max_datagram_size, 14720))`
+@@ -630,6 +646,7 @@ impl Default for BbrConfig {
+             initial_window: K_MAX_INITIAL_CONGESTION_WINDOW * BASE_DATAGRAM_SIZE,
+             reference: BbrReference::default(),
+             tuning: BbrTuning::default(),
++            explicit_pacing: true,
+         }
+     }
+ }
+@@ -1269,6 +1286,18 @@ mod tests {
+         assert_eq!(bbr.pacing_gain, 1.0);
+     }
+ 
++    #[test]
++    fn metrics_without_explicit_pacing_publishes_no_rate() {
++        let mut cfg = BbrConfig::default();
++        cfg.explicit_pacing(false);
++        let bbr = Bbr::new(Arc::new(cfg), 1252);
++        let metrics = bbr.metrics(None);
++        assert_eq!(metrics.pacing_rate, None);
++        assert_eq!(metrics.send_quantum, None);
++        assert_eq!(metrics.min_pacing_delay, None);
++        assert!(metrics.congestion_window > 0);
++    }
++
+     #[test]
+     fn metrics_publishes_explicit_rate_floor_four_ms_burst_and_min_delay() {
+         let mtu = 1252u64;
+diff --git a/vendor/quinn-proto/src/connection/mod.rs b/vendor/quinn-proto/src/connection/mod.rs
+index bced198..9d5113c 100644
+--- a/vendor/quinn-proto/src/connection/mod.rs
++++ b/vendor/quinn-proto/src/connection/mod.rs
+@@ -276,7 +276,7 @@ impl Connection {
+         let side = connection_side.side();
+         let initial_space = PacketSpace {
+             crypto: Some(crypto.initial_keys(&init_cid, side)),
+-            ..PacketSpace::new()
++            ..PacketSpace::new(1)
+         };
+         let state = State::Handshake(state::Handshake {
+             rem_cid_set: side.is_server(),
+@@ -322,7 +322,13 @@ impl Connection {
+             endpoint_events: VecDeque::new(),
+             spin_enabled: config.allow_spin && rng.random_ratio(7, 8),
+             spin: false,
+-            spaces: [initial_space, PacketSpace::new(), PacketSpace::new()],
++            spaces: [
++                initial_space,
++                PacketSpace::new(1),
++                // Concord: the Data space takes the configured local ACK
++                // threshold; Initial/Handshake stay at the stock 1.
++                PacketSpace::new(config.local_ack_eliciting_threshold),
++            ],
+             highest_space: SpaceId::Initial,
+             prev_crypto: None,
+             next_crypto: None,
+@@ -1598,7 +1604,8 @@ impl Connection {
+             }
+         }
+ 
+-        if let Some(generation) = advanced_on.filter(|_| newest == ack.largest && ack_eliciting_acked)
++        if let Some(generation) =
++            advanced_on.filter(|_| newest == ack.largest && ack_eliciting_acked)
+         {
+             let ack_delay = if space != SpaceId::Data {
+                 Duration::from_micros(0)
+@@ -2622,7 +2629,7 @@ impl Connection {
+                     crypto: Some(self.crypto.initial_keys(&rem_cid, self.side.side())),
+                     next_packet_number: self.spaces[SpaceId::Initial].next_packet_number,
+                     crypto_offset: client_hello.len() as u64,
+-                    ..PacketSpace::new()
++                    ..PacketSpace::new(1)
+                 };
+                 self.spaces[SpaceId::Initial]
+                     .pending
+diff --git a/vendor/quinn-proto/src/connection/spaces.rs b/vendor/quinn-proto/src/connection/spaces.rs
+index 186700b..2ac354d 100644
+--- a/vendor/quinn-proto/src/connection/spaces.rs
++++ b/vendor/quinn-proto/src/connection/spaces.rs
+@@ -74,14 +74,17 @@ pub(super) struct PacketSpace {
+ }
+ 
+ impl PacketSpace {
+-    pub(super) fn new() -> Self {
++    /// `ack_eliciting_threshold` seeds `PendingAcks`; only the Data space
++    /// takes the configured value, Initial/Handshake keep the stock 1 so
++    /// handshake ACKs are never delayed.
++    pub(super) fn new(ack_eliciting_threshold: u64) -> Self {
+         Self {
+             crypto: None,
+             dedup: Dedup::new(),
+             rx_packet: 0,
+ 
+             pending: Retransmits::default(),
+-            pending_acks: PendingAcks::new(),
++            pending_acks: PendingAcks::new(ack_eliciting_threshold),
+ 
+             next_packet_number: 0,
+             first_1rtt_packet_number: 0,
+@@ -661,12 +664,12 @@ pub(super) struct PendingAcks {
+ }
+ 
+ impl PendingAcks {
+-    fn new() -> Self {
++    fn new(ack_eliciting_threshold: u64) -> Self {
+         Self {
+             immediate_ack_required: false,
+             ack_eliciting_since_last_ack_sent: 0,
+             non_ack_eliciting_since_last_ack_sent: 0,
+-            ack_eliciting_threshold: 1,
++            ack_eliciting_threshold,
+             reordering_threshold: 1,
+             earliest_ack_eliciting_since_last_ack_sent: None,
+             ranges: ArrayRangeSet::default(),
+@@ -1069,7 +1072,7 @@ mod test {
+ 
+     #[test]
+     fn pending_acks_first_packet_is_not_considered_reordered() {
+-        let mut acks = PendingAcks::new();
++        let mut acks = PendingAcks::new(1);
+         let mut dedup = Dedup::new();
+         dedup.insert(0);
+         acks.packet_received(Instant::now(), 0, true, &dedup);
+@@ -1078,7 +1081,7 @@ mod test {
+ 
+     #[test]
+     fn pending_acks_after_immediate_ack_set() {
+-        let mut acks = PendingAcks::new();
++        let mut acks = PendingAcks::new(1);
+         let mut dedup = Dedup::new();
+ 
+         // Receive ack-eliciting packet
+@@ -1098,7 +1101,7 @@ mod test {
+ 
+     #[test]
+     fn pending_acks_ack_delay() {
+-        let mut acks = PendingAcks::new();
++        let mut acks = PendingAcks::new(1);
+         let mut dedup = Dedup::new();
+ 
+         let t1 = Instant::now();
+@@ -1130,6 +1133,34 @@ mod test {
+         assert_eq!(acks.ack_delay(t3), Duration::from_millis(5));
+     }
+ 
++    #[test]
++    fn pending_acks_threshold_nine_acks_every_tenth_packet() {
++        // Concord: local_ack_eliciting_threshold seeding.
++        let mut acks = PendingAcks::new(9);
++        let mut dedup = Dedup::new();
++        let now = Instant::now();
++        for pn in 0..9 {
++            dedup.insert(pn);
++            acks.insert_one(pn, now);
++            acks.packet_received(now, pn, true, &dedup);
++            assert!(!acks.can_send(), "packet {pn}");
++        }
++        dedup.insert(9);
++        acks.insert_one(9, now);
++        acks.packet_received(now, 9, true, &dedup);
++        assert!(acks.can_send());
++        // Reordering still requires an immediate ACK at threshold 9.
++        let mut acks = PendingAcks::new(9);
++        let mut dedup = Dedup::new();
++        dedup.insert(0);
++        acks.insert_one(0, now);
++        acks.packet_received(now, 0, true, &dedup);
++        dedup.insert(2);
++        acks.insert_one(2, now);
++        acks.packet_received(now, 2, true, &dedup);
++        assert!(acks.can_send());
++    }
++
+     #[test]
+     fn sent_packet_size() {
+         // The tracking state of sent packets should be minimal, and not grow
+diff --git a/xtask/src/reference_choices.rs b/xtask/src/reference_choices.rs
+index 580a2c3..62fd714 100644
+--- a/xtask/src/reference_choices.rs
++++ b/xtask/src/reference_choices.rs
+@@ -38,6 +38,7 @@ const NAMES: &[&str] = &[
+     "EasyTier",
+     "shadowsocks-rust",
+     "naiveproxy",
++    "Nowhere",
+     "cronet-go",
+     "Go",
+     "Rust",

@@ -1,9 +1,18 @@
 # Keep the SHA-pinned actions current: dependabot proposes the
 # bump (with the new commit SHA) instead of the pins silently
 # ageing. Review the diff like any other supply-chain change.
+# A 7-day cooldown keeps a just-published (possibly compromised
+# or yanked) action release out of the proposal queue for a
+# week, and grouping keeps the bumps to one PR.
 version: 2
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns:
+          - "*"

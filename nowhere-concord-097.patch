@@ -12411,7 +12411,7 @@ index a9a9cf4..39dcec5 100644
      Value::Object(map)
  }
 diff --git a/crates/engine/src/engine/lifecycle_tests.rs b/crates/engine/src/engine/lifecycle_tests.rs
-index 37ba603..9abb4a6 100644
+index 37ba603..1687c5f 100644
 --- a/crates/engine/src/engine/lifecycle_tests.rs
 +++ b/crates/engine/src/engine/lifecycle_tests.rs
 @@ -42,9 +42,9 @@ struct Fetched {
@@ -12445,20 +12445,26 @@ index 37ba603..9abb4a6 100644
              "provider updates paused: {phase}"
          );
      }
-@@ -286,7 +290,12 @@ async fn engine_stop_ends_everything_engine_start_began() {
-             Listening::DNS_ONLY,
-             "stopped"
-         );
--        fetched.assert_goes_on("stopped").await;
-+        // The group's written 1s interval is raised to the 30s
-+        // health-check minimum at load, so the next round after
-+        // the stop can be a full cadence away.
-+        fetched
-+            .assert_goes_on_within("stopped", Duration::from_secs(45))
-+            .await;
-         assert_eq!(
-             settled_tasks(&engine).await,
-             applied,
+@@ -117,7 +121,9 @@ impl Listening {
+ }
+ 
+ /// An initialized engine whose `config.yaml` opens a mixed port and `dns.listen`, health-checks a
+-/// url-test group and updates a proxy provider every second.
++/// smart group (its 1s interval is a ranking round, exempt from the 30s health-check
++/// minimum url-test/fallback/load-balance groups are clamped to) and updates a proxy
++/// provider every second.
+ async fn engine_with_every_service() -> (Arc<Engine>, Ports, Fetched, tempfile::TempDir) {
+     let (check_url, checks) = counting_origin("ok").await;
+     let (provider_url, provider) =
+@@ -132,7 +138,7 @@ async fn engine_with_every_service() -> (Arc<Engine>, Ports, Fetched, tempfile::
+         "mixed-port: {}\n\
+          dns:\n  enable: true\n  listen: 127.0.0.1:{}\n  nameserver:\n    - 127.0.0.1:1\n\
+          proxy-providers:\n  p: {{type: http, url: 'http://{provider_url}/p.yaml', path: ./p.yaml, interval: 1}}\n\
+-         proxy-groups:\n  - {{name: g, type: url-test, proxies: [DIRECT], url: 'http://{check_url}/', interval: 1, lazy: false}}\n\
++         proxy-groups:\n  - {{name: g, type: smart, proxies: [DIRECT], url: 'http://{check_url}/', interval: 1, lazy: false}}\n\
+          rules:\n  - MATCH,DIRECT\n",
+         ports.mixed, ports.dns
+     );
 diff --git a/crates/engine/src/ops.rs b/crates/engine/src/ops.rs
 index 99252a2..3e40092 100644
 --- a/crates/engine/src/ops.rs

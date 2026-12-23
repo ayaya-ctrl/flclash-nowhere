@@ -11,10 +11,10 @@ index b13311f..13af838 100644
    padding negotiation and framing (`src/net/tools/naive/`) and Chromium's HTTP/2 and QUIC proxy sockets
    (`src/net/spdy/`, `src/net/quic/`). sing-box `v1.15.0-alpha.13` `protocol/naive` over cronet-go `b3c2ed82`
 diff --git a/.agents/reference-choices/tunables/config.md b/.agents/reference-choices/tunables/config.md
-index cdd4272..22b4f59 100644
+index cdd4272..ba731dc 100644
 --- a/.agents/reference-choices/tunables/config.md
 +++ b/.agents/reference-choices/tunables/config.md
-@@ -12,5 +12,17 @@
+@@ -12,5 +12,18 @@
  | `config::yaml::ALIAS_MIN_DECODED` | 1000 | B | go.yaml.in/yaml/v3 v3.0.5, as mihomo uses it (`go.mod:63`): the alias-ratio check engages once `decodeCount > 1000` (`decode.go:489`); same threshold. |
  | `config::yaml::ALIAS_RATIO_HIGH` | 4000000 | B | go.yaml.in/yaml/v3 v3.0.5, as mihomo uses it: from alias_ratio_range_high = 4000000 decodes the aliased share may be 10%, falling linearly from 99% between the two counts (`decode.go:462`, `:473-480`). |
  | `config::yaml::ALIAS_RATIO_LOW` | 400000 | B | mihomo decodes profiles with go.yaml.in/yaml/v3 v3.0.5 (mihomo `go.mod:63`), which allows 99% of decoded nodes to come from aliases up to alias_ratio_range_low = 400000 decodes (`decode.go:458`, `:469-472`), checked once 100 aliased and 1000 decoded nodes are passed (`decode.go:489`). |
@@ -23,6 +23,7 @@ index cdd4272..22b4f59 100644
 +| `config::ajson::json5::MAX_VALUES` | 1000000 | O | Requirement: total JSON5 values in one ajson document are bounded and counted as each value starts (`crates/config/src/ajson/json5.rs:27`); the proxy cap (10000) at a few dozen values each plus carried-group references stays well under 1M, and a hostile body is refused part-way through the parse instead of after building a multi-million-value tree. |
 +| `config::ajson::json5::MAX_STRING_BYTES` | 64 MiB | O | Requirement: total string bytes in one ajson document are bounded at the provider content limit (64 MiB, `crates/common/src/budget.rs:11`). |
 +| `config::ajson::json5::MAX_DUPLICATE_NOTES` | 20 | O | Requirement: duplicate-key warnings per ajson document are capped (`crates/config/src/ajson/json5.rs:26`) so a hostile document cannot flood the report; the first 20 are noted. |
++| `config::ajson::json5::MAX_NUMBER_LEN` | 1024 | O | Requirement: one number token in an ajson document is bounded while it is scanned (`crates/config/src/ajson/json5.rs:43`), so a multi-megabyte digit string is refused before f64 parsing; i64/u64 need at most 20 digits and the longest decimal that still distinguishes an f64 (subnormal written out) is under 800, so 1 KiB leaves headroom. |
 +| `config::ajson::json5::MAX_STRING_LEN` | 1 MiB | O | Requirement: one string or unquoted key in an ajson document is bounded while it is scanned (`crates/config/src/ajson/json5.rs:34`), so a 65 MiB string is refused after its first megabyte; no ajson field is anywhere near 1 MiB. |
 +| `config::ajson::notices::MAX_NOTICES_INFO` | 100 | O | Requirement: info notices from one ajson document are capped with a summary (`crates/config/src/ajson/notices.rs:11`) so same-name renames or dangling group references cannot flood the report; 100 is past any real subscription's notices. |
 +| `config::ajson::notices::MAX_NOTICES_WARN` | 100 | O | Requirement: warning notices from one ajson document have their own cap (`crates/config/src/ajson/notices.rs:12`) so info noise cannot crowd out quarantines, and a hostile document cannot flood the report with warnings either. |
@@ -147,6 +148,28 @@ index 9f6da5c..3d8aa37 100644
      );
      let updated = provider
          .updated_at
+diff --git a/crates/common/src/event.rs b/crates/common/src/event.rs
+index 5e6e6b6..7f618ea 100644
+--- a/crates/common/src/event.rs
++++ b/crates/common/src/event.rs
+@@ -10,6 +10,9 @@ pub enum Initiator {
+     Rule,
+     Direct,
+     Proxy,
++    /// A health check or delay test, never user traffic: it must
++    /// measure a fresh dial, so pre-connected pools exclude it.
++    Probe,
+     #[default]
+     Other,
+ }
+@@ -21,6 +24,7 @@ impl Initiator {
+             Initiator::Rule => "rule",
+             Initiator::Direct => "direct",
+             Initiator::Proxy => "proxy",
++            Initiator::Probe => "probe",
+             Initiator::Other => "other",
+         }
+     }
 diff --git a/crates/common/src/outbound.rs b/crates/common/src/outbound.rs
 index 589fa62..d047d1d 100644
 --- a/crates/common/src/outbound.rs
@@ -1175,10 +1198,10 @@ index 0000000..24a781b
 +}
 diff --git a/crates/config/src/ajson/groups.rs b/crates/config/src/ajson/groups.rs
 new file mode 100644
-index 0000000..4ecdf6f
+index 0000000..8f5bb83
 --- /dev/null
 +++ b/crates/config/src/ajson/groups.rs
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,535 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +use std::collections::{HashMap, HashSet};
@@ -1219,31 +1242,48 @@ index 0000000..4ecdf6f
 +    "lazy",
 +];
 +
-+/// A carried-group member reference: by template id, by kept name, or a
-+/// built-in other than GLOBAL. Hash lookups only: resolving 100000
-+/// references against 10000 kept names must stay linear.
++/// A carried-group member reference: by template id, by kept name, by
++/// another carried group's name, or a built-in other than GLOBAL.
++/// Hash lookups only: resolving 100000 references against 10000 kept
++/// names must stay linear. A reference to a group name resolves to
++/// the first group carrying it (later duplicates are renamed, see
++/// [`build_groups`]); a reference to a renamed group's final name
++/// resolves to that group.
 +fn resolve_member<'a>(
 +    reference: &'a str,
 +    kept: &HashSet<&'a str>,
 +    by_id: &'a HashMap<String, String>,
++    groups: &'a HashMap<String, String>,
 +) -> Option<&'a str> {
 +    by_id
 +        .get(reference)
 +        .map(String::as_str)
 +        .filter(|name| kept.contains(name))
 +        .or_else(|| kept.get(reference).copied())
++        .or_else(|| groups.get(reference).map(String::as_str))
 +        .or_else(|| (is_builtin(reference) && reference != "GLOBAL").then_some(reference))
++}
++
++/// One carried group while it is being built: members resolved,
++/// deduplicated, with the dropped count the builtin-only warning
++/// reads.
++struct Carried<'a> {
++    map: &'a Map,
++    /// The name the group is emitted under, after renaming.
++    name: String,
++    members: Vec<String>,
++    dropped: usize,
 +}
 +
 +pub(super) fn build_groups(
 +    doc: &Map,
 +    kept: &[String],
++    proxy_names: &HashSet<String>,
 +    by_id: &HashMap<String, String>,
 +    report: &mut Notices,
 +) -> Vec<Map> {
 +    let carried = carried_groups(doc);
 +    let kept_set: HashSet<&str> = kept.iter().map(String::as_str).collect();
-+    let mut groups = Vec::new();
 +    let mut refs_total = 0usize;
 +    let mut refs_capped = false;
 +    if carried.len() > MAX_CARRIED_GROUPS {
@@ -1256,8 +1296,47 @@ index 0000000..4ecdf6f
 +            ),
 +        );
 +    }
++    let (mut groups, group_refs) = name_carried_groups(&carried, proxy_names, report);
++    // Second pass: members, now that every group name is known, so
++    // a group may reference a group written after it.
++    for group in &mut groups {
++        let (members, dropped) = resolve_members(
++            group.map,
++            &group.name,
++            &kept_set,
++            by_id,
++            &group_refs,
++            report,
++            &mut refs_total,
++            &mut refs_capped,
++        );
++        group.members = members;
++        group.dropped = dropped;
++    }
++    prune_group_cycles(&mut groups, report);
++    let alive = drop_empty_groups(&mut groups, report);
++    emit_groups(&groups, &alive, !carried.is_empty(), kept, report)
++}
++
++/// First pass over the carried groups: usable names, renamed on a
++/// clash, and the reference-name map member resolution reads.
++fn name_carried_groups<'a>(
++    carried: &[&'a Value],
++    proxy_names: &HashSet<String>,
++    report: &mut Notices,
++) -> (Vec<Carried<'a>>, HashMap<String, String>) {
++    // First pass: names. Two groups with one name (or a group named
++    // like a built-in) would make the profile load refuse the whole
++    // subscription for a duplicate name, so the later group is
++    // renamed with the same ` (2)` suffix duplicate proxies get,
++    // resuming from a per-name counter so renaming stays linear.
++    let mut groups: Vec<Carried<'_>> = Vec::new();
++    let mut seen_names: HashSet<String> = HashSet::new();
++    let mut next_suffix: HashMap<String, u64> = HashMap::new();
++    // Reference name -> emitted name, for group-referencing-group.
++    let mut group_refs: HashMap<String, String> = HashMap::new();
 +    for (index, entry) in carried.iter().take(MAX_CARRIED_GROUPS).enumerate() {
-+        let Some(group) = entry.as_object() else {
++        let Some(group) = (*entry).as_object() else {
 +            report.info_lazy(
 +                "ajson_group_dropped",
 +                || format!("proxy-groups[{index}]"),
@@ -1291,54 +1370,115 @@ index 0000000..4ecdf6f
 +                );
 +            }
 +        }
-+        let (members, dropped) = resolve_members(
-+            group,
-+            name,
-+            &kept_set,
-+            by_id,
-+            report,
-+            &mut refs_total,
-+            &mut refs_capped,
-+        );
-+        if members.is_empty() {
++        let clash = |candidate: &str, seen: &HashSet<String>| {
++            seen.contains(candidate) || proxy_names.contains(candidate) || is_builtin(candidate)
++        };
++        let final_name = if clash(name, &seen_names) {
++            let mut suffix = next_suffix.get(name).copied().unwrap_or(2);
++            let renamed = loop {
++                let candidate = format!("{name} ({suffix})");
++                suffix += 1;
++                if !clash(&candidate, &seen_names) {
++                    break candidate;
++                }
++            };
++            next_suffix.insert(name.to_string(), suffix);
 +            report.info_lazy(
-+                "ajson_group_dropped",
-+                || format!("proxy-groups.{}", short(name)),
-+                || "the group has no usable member and is dropped".into(),
++                "ajson_group_renamed",
++                || format!("proxy-groups[{index}]"),
++                || {
++                    format!(
++                        "group name '{}' is already taken and the group is renamed to '{}'",
++                        short(name),
++                        short(&renamed)
++                    )
++                },
 +            );
++            renamed
++        } else {
++            name.to_string()
++        };
++        seen_names.insert(final_name.clone());
++        group_refs
++            .entry(name.to_string())
++            .or_insert_with(|| final_name.clone());
++        group_refs
++            .entry(final_name.clone())
++            .or_insert_with(|| final_name.clone());
++        groups.push(Carried {
++            map: group,
++            name: final_name,
++            members: Vec::new(),
++            dropped: 0,
++        });
++    }
++    (groups, group_refs)
++}
++
++/// Emit the surviving groups as profile maps, warning on a group
++/// left builtin-only by dropped members; with none surviving, the
++/// default select group over every kept proxy takes their place.
++fn emit_groups(
++    groups: &[Carried<'_>],
++    alive: &[bool],
++    has_carried: bool,
++    kept: &[String],
++    report: &mut Notices,
++) -> Vec<Map> {
++    let mut out_groups = Vec::new();
++    for (group, alive) in groups.iter().zip(alive) {
++        if !alive {
 +            continue;
 +        }
-+        // A group whose proxy members all dropped, leaving only an
-+        // explicit DIRECT, routes direct in silence: that fail-open
-+        // shape gets a warning, not an info among the dropped notes.
-+        if members == ["DIRECT"] && dropped > 0 {
++        // A group whose proxy members all dropped, leaving only
++        // built-in policies (DIRECT, REJECT, ...), no longer routes
++        // where it was written to: with DIRECT among them it fails
++        // open in silence. That shape gets a warning, not an info
++        // among the dropped notes. An explicit builtin-only group
++        // with nothing dropped is the writer's choice and is quiet.
++        if group.dropped > 0
++            && !group.members.is_empty()
++            && group.members.iter().all(|member| is_builtin(member))
++        {
++            let only = group.members.join(", ");
++            let verb = if group.members.len() == 1 {
++                "remains"
++            } else {
++                "remain"
++            };
++            let direct = if group.members.iter().any(|member| member == "DIRECT") {
++                ", so the group can route direct"
++            } else {
++                ""
++            };
 +            report.add(Notice::new(
 +                Kind::Warn(Cause::GroupMembersDropped),
-+                format!("proxy-groups.{}", short(name)),
++                format!("proxy-groups.{}", short(&group.name)),
 +                format!(
-+                    "every proxy member of group '{}' was dropped; only DIRECT remains, so the group routes direct",
-+                    short(name)
++                    "every proxy member of group '{}' was dropped; only {only} {verb}{direct}",
++                    short(&group.name)
 +                ),
 +            ));
 +        }
 +        let mut out = Map::new();
-+        out.insert("name".into(), json!(name));
++        out.insert("name".into(), json!(group.name));
 +        let kind = group
++            .map
 +            .get("type")
 +            .and_then(Value::as_str)
 +            .filter(|kind| !kind.is_empty())
 +            .unwrap_or("select");
 +        out.insert("type".into(), json!(kind));
-+        out.insert("proxies".into(), json!(members));
++        out.insert("proxies".into(), json!(group.members));
 +        for key in ["url", "interval", "tolerance", "lazy"] {
-+            if let Some(value) = group.get(key).filter(|value| !value.is_null()) {
++            if let Some(value) = group.map.get(key).filter(|value| !value.is_null()) {
 +                out.insert(key.into(), value.clone());
 +            }
 +        }
-+        groups.push(out);
++        out_groups.push(out);
 +    }
-+    if groups.is_empty() {
-+        if !carried.is_empty() {
++    if out_groups.is_empty() {
++        if has_carried {
 +            report.info(
 +                "ajson_group_dropped",
 +                "proxy-groups",
@@ -1351,19 +1491,188 @@ index 0000000..4ecdf6f
 +        out.insert("name".into(), json!(super::SELECT_GROUP));
 +        out.insert("type".into(), json!("select"));
 +        out.insert("proxies".into(), json!(members));
-+        groups.push(out);
++        out_groups.push(out);
 +    }
-+    groups
++    out_groups
++}
++
++/// Drop member edges that close a group-reference cycle, with a
++/// notice per edge: the profile load refuses a cyclic profile
++/// outright, so one cyclic carried group must not take the whole
++/// subscription down with it. The rest of each group stands.
++fn prune_group_cycles(groups: &mut [Carried<'_>], report: &mut Notices) {
++    let index: HashMap<&str, usize> = groups
++        .iter()
++        .enumerate()
++        .map(|(at, group)| (group.name.as_str(), at))
++        .collect();
++    // Group-to-group adjacency, snapshotted so the DFS does not
++    // borrow the groups it is about to edit.
++    let edges: Vec<Vec<usize>> = groups
++        .iter()
++        .map(|group| {
++            group
++                .members
++                .iter()
++                .filter_map(|member| index.get(member.as_str()).copied())
++                .collect()
++        })
++        .collect();
++    #[derive(Clone, Copy, PartialEq)]
++    enum Mark {
++        White,
++        Gray,
++        Black,
++    }
++    let mut marks = vec![Mark::White; groups.len()];
++    // (from, to) edges that reach a group still on the DFS stack.
++    let mut back_edges: Vec<(usize, usize)> = Vec::new();
++    for start in 0..groups.len() {
++        if marks.get(start) != Some(&Mark::White) {
++            continue;
++        }
++        // Iterative DFS: (group, next edge to walk).
++        let mut stack: Vec<(usize, usize)> = vec![(start, 0)];
++        if let Some(mark) = marks.get_mut(start) {
++            *mark = Mark::Gray;
++        }
++        while let Some(&(at, next)) = stack.last() {
++            let Some(&to) = edges.get(at).and_then(|edges| edges.get(next)) else {
++                if let Some(mark) = marks.get_mut(at) {
++                    *mark = Mark::Black;
++                }
++                stack.pop();
++                continue;
++            };
++            if let Some(top) = stack.last_mut() {
++                top.1 += 1;
++            }
++            match marks.get(to) {
++                Some(Mark::Gray) => back_edges.push((at, to)),
++                Some(Mark::White) => {
++                    if let Some(mark) = marks.get_mut(to) {
++                        *mark = Mark::Gray;
++                    }
++                    stack.push((to, 0));
++                }
++                _ => {}
++            }
++        }
++    }
++    for (from, to) in back_edges {
++        let Some(target) = groups.get(to).map(|group| group.name.clone()) else {
++            continue;
++        };
++        let Some(group) = groups.get_mut(from) else {
++            continue;
++        };
++        if group.members.contains(&target) {
++            group.members.retain(|member| member != &target);
++            group.dropped += 1;
++            let name = group.name.clone();
++            report.info_lazy(
++                "ajson_group_member_dropped",
++                || format!("proxy-groups.{}", short(&name)),
++                || {
++                    format!(
++                        "member '{}' closes a group reference cycle and is dropped",
++                        short(&target)
++                    )
++                },
++            );
++        }
++    }
++}
++
++/// Drop groups left with no member, and references to them, until
++/// every surviving group has a member. Returns which groups live.
++/// A reference to a dropped group is a dropped member of the
++/// referencing group, counted and noted like any other, so a group
++/// emptied this way is not silent either.
++fn drop_empty_groups(groups: &mut [Carried<'_>], report: &mut Notices) -> Vec<bool> {
++    let index: HashMap<String, usize> = groups
++        .iter()
++        .enumerate()
++        .map(|(at, group)| (group.name.clone(), at))
++        .collect();
++    // Who references each group, so a death propagates to its
++    // referrers without rescanning every member per death.
++    let mut referrers: Vec<Vec<usize>> = vec![Vec::new(); groups.len()];
++    for (at, group) in groups.iter().enumerate() {
++        for member in &group.members {
++            if let Some(&to) = index.get(member)
++                && let Some(list) = referrers.get_mut(to)
++            {
++                list.push(at);
++            }
++        }
++    }
++    let mut alive = vec![true; groups.len()];
++    let mut queue: Vec<usize> = groups
++        .iter()
++        .enumerate()
++        .filter(|(_, group)| group.members.is_empty())
++        .map(|(at, _)| at)
++        .collect();
++    while let Some(at) = queue.pop() {
++        if alive.get(at) != Some(&true) {
++            continue;
++        }
++        if let Some(flag) = alive.get_mut(at) {
++            *flag = false;
++        }
++        let Some(dead) = groups.get(at).map(|group| group.name.clone()) else {
++            continue;
++        };
++        report.info_lazy(
++            "ajson_group_dropped",
++            || format!("proxy-groups.{}", short(&dead)),
++            || "the group has no usable member and is dropped".into(),
++        );
++        let waiting = referrers.get(at).cloned().unwrap_or_default();
++        for referrer in waiting {
++            if alive.get(referrer) != Some(&true) {
++                continue;
++            }
++            let Some(group) = groups.get_mut(referrer) else {
++                continue;
++            };
++            if group.members.contains(&dead) {
++                group.members.retain(|member| member != &dead);
++                group.dropped += 1;
++                let name = group.name.clone();
++                report.info_lazy(
++                    "ajson_group_member_dropped",
++                    || format!("proxy-groups.{}", short(&name)),
++                    || {
++                        format!(
++                            "member '{}' is a dropped group and is dropped",
++                            short(&dead)
++                        )
++                    },
++                );
++                if group.members.is_empty() {
++                    queue.push(referrer);
++                }
++            }
++        }
++    }
++    alive
 +}
 +
 +/// One carried group's members: resolved, deduplicated, with the
-+/// dropped count the DIRECT-only warning reads. References past
++/// dropped count the builtin-only warning reads. References past
 +/// [`MAX_GROUP_REFS`] across the document are dropped unread.
++#[allow(
++    clippy::too_many_arguments,
++    reason = "one resolve pass over shared state"
++)]
 +fn resolve_members(
 +    group: &Map,
 +    name: &str,
 +    kept_set: &HashSet<&str>,
 +    by_id: &HashMap<String, String>,
++    group_refs: &HashMap<String, String>,
 +    report: &mut Notices,
 +    refs_total: &mut usize,
 +    refs_capped: &mut bool,
@@ -1397,7 +1706,7 @@ index 0000000..4ecdf6f
 +                    );
 +                    continue;
 +                };
-+                match resolve_member(reference, kept_set, by_id) {
++                match resolve_member(reference, kept_set, by_id, group_refs) {
 +                    Some(member) => {
 +                        if seen_members.insert(member.to_string()) {
 +                            members.push(member.to_string());
@@ -1430,10 +1739,10 @@ index 0000000..4ecdf6f
 +}
 diff --git a/crates/config/src/ajson/json5.rs b/crates/config/src/ajson/json5.rs
 new file mode 100644
-index 0000000..5be996a
+index 0000000..dfed38e
 --- /dev/null
 +++ b/crates/config/src/ajson/json5.rs
-@@ -0,0 +1,700 @@
+@@ -0,0 +1,722 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// New code written for this integration (not ported from
 +// NodePassProject); the ajson format it reads is Anywhere's.
@@ -1468,6 +1777,15 @@ index 0000000..5be996a
 +/// so a 65 MiB string is refused after its first megabyte rather
 +/// than after scanning and allocating all of it.
 +const MAX_STRING_LEN: usize = 1024 * 1024;
++/// Bytes one number token may hold, sign, point and exponent
++/// included. No ajson field needs more: an i64/u64 is at most 20
++/// digits and the longest decimal that still rounds to a distinct
++/// f64 (a subnormal written out in full) is under 800 digits, so
++/// 1 KiB leaves headroom over every meaningful spelling. The check
++/// runs while the token is scanned, so a megabyte of digits is
++/// refused after its first kilobyte instead of being handed to the
++/// float parser whole.
++const MAX_NUMBER_LEN: usize = 1024;
 +/// Duplicate keys noted before the rest are only counted.
 +const MAX_DUPLICATE_NOTES: usize = 20;
 +
@@ -1910,6 +2228,15 @@ index 0000000..5be996a
 +        self.number()
 +    }
 +
++    /// Refuse a number token that has already grown past its budget,
++    /// checked while scanning so the rest is never read or parsed.
++    fn check_number_len(&self, start: usize) -> Result<()> {
++        if self.at - start > MAX_NUMBER_LEN {
++            return Err(self.error("number token too long"));
++        }
++        Ok(())
++    }
++
 +    fn number(&mut self) -> Result<Value> {
 +        let start = self.at;
 +        let negative = match self.peek() {
@@ -1932,6 +2259,7 @@ index 0000000..5be996a
 +            let digits_start = self.at;
 +            while self.peek().is_some_and(|byte| byte.is_ascii_hexdigit()) {
 +                self.at += 1;
++                self.check_number_len(start)?;
 +            }
 +            if self.at == digits_start {
 +                return Err(self.error("bad hexadecimal number"));
@@ -1944,6 +2272,7 @@ index 0000000..5be996a
 +        while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
 +            seen_digit = true;
 +            self.at += 1;
++            self.check_number_len(start)?;
 +        }
 +        let mut fractional = false;
 +        if self.peek() == Some(b'.') {
@@ -1952,6 +2281,7 @@ index 0000000..5be996a
 +            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
 +                seen_digit = true;
 +                self.at += 1;
++                self.check_number_len(start)?;
 +            }
 +        }
 +        if !seen_digit {
@@ -1966,6 +2296,7 @@ index 0000000..5be996a
 +            let digits_start = self.at;
 +            while self.peek().is_some_and(|byte| byte.is_ascii_digit()) {
 +                self.at += 1;
++                self.check_number_len(start)?;
 +            }
 +            if self.at == digits_start {
 +                return Err(self.error("bad exponent"));
@@ -2475,10 +2806,10 @@ index 0000000..3713607
 +}
 diff --git a/crates/config/src/ajson/mod.rs b/crates/config/src/ajson/mod.rs
 new file mode 100644
-index 0000000..f860894
+index 0000000..d25515c
 --- /dev/null
 +++ b/crates/config/src/ajson/mod.rs
-@@ -0,0 +1,737 @@
+@@ -0,0 +1,744 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// New code written for this integration (not ported from
 +// NodePassProject); the ajson format it reads is Anywhere's.
@@ -3097,7 +3428,14 @@ index 0000000..f860894
 +        return Err(all_failed_error(entries, report, quarantined));
 +    }
 +
-+    let groups = build_groups(doc, &kept, &by_id, &mut report);
++    // Every proxy name, quarantined ones included: a renamed
++    // carried group must not land on any of them.
++    let proxy_names: HashSet<String> = proxies
++        .iter()
++        .filter_map(|proxy| proxy.get("name").and_then(Value::as_str))
++        .map(str::to_string)
++        .collect();
++    let groups = build_groups(doc, &kept, &proxy_names, &by_id, &mut report);
 +    let target = groups
 +        .first()
 +        .and_then(|group| group.get("name"))
@@ -3218,10 +3556,10 @@ index 0000000..f860894
 +mod tests;
 diff --git a/crates/config/src/ajson/notices.rs b/crates/config/src/ajson/notices.rs
 new file mode 100644
-index 0000000..4c8709a
+index 0000000..b266e19
 --- /dev/null
 +++ b/crates/config/src/ajson/notices.rs
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,154 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +use crate::report::{Kind, LoadReport, Notice};
@@ -3231,12 +3569,14 @@ index 0000000..4c8709a
 +/// group references) must not flood the report or the memory holding
 +/// it; past the cap notices are counted and one summary stands for
 +/// them. Warnings have their own budget so info noise cannot crowd
-+/// out a quarantine.
++/// out a quarantine. The summary itself counts against the info
++/// cap: it replaces the last info notice when that budget is full,
++/// so the total never exceeds the two caps together.
 +const MAX_NOTICES_INFO: usize = 100;
 +const MAX_NOTICES_WARN: usize = 100;
 +#[derive(Default)]
 +pub(super) struct Notices {
-+    report: LoadReport,
++    notices: Vec<Notice>,
 +    info: usize,
 +    warn: usize,
 +    suppressed: usize,
@@ -3254,7 +3594,7 @@ index 0000000..4c8709a
 +            return;
 +        }
 +        *count += 1;
-+        self.report.add(notice);
++        self.notices.push(notice);
 +    }
 +
 +    /// Like [`Notices::add`], building the notice only if it fits:
@@ -3271,7 +3611,7 @@ index 0000000..4c8709a
 +            return;
 +        }
 +        *count += 1;
-+        self.report.add(make());
++        self.notices.push(make());
 +    }
 +
 +    pub(super) fn info(
@@ -3294,21 +3634,92 @@ index 0000000..4c8709a
 +
 +    pub(super) fn finish(mut self) -> LoadReport {
 +        if self.suppressed > 0 {
-+            self.report.info(
-+                "ajson_report_truncated",
++            // The summary stands inside the info cap, not past it:
++            // with the budget full it takes the last info notice's
++            // place, and that notice joins the suppressed count.
++            if self.info >= MAX_NOTICES_INFO
++                && let Some(at) = self.notices.iter().rposition(|notice| !notice.is_warning())
++            {
++                self.notices.remove(at);
++                self.suppressed += 1;
++            }
++            self.notices.push(Notice::new(
++                Kind::Info("ajson_report_truncated"),
 +                "proxies",
 +                format!("and {} more ajson notices are not listed", self.suppressed),
-+            );
++            ));
 +        }
-+        self.report
++        let mut report = LoadReport::default();
++        for notice in self.notices {
++            report.add(notice);
++        }
++        report
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    #![allow(clippy::unwrap_used, reason = "test code")]
++
++    use super::*;
++    use crate::report::{Cause, Platform};
++
++    #[test]
++    fn the_summary_counts_against_the_cap() {
++        let mut notices = Notices::default();
++        for at in 0..(MAX_NOTICES_INFO + 50) {
++            notices.info("ajson_option_ignored", "proxies", format!("info {at}"));
++        }
++        for at in 0..(MAX_NOTICES_WARN + 50) {
++            notices.add(Notice::new(
++                Kind::Warn(Cause::GroupMembersDropped),
++                "proxies",
++                format!("warn {at}"),
++            ));
++        }
++        let warnings = notices.finish().read(Platform::Linux);
++        // Info cap (summary included) plus warn cap, never one more.
++        assert_eq!(warnings.len(), MAX_NOTICES_INFO + MAX_NOTICES_WARN);
++        let summary = warnings.last().unwrap();
++        assert_eq!(summary.code(), "ajson_report_truncated");
++        // 50 info + 50 warn suppressed, plus the info notice the
++        // summary replaced.
++        assert!(
++            summary.message().contains("101 more"),
++            "{}",
++            summary.message()
++        );
++    }
++
++    #[test]
++    fn a_summary_under_the_cap_replaces_nothing() {
++        let mut notices = Notices::default();
++        notices.info("ajson_option_ignored", "proxies", "kept");
++        for at in 0..(MAX_NOTICES_WARN + 1) {
++            notices.add(Notice::new(
++                Kind::Warn(Cause::GroupMembersDropped),
++                "proxies",
++                format!("warn {at}"),
++            ));
++        }
++        let warnings = notices.finish().read(Platform::Linux);
++        assert_eq!(warnings.len(), 1 + MAX_NOTICES_WARN + 1);
++        assert!(warnings.iter().any(|warning| warning.message() == "kept"));
++        assert!(
++            warnings
++                .last()
++                .unwrap()
++                .message()
++                .contains("1 more ajson notices")
++        );
 +    }
 +}
 diff --git a/crates/config/src/ajson/tests.rs b/crates/config/src/ajson/tests.rs
 new file mode 100644
-index 0000000..7f5cac0
+index 0000000..3547394
 --- /dev/null
 +++ b/crates/config/src/ajson/tests.rs
-@@ -0,0 +1,1057 @@
+@@ -0,0 +1,1273 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +#![allow(clippy::unwrap_used, reason = "test code")]
 +
@@ -3864,9 +4275,10 @@ index 0000000..7f5cac0
 +        ..Default::default()
 +    };
 +    let node = usage_info_node(&usage, &[]).unwrap();
-+    assert_eq!(node["name"], "用量 已用 512 B · 不限量");
++    assert_eq!(node["name"], "用量 已用至少 512 B · 上传未提供");
 +
-+    // Over total: remaining clamps to zero; expire 0 is omitted.
++    // A missing side is not zero: no total/remaining is derived
++    // from a partial sum, and expire 0 is omitted.
 +    let usage = AjsonUsage {
 +        upload: Some(2 * gib),
 +        download: None,
@@ -3874,12 +4286,12 @@ index 0000000..7f5cac0
 +        expire: Some(0),
 +    };
 +    let node = usage_info_node(&usage, &[]).unwrap();
-+    assert_eq!(node["name"], "用量 已用 2/1 GB · 剩余 0 B");
++    assert_eq!(node["name"], "用量 已用至少 2 GB · 下载未提供");
 +
 +    // A real node already carrying the name forces a suffix.
 +    let existing = vec![node.clone()];
 +    let again = usage_info_node(&usage, &existing).unwrap();
-+    assert_eq!(again["name"], "用量 已用 2/1 GB · 剩余 0 B (2)");
++    assert_eq!(again["name"], "用量 已用至少 2 GB · 下载未提供 (2)");
 +}
 +
 +#[test]
@@ -4366,12 +4778,227 @@ index 0000000..7f5cac0
 +    assert_eq!(proxies(&text).len(), 1);
 +    assert_eq!(proxies(&text)[0]["name"], "ok");
 +}
++
++#[test]
++fn an_overlong_number_token_is_refused_while_scanning() {
++    // A megabyte of digits in any number position (integer,
++    // fraction, exponent, hex) is refused at the token cap instead
++    // of being handed to the float parser whole.
++    let digits = "9".repeat(1024 * 1024);
++    for number in [
++        digits.clone(),
++        format!("0.{digits}"),
++        format!("1e{digits}"),
++        format!("0x{digits}"),
++        format!("-{digits}"),
++    ] {
++        let text = format!(
++            "{{\"anywhere\": 1, \"usage\": {{\"upload\": {number}}}, \"proxies\": [\
++             {{\"name\": \"One\", \"protocol\": \"socks5\", \"server\": \"a.example.com\", \
++              \"port\": 1080}}]}}"
++        );
++        let error = parse_ajson(&text).unwrap_err().to_string();
++        assert!(error.contains("number token too long"), "{error}");
++    }
++    // A long but meaningful spelling still reads: 1e-300 written
++    // out, and a 20-digit u64.
++    let text = format!(
++        "{{\"anywhere\": 1, \"usage\": {{\"upload\": 18446744073709551615}}, \
++          \"x\": 0.{}1, \"proxies\": [\
++         {{\"name\": \"One\", \"protocol\": \"socks5\", \"server\": \"a.example.com\", \
++          \"port\": 1080}}]}}",
++        "0".repeat(299)
++    );
++    assert!(parse_ajson(&text).is_ok());
++}
++
++#[test]
++fn a_usage_shape_with_an_extra_key_is_a_real_node() {
++    // The exact dead-end shape plus one extra key is outside the
++    // predicate: it stays in GLOBAL/include-all like any real node,
++    // so extra keys cannot smuggle a dial-changing option into a
++    // node the load treats as display-only.
++    let text = "\
++proxies:
++  - {name: One, type: socks5, server: a.example.com, port: 1080}
++  - {name: '用量 已用 512 B', type: ss, server: 127.0.0.1, port: 1,
++     cipher: aes-128-gcm, password: usage, udp: false, x-usage-info: true,
++     tfo: true}
++proxy-groups:
++  - {name: All, type: select, include-all-proxies: true}
++rules:
++  - MATCH,All
++";
++    let loaded = load_str(text, &LoadOptions::default()).unwrap();
++    for group in &loaded.groups {
++        if group.name == "All" || group.name == "GLOBAL" {
++            assert!(
++                group.proxies.iter().any(|name| name.starts_with("用量")),
++                "{}: {:?}",
++                group.name,
++                group.proxies
++            );
++        }
++    }
++}
++
++#[test]
++fn duplicate_carried_groups_are_renamed_not_refused() {
++    let text = r#"{
++        "anywhere": 1,
++        "groups": [
++            {"name": "G", "proxies": ["One"]},
++            {"name": "G", "proxies": ["Two"]},
++            {"name": "G", "proxies": ["One", "Two"]}
++        ],
++        "proxies": [
++            {"name": "One", "protocol": "socks5", "server": "a.example.com", "port": 1080},
++            {"name": "Two", "protocol": "socks5", "server": "b.example.com", "port": 1080}
++        ]
++    }"#;
++    let parsed = parse_ajson(text).unwrap();
++    let names: Vec<&str> = parsed
++        .raw
++        .proxy_groups
++        .iter()
++        .map(|group| group["name"].as_str().unwrap())
++        .collect();
++    assert_eq!(names, ["G", "G (2)", "G (3)"]);
++    assert_eq!(
++        warning_codes(text),
++        ["ajson_group_renamed", "ajson_group_renamed"]
++    );
++    // And the load accepts the renamed groups.
++    let loaded = profile(text);
++    assert!(loaded.groups.iter().any(|group| group.name == "G (2)"));
++}
++
++#[test]
++fn a_carried_group_may_reference_another_group() {
++    let text = r#"{
++        "anywhere": 1,
++        "groups": [
++            {"name": "Outer", "proxies": ["Inner", "DIRECT"]},
++            {"name": "Inner", "proxies": ["One"]}
++        ],
++        "proxies": [
++            {"name": "One", "protocol": "socks5", "server": "a.example.com", "port": 1080}
++        ]
++    }"#;
++    let parsed = parse_ajson(text).unwrap();
++    assert_eq!(
++        parsed.raw.proxy_groups[0]["proxies"],
++        Value::Array(vec!["Inner".into(), "DIRECT".into()])
++    );
++    assert!(warning_codes(text).is_empty(), "{:?}", warning_codes(text));
++    let loaded = profile(text);
++    let outer = loaded
++        .groups
++        .iter()
++        .find(|group| group.name == "Outer")
++        .unwrap();
++    assert_eq!(outer.proxies, ["Inner", "DIRECT"]);
++}
++
++#[test]
++fn a_group_reference_cycle_drops_the_closing_edge_not_the_profile() {
++    let text = r#"{
++        "anywhere": 1,
++        "groups": [
++            {"name": "A", "proxies": ["B", "One"]},
++            {"name": "B", "proxies": ["A"]},
++            {"name": "Self", "proxies": ["Self", "One"]}
++        ],
++        "proxies": [
++            {"name": "One", "protocol": "socks5", "server": "a.example.com", "port": 1080}
++        ]
++    }"#;
++    let parsed = parse_ajson(text).unwrap();
++    let members = |name: &str| {
++        parsed
++            .raw
++            .proxy_groups
++            .iter()
++            .find(|group| group["name"] == name)
++            .map(|group| group["proxies"].clone())
++    };
++    assert_eq!(members("A"), Some(Value::Array(vec!["One".into()])));
++    // B's only member closed the cycle; B drops, and A's reference
++    // to B drops with it. Self keeps its real member.
++    assert_eq!(members("B"), None);
++    assert_eq!(members("Self"), Some(Value::Array(vec!["One".into()])));
++    let codes = warning_codes(text);
++    assert!(codes.contains(&"ajson_group_member_dropped"), "{codes:?}");
++    assert!(codes.contains(&"ajson_group_dropped"), "{codes:?}");
++    // The load accepts what is left instead of refusing a cycle.
++    profile(text);
++}
++
++#[test]
++fn a_carried_group_left_with_only_builtins_warns() {
++    // [DIRECT, REJECT] after drops is the same fail-open shape as
++    // [DIRECT]: no real member remains.
++    for members in [
++        "\"Missing\", \"DIRECT\", \"REJECT\"",
++        "\"Missing\", \"REJECT\"",
++    ] {
++        let text = format!(
++            r#"{{
++                "anywhere": 1,
++                "groups": [{{"name": "G", "proxies": [{members}]}}],
++                "proxies": [
++                    {{"name": "One", "protocol": "socks5", "server": "a.example.com", "port": 1080}}
++                ]
++            }}"#
++        );
++        let warnings = parse_ajson(&text).unwrap().raw.report.read(Platform::Linux);
++        let warning = warnings
++            .iter()
++            .find(|warning| warning.code() == "group_members_dropped")
++            .unwrap_or_else(|| panic!("{members}: {warnings:?}"));
++        assert_eq!(warning.level(), crate::Level::Warning);
++        assert!(
++            warning.message().contains("every proxy member"),
++            "{}",
++            warning.message()
++        );
++    }
++    // Nothing dropped: an explicit builtin-only group is quiet.
++    let text = r#"{
++        "anywhere": 1,
++        "groups": [{"name": "G", "proxies": ["DIRECT", "REJECT"]}],
++        "proxies": [
++            {"name": "One", "protocol": "socks5", "server": "a.example.com", "port": 1080}
++        ]
++    }"#;
++    assert!(
++        !warning_codes(text).contains(&"group_members_dropped"),
++        "{:?}",
++        warning_codes(text)
++    );
++}
++
++#[test]
++fn a_notice_flood_stays_inside_the_report_cap() {
++    // 500 unknown top-level keys: info notices cap at 100 with the
++    // summary inside the cap, not 100 plus the summary.
++    let keys: Vec<String> = (0..500).map(|at| format!("\"future{at}\": 1")).collect();
++    let text = format!(
++        "{{\"anywhere\": 1, {}, \"proxies\": [\
++         {{\"name\": \"One\", \"protocol\": \"socks5\", \"server\": \"a.example.com\", \
++          \"port\": 1080}}]}}",
++        keys.join(", ")
++    );
++    let warnings = parse_ajson(&text).unwrap().raw.report.read(Platform::Linux);
++    assert_eq!(warnings.len(), 100, "{:?}", warnings.len());
++    assert_eq!(warnings.last().unwrap().code(), "ajson_report_truncated");
++}
 diff --git a/crates/config/src/ajson/usage_node.rs b/crates/config/src/ajson/usage_node.rs
 new file mode 100644
-index 0000000..a7de9cd
+index 0000000..5f59fcf
 --- /dev/null
 +++ b/crates/config/src/ajson/usage_node.rs
-@@ -0,0 +1,162 @@
+@@ -0,0 +1,191 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// New code written for this integration (not ported from
 +// NodePassProject); the ajson format it reads is Anywhere's.
@@ -4385,15 +5012,36 @@ index 0000000..a7de9cd
 +use super::{AjsonUsage, USAGE_INFO_KEY};
 +
 +/// Whether a proxy map is the read-only usage node: the marker plus
-+/// the exact dead-end shape [`usage_info_node`] writes. The marker
-+/// alone is not enough, so a subscription cannot hide a working node
-+/// from `GLOBAL`/`include-all` or from share-link export by setting
-+/// `x-usage-info` on it; a map matching the whole shape points at a
-+/// refused local port and is not a working node whatever wrote it.
-+/// Parse and encode both use this one predicate, so they cannot
-+/// disagree about which nodes are display-only.
++/// the exact dead-end shape [`usage_info_node`] writes, with no key
++/// beyond the ones it writes. The marker alone is not enough, so a
++/// subscription cannot hide a working node from
++/// `GLOBAL`/`include-all` or from share-link export by setting
++/// `x-usage-info` on it; and an extra key (`dialer-proxy`, a plugin,
++/// `tfo`, ...) takes the map out of the shape too, because some
++/// extra keys change where or how the node dials and the predicate
++/// must not have to know which. A map matching the whole shape
++/// points at a refused local port and is not a working node
++/// whatever wrote it. Parse and encode both use this one
++/// predicate, so they cannot disagree about which nodes are
++/// display-only.
 +pub(crate) fn is_usage_info_node(map: &Map) -> bool {
-+    map.get(USAGE_INFO_KEY) == Some(&Value::Bool(true))
++    const KEYS: [&str; 8] = [
++        "name",
++        "type",
++        "server",
++        "port",
++        "cipher",
++        "password",
++        "udp",
++        USAGE_INFO_KEY,
++    ];
++    map.len() == KEYS.len()
++        && map.keys().all(|key| KEYS.contains(&key.as_str()))
++        && map
++            .get("name")
++            .and_then(Value::as_str)
++            .is_some_and(|name| !name.is_empty())
++        && map.get(USAGE_INFO_KEY) == Some(&Value::Bool(true))
 +        && map.get("type").and_then(Value::as_str) == Some("ss")
 +        && map.get("server").and_then(Value::as_str) == Some("127.0.0.1")
 +        && map.get("port").and_then(Value::as_i64) == Some(1)
@@ -4419,12 +5067,20 @@ index 0000000..a7de9cd
 +    if usage.upload.is_none() && usage.download.is_none() {
 +        return None;
 +    }
-+    let used = usage
-+        .upload
-+        .unwrap_or(0)
-+        .saturating_add(usage.download.unwrap_or(0));
-+    let mut name = match usage.total {
-+        Some(total) if total > 0 => {
++    // A missing side stays missing: it is not zero, so with only
++    // one figure the name says "at least" and names the absent
++    // side instead of presenting a partial sum as the whole usage
++    // (and no remaining figure is derived from it).
++    let (used, missing) = match (usage.upload, usage.download) {
++        (Some(upload), Some(download)) => (upload.saturating_add(download), None),
++        (Some(upload), None) => (upload, Some("下载")),
++        (None, Some(download)) => (download, Some("上传")),
++        // Both absent returned above; this arm only keeps the match total.
++        (None, None) => (0, None),
++    };
++    let mut name = match (missing, usage.total) {
++        (Some(missing), _) => format!("用量 已用至少 {} · {missing}未提供", format_bytes(used)),
++        (None, Some(total)) if total > 0 => {
 +            let remaining = total.saturating_sub(used).max(0);
 +            format!(
 +                "用量 已用 {} · 剩余 {}",
@@ -4432,7 +5088,7 @@ index 0000000..a7de9cd
 +                format_bytes(remaining)
 +            )
 +        }
-+        _ => format!("用量 已用 {} · 不限量", format_bytes(used)),
++        (None, _) => format!("用量 已用 {} · 不限量", format_bytes(used)),
 +    };
 +    if let Some(expire) = usage.expire.filter(|value| *value > 0) {
 +        name.push_str(&format!(" · 到期 {}", format_date(expire)));
@@ -4535,7 +5191,7 @@ index 0000000..a7de9cd
 +    format!("{year:04}-{month:02}-{day:02}")
 +}
 diff --git a/crates/config/src/group.rs b/crates/config/src/group.rs
-index 83f0532..264dcf8 100644
+index 83f0532..3a9001c 100644
 --- a/crates/config/src/group.rs
 +++ b/crates/config/src/group.rs
 @@ -312,7 +312,14 @@ impl GroupDef {
@@ -4554,8 +5210,72 @@ index 83f0532..264dcf8 100644
          members.extend(groups.iter().map(|g| g.name.clone()));
          GroupDef {
              name: "GLOBAL".to_string(),
+@@ -326,6 +333,36 @@ impl GroupDef {
+         }
+     }
+ 
++    /// Removes explicit listings of the read-only usage node (and a
++    /// `default-selected` naming it), returning the removed names.
++    /// `GLOBAL` and `include-all` already exclude it; an explicit
++    /// group listing it by name must not offer the dead-end node as
++    /// a route either. The caller reports the removal: silently
++    /// shrinking a group the writer spelled out would hide why a
++    /// member vanished. Selecting the node by hand in the app, or
++    /// naming it as a rule target, cannot be stopped here; it fails
++    /// closed at a refused local port.
++    // The profile load is the caller; until it is wired there this
++    pub(crate) fn drop_usage_members(
++        &mut self,
++        usage_names: &HashSet<String>,
++    ) -> (Vec<String>, bool) {
++        let mut removed = Vec::new();
++        self.proxies.retain(|member| {
++            if usage_names.contains(member) {
++                removed.push(member.clone());
++                false
++            } else {
++                true
++            }
++        });
++        let default_cleared = usage_names.contains(&self.default_selected);
++        if default_cleared {
++            self.default_selected.clear();
++        }
++        (removed, default_cleared)
++    }
++
+     /// Adds the nodes `include-all` takes and returns the set-aside ones it matched, which mihomo would hold.
+     pub(crate) fn expand_proxies(
+         &mut self,
+@@ -489,6 +526,26 @@ mod tests {
+         assert!(find_group_cycle(&defs[..2]).is_none());
+     }
+ 
++    #[test]
++    fn explicit_usage_members_are_removed_and_reported() {
++        let mut def = group(json!({
++            "name": "Proxy", "type": "select",
++            "proxies": ["a", "用量 已用 1 GB", "DIRECT"],
++            "default-selected": "用量 已用 1 GB"
++        }))
++        .unwrap();
++        let usage: HashSet<String> = ["用量 已用 1 GB".to_string()].into_iter().collect();
++        let (removed, default_cleared) = def.drop_usage_members(&usage);
++        assert_eq!(removed, ["用量 已用 1 GB"]);
++        assert!(default_cleared);
++        assert_eq!(def.proxies, ["a", "DIRECT"]);
++        assert_eq!(def.default_selected, "");
++        // Nothing to remove: no change, nothing reported.
++        let (removed, default_cleared) = def.drop_usage_members(&usage);
++        assert!(removed.is_empty() && !default_cleared);
++        assert_eq!(def.proxies, ["a", "DIRECT"]);
++    }
++
+     fn smart(priority: &str) -> GroupDef {
+         group(json!({"name": "s", "type": "smart", "proxies": ["a"], "tolerance": 30, "policy-priority": priority})).unwrap()
+     }
 diff --git a/crates/config/src/lenient.rs b/crates/config/src/lenient.rs
-index b4c8504..7ec23aa 100644
+index b4c8504..7f95825 100644
 --- a/crates/config/src/lenient.rs
 +++ b/crates/config/src/lenient.rs
 @@ -11,6 +11,10 @@ use crate::Map;
@@ -4625,39 +5345,46 @@ index b4c8504..7ec23aa 100644
          });
      }
  
-+    /// Warns about unread keys that look like misspellings of `known`
-+    /// ones, marking them read so they are not also noted as merely
-+    /// unknown. For pre-shared parameters (Nowhere Morph) a misspelt
-+    /// key silently dialing the default is worse than an unknown key,
-+    /// so this is a warning where the unknown-key note is info.
-+    pub(crate) fn warn_near_misses(&self, known: &[&str], cause: Cause) {
++    /// Unread keys that look like misspellings of `known` ones, as
++    /// `(written, meant)` pairs, marking them read so they are not
++    /// also noted as merely unknown. Keys actually read (including
++    /// case/underscore spellings the lookup folds) and `known` keys
++    /// themselves never appear, so a caller may quarantine on the
++    /// subset whose default would silently change behaviour (the
++    /// pre-shared Nowhere Morph keys) and merely warn on the rest.
++    pub(crate) fn near_misses<'k>(&self, known: &[&'k str]) -> Vec<(String, &'k str)> {
 +        let near = NearMiss::new(known);
++        let mut found = Vec::new();
 +        for (key, field) in self.folded.iter().flatten() {
 +            if field.read.get() || known.contains(&key.as_ref()) {
 +                continue;
 +            }
 +            if let Some(meant) = near.meant(key) {
 +                field.read.set(true);
-+                self.note(
-+                    Kind::Warn(cause),
-+                    field.original,
-+                    format!("unknown key; did you mean '{meant}'? The default is used instead"),
-+                );
++                found.push((field.original.to_string(), meant));
 +            }
 +        }
++        found
 +    }
 +
      pub(crate) fn note_unknown(&self, known: impl Fn(&str) -> bool) {
          for (key, field) in self.folded.iter().flatten() {
              if !field.read.get() && !known(key) {
-@@ -629,7 +671,16 @@ impl<'a> Fields<'a> {
+@@ -629,7 +671,23 @@ impl<'a> Fields<'a> {
      }
  
      pub fn take_ignored(&mut self) -> Vec<Ignored> {
 -        std::mem::take(&mut *self.ignored.borrow_mut())
 +        let mut ignored = std::mem::take(&mut *self.ignored.borrow_mut());
-+        let suppressed = self.ignored_suppressed.replace(0);
++        let mut suppressed = self.ignored_suppressed.replace(0);
 +        if suppressed > 0 {
++            // The summary counts against the cap, not past it: with
++            // the budget full it takes the last note's place, and
++            // that note joins the suppressed count.
++            if ignored.len() >= MAX_IGNORED_NOTES {
++                ignored.pop();
++                suppressed += 1;
++            }
 +            ignored.push(Ignored {
 +                kind: Kind::Info("unknown_key"),
 +                key: self.path.clone(),
@@ -4668,6 +5395,96 @@ index b4c8504..7ec23aa 100644
      }
  
      pub fn finish(self) -> Result<()> {
+@@ -658,3 +716,89 @@ pub fn value_to_strings(value: &Value) -> Vec<String> {
+         other => scalar_text(other).into_iter().collect(),
+     }
+ }
++
++#[cfg(test)]
++mod tests {
++    #![allow(clippy::unwrap_used, reason = "test code")]
++
++    use serde_json::json;
++
++    use super::*;
++
++    /// The Nowhere key list the YAML parser checks near misses
++    /// against (proxy/parse/nowhere.rs).
++    const NOWHERE_KEYS: &[&str] = &[
++        "name",
++        "type",
++        "server",
++        "port",
++        "key",
++        "network",
++        "morph",
++        "grade",
++        "cipher",
++        "prelude-policy",
++        "sni",
++        "pin",
++        "skip-cert-verify",
++        "udp",
++    ];
++
++    fn fields(value: Value) -> Fields<'static> {
++        // Leak the map: the test only reads through the Fields.
++        let map: &'static Map = Box::leak(Box::new(value.as_object().unwrap().clone()));
++        Fields::tracked(map, true)
++    }
++
++    #[test]
++    fn near_misses_name_the_misspelling_and_what_it_meant() {
++        let f = fields(json!({
++            "name": "n", "type": "nowhere", "gradee": "full",
++            "cipherx": "chacha", "prelude-polic": "fade", "morphh": true
++        }));
++        assert_eq!(
++            f.near_misses(NOWHERE_KEYS),
++            [
++                ("gradee".to_string(), "grade"),
++                ("cipherx".to_string(), "cipher"),
++                ("prelude-polic".to_string(), "prelude-policy"),
++                ("morphh".to_string(), "morph"),
++            ]
++        );
++    }
++
++    #[test]
++    fn near_misses_spare_read_known_and_legitimate_keys() {
++        // Read keys (any folded spelling), known keys left unread,
++        // and legitimate keys from other layers (common options,
++        // provider overrides, metadata) are not misspellings: a
++        // quarantine built on this must not break them.
++        let mut f = fields(json!({
++            "name": "n", "type": "nowhere", "GRADE": "full",
++            "prelude_policy": "fade", "udp": true,
++            "dialer-proxy": "x", "interface-name": "eth0",
++            "routing-mark": 1, "ip-version": "ipv4", "tfo": true,
++            "mptcp": true, "up": 10, "down": 20, "comment": "hi",
++            "x-custom": 1
++        }));
++        let _ = f.string("grade").unwrap();
++        let _ = f.string("prelude-policy").unwrap();
++        assert_eq!(f.near_misses(NOWHERE_KEYS), []);
++    }
++
++    #[test]
++    fn the_ignored_summary_counts_against_the_cap() {
++        let mut f = fields(json!({"name": "n"}));
++        for at in 0..(MAX_IGNORED_NOTES + 50) {
++            f.note_skipped(&format!("key-{at}"), "not applied");
++        }
++        let ignored = f.take_ignored();
++        assert_eq!(ignored.len(), MAX_IGNORED_NOTES);
++        // 50 suppressed plus the note the summary replaced.
++        assert!(
++            ignored.last().unwrap().why.contains("51 more ignored keys"),
++            "{:?}",
++            ignored.last()
++        );
++    }
++}
 diff --git a/crates/config/src/lenient/near_miss.rs b/crates/config/src/lenient/near_miss.rs
 new file mode 100644
 index 0000000..309ce07
@@ -4802,10 +5619,42 @@ index 5e50b32..cf7a3cc 100644
  pub use raw::{RawConfig, parse_raw, parse_raw_str, parse_raw_with_key, raw_to_yaml};
  pub use report::{
 diff --git a/crates/config/src/profile.rs b/crates/config/src/profile.rs
-index 35a2e6a..ac9ee2e 100644
+index 35a2e6a..f8b6864 100644
 --- a/crates/config/src/profile.rs
 +++ b/crates/config/src/profile.rs
-@@ -610,7 +610,13 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
+@@ -371,6 +371,7 @@ fn resolve_groups(
+     raw: &RawConfig,
+     names: &mut Names,
+     proxy_names: &[String],
++    usage_names: &HashSet<String>,
+     provider_defs: &[ProxyProviderDef],
+     report: &mut LoadReport,
+     quarantined_refs: &mut HashSet<String>,
+@@ -445,6 +446,23 @@ fn resolve_groups(
+         if group.proxies.is_empty() && group.use_providers.is_empty() {
+             return Err(fail(format!("{}: `use` or `proxies` missing", group.name)));
+         }
++        // The usage info node is display-only: an explicit listing
++        // must not make it selectable through a group either.
++        let (usage_removed, usage_default_cleared) = group.drop_usage_members(usage_names);
++        if !usage_removed.is_empty() {
++            report.warn(
++                Cause::GroupMembersDropped,
++                format!("proxy-groups.{}", group.name),
++                format!("dropped usage info members: {}", usage_removed.join(", ")),
++            );
++        }
++        if usage_default_cleared {
++            report.warn(
++                Cause::GroupDefaultIgnored,
++                format!("proxy-groups.{}", group.name),
++                "default-selected named the usage info node and is ignored",
++            );
++        }
+         if let Some(issue) = used_provider_issue(group, provider_defs, &names.groups) {
+             return Err(fail(issue));
+         }
+@@ -610,12 +628,24 @@ pub fn load_raw(mut raw: RawConfig, options: &LoadOptions) -> Result<Profile> {
      parse_provider_proxies(&proxy_providers, options, &mut quarantined, &mut report)?;
      let rule_providers = take_rule_providers(&mut raw.rule_providers, &mut report)?;
  
@@ -4817,9 +5666,20 @@ index 35a2e6a..ac9ee2e 100644
 +        .filter(|p| !p.usage_info)
 +        .map(|p| p.name.clone())
 +        .collect();
++    let usage_names: HashSet<String> = proxies
++        .iter()
++        .filter(|p| p.usage_info)
++        .map(|p| p.name.clone())
++        .collect();
      let mut referenced_quarantined = HashSet::new();
      let (mut groups, refused_groups) = resolve_groups(
          &raw,
+         &mut names,
+         &proxy_names,
++        &usage_names,
+         &proxy_providers,
+         &mut report,
+         &mut referenced_quarantined,
 diff --git a/crates/config/src/provider.rs b/crates/config/src/provider.rs
 index 74a5dba..4a75a94 100644
 --- a/crates/config/src/provider.rs
@@ -5070,10 +5930,10 @@ index 1285e31..0bfac3a 100644
      Ok((kind, common, smux))
 diff --git a/crates/config/src/proxy/parse/nowhere.rs b/crates/config/src/proxy/parse/nowhere.rs
 new file mode 100644
-index 0000000..3c7b1c5
+index 0000000..a3813b5
 --- /dev/null
 +++ b/crates/config/src/proxy/parse/nowhere.rs
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,201 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// New code written for this integration (not ported from
 +// NodePassProject); it wires the Nowhere outbound into Concord.
@@ -5155,28 +6015,40 @@ index 0000000..3c7b1c5
 +        skip_cert_verify: f.boolean("skip-cert-verify")?,
 +    };
 +    // Morph parameters are pre-shared and never negotiated, so a
-+    // misspelt key (`gradee: full`) dialing the default grade is a
-+    // warning, not the info an ordinary unknown key gets. The node
-+    // still loads: a warning must not break a working profile.
-+    f.warn_near_misses(
-+        &[
-+            "name",
-+            "type",
-+            "server",
-+            "port",
-+            "key",
-+            "network",
-+            "morph",
-+            "grade",
-+            "cipher",
-+            "prelude-policy",
-+            "sni",
-+            "pin",
-+            "skip-cert-verify",
-+            "udp",
-+        ],
-+        Cause::MisspelledKey,
-+    );
++    // misspelt Morph key (`gradee: full`) dialing the default grade
++    // fails silently against the Portal: quarantine the node, as the
++    // ajson path already does. Near-misses of other keys may be
++    // legitimate metadata (`ports`, `names`), so they only warn.
++    for (written, meant) in f.near_misses(&[
++        "name",
++        "type",
++        "server",
++        "port",
++        "key",
++        "network",
++        "morph",
++        "grade",
++        "cipher",
++        "prelude-policy",
++        "sni",
++        "pin",
++        "skip-cert-verify",
++        "udp",
++    ]) {
++        if matches!(
++            meant,
++            "network" | "morph" | "grade" | "cipher" | "prelude-policy"
++        ) {
++            return quarantine(format!(
++                "'{written}': unknown key; did you mean '{meant}'?                  Morph parameters are pre-shared, so the node is set aside                  rather than dialing the default"
++            ));
++        }
++        f.warn_skipped(
++            Cause::MisspelledKey,
++            &written,
++            &format!("unknown key; did you mean '{meant}'? The default is used instead"),
++        );
++    }
 +    Ok(opts)
 +}
 +
@@ -5998,24 +6870,39 @@ index 066d183..912504f 100644
              "proxies:\n  - {name: ts, type: zerotier}\n\
               proxy-groups:\n  - {name: g, type: select, proxies: [DIRECT, ts]}\n",
 diff --git a/crates/controller/src/shapes.rs b/crates/controller/src/shapes.rs
-index a9a9cf4..ea20a74 100644
+index a9a9cf4..bad7cab 100644
 --- a/crates/controller/src/shapes.rs
 +++ b/crates/controller/src/shapes.rs
-@@ -128,10 +128,10 @@ pub fn proxy_provider(info: &ProviderInfo, members: &[(NodeInfo, ProxyState)]) -
-         map.insert(
-             "subscriptionInfo".into(),
-             json!({
+@@ -125,15 +125,20 @@ pub fn proxy_provider(info: &ProviderInfo, members: &[(NodeInfo, ProxyState)]) -
+         json!(info.updated_at.map_or_else(|| ZERO_TIME.to_string(), time)),
+     );
+     if let Some(sub) = &info.subscription_info {
+-        map.insert(
+-            "subscriptionInfo".into(),
+-            json!({
 -                "Upload": sub.upload,
 -                "Download": sub.download,
 -                "Total": sub.total,
 -                "Expire": sub.expire,
-+                "Upload": sub.upload.unwrap_or(0),
-+                "Download": sub.download.unwrap_or(0),
-+                "Total": sub.total.unwrap_or(0),
-+                "Expire": sub.expire.unwrap_or(0),
-             }),
-         );
+-            }),
+-        );
++        // Missing stays missing: a field the subscription never
++        // provided is omitted, not presented as a measured zero.
++        let mut usage = Map::new();
++        for (key, value) in [
++            ("Upload", sub.upload),
++            ("Download", sub.download),
++            ("Total", sub.total),
++            ("Expire", sub.expire),
++        ] {
++            if let Some(value) = value {
++                usage.insert(key.into(), json!(value));
++            }
++        }
++        map.insert("subscriptionInfo".into(), Value::Object(usage));
      }
+     Value::Object(map)
+ }
 diff --git a/crates/engine/src/ops.rs b/crates/engine/src/ops.rs
 index 99252a2..3e40092 100644
 --- a/crates/engine/src/ops.rs
@@ -6634,6 +7521,22 @@ index 62a9e3e..17f89f4 100644
      assert_eq!(std::fs::read_to_string(&sidecar).unwrap(), initial_info);
      assert!(
          !phases(&rig)
+diff --git a/crates/group/src/urltest.rs b/crates/group/src/urltest.rs
+index 946b9b9..da290a7 100644
+--- a/crates/group/src/urltest.rs
++++ b/crates/group/src/urltest.rs
+@@ -180,7 +180,10 @@ impl Outbounds {
+             Resolved::Unknown => return Err("proxy not found".into()),
+         };
+         let env = self.env();
+-        let cx = DialCx::new(&env, Initiator::Other, Some(deadline));
++        // Every health path (scheduled rounds, provider checks, delay
++        // API, fallback/smart probes) funnels through here, so this
++        // one marking excludes them all from pre-connected pools.
++        let cx = DialCx::new(&env, Initiator::Probe, Some(deadline));
+         let kind = leaf.info().kind;
+         let io = match leaf.connect(&cx, &dst).await {
+             Ok(io) => self.watch_first_write(&chain, kind, io),
 diff --git a/crates/proto/src/types/proxy.rs b/crates/proto/src/types/proxy.rs
 index 034c3ed..4c71b15 100644
 --- a/crates/proto/src/types/proxy.rs
@@ -7175,10 +8078,10 @@ index 0000000..c24355e
 +}
 diff --git a/crates/proxy/src/nowhere/datagram.rs b/crates/proxy/src/nowhere/datagram.rs
 new file mode 100644
-index 0000000..7a55b90
+index 0000000..59e0a46
 --- /dev/null
 +++ b/crates/proxy/src/nowhere/datagram.rs
-@@ -0,0 +1,932 @@
+@@ -0,0 +1,886 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +//! QUIC DATAGRAM routing for the UDP carrier: one hub per connection hands
 +//! DATA/FRAGMENT/CLOSE frames to the UDP flow they belong to, reassembling
@@ -7186,25 +8089,22 @@ index 0000000..7a55b90
 +//! 4 MiB queue budget). Frames for unknown or not-yet-READY flows drop.
 +
 +use std::collections::HashMap;
-+use std::hash::{BuildHasherDefault, Hasher};
-+use std::io;
-+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-+use std::sync::{Arc, Mutex, Weak};
-+use std::task::{Context, Poll, Waker};
++use std::collections::hash_map::RandomState;
++use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
++use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
++use std::sync::{Arc, Mutex, OnceLock, Weak};
 +use std::time::{Duration, Instant};
 +
 +use bytes::Bytes;
-+use concord_common::waiters::Ticket;
-+use concord_common::{Address, PacketBuf, PacketSession};
 +use concord_quic::DatagramHub;
-+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc};
++use tokio::sync::{Notify, mpsc};
 +
-+use super::udp::{address_of, target_of};
-+use super::wire::{
-+    DatagramFrame, DatagramKind, FRAGMENT_HEADER_LEN, UDP_BODY_MAX, datagram_header,
-+    decode_datagram, encode_fragment_header,
-+};
++use super::wire::{DatagramFrame, decode_datagram};
 +use crate::util::lock;
++
++mod packets;
++
++pub(super) use packets::QuicPackets;
 +
 +/// Connection-level UDP queue budget, upstream `NOW_QUIC_UDP_QUEUE_BYTES`.
 +pub(super) const QUEUE_BYTES: usize = 4 * 1024 * 1024;
@@ -7216,7 +8116,24 @@ index 0000000..7a55b90
 +
 +pub(super) struct Budgeted {
 +    body: Bytes,
-+    _permit: OwnedSemaphorePermit,
++    _permit: Permit,
++}
++
++/// One reservation against the hub's queue byte budget; dropping it
++/// returns the bytes. The budget is a single atomic counter, so
++/// reserving is a compare-exchange loop and releasing one atomic
++/// subtract — no semaphore lock, waiter list or Arc clone of a
++/// semaphore per packet. The cap semantics are unchanged: the sum
++/// of live permits never exceeds `QUEUE_BYTES`.
++struct Permit {
++    budget: Arc<AtomicUsize>,
++    bytes: usize,
++}
++
++impl Drop for Permit {
++    fn drop(&mut self) {
++        self.budget.fetch_sub(self.bytes, Ordering::AcqRel);
++    }
 +}
 +
 +struct Route {
@@ -7233,17 +8150,31 @@ index 0000000..7a55b90
 +    fragments: Vec<Option<Bytes>>,
 +    received: usize,
 +    retained: usize,
-+    permit: OwnedSemaphorePermit,
++    permit: Permit,
 +}
 +
 +/// FxHash-style hasher for the hub's integer keys: SipHash's per-key
-+/// cost is measurable at datagram rates and buys nothing here — flow
-+/// and packet ids are local counters, not attacker-chosen strings.
-+/// (No new dependency: the algorithm is a rotate, xor and multiply.)
-+#[derive(Default)]
++/// cost is measurable at datagram rates. Flow ids are local
++/// counters, but fragment packet ids are peer-chosen, so the seed
++/// is process-random (derived once from the standard library's
++/// randomly keyed `RandomState`, no new dependency) instead of a
++/// fixed constant an injector could precompute collisions against.
++/// The tables stay bounded either way (64 reassembly slots, one
++/// route per flow); the seed only removes the precomputation.
 +struct FastHasher(u64);
 +
 +const FAST_SEED: u64 = 0x51_7c_c1_b7_27_22_0a_95;
++
++fn fast_seed() -> u64 {
++    static SEED: OnceLock<u64> = OnceLock::new();
++    *SEED.get_or_init(|| RandomState::new().hash_one(FAST_SEED) | 1)
++}
++
++impl Default for FastHasher {
++    fn default() -> Self {
++        FastHasher(fast_seed())
++    }
++}
 +
 +impl FastHasher {
 +    fn add(&mut self, value: u64) {
@@ -7290,7 +8221,7 @@ index 0000000..7a55b90
 +
 +pub(super) struct Hub {
 +    state: Mutex<HubState>,
-+    budget: Arc<Semaphore>,
++    budget: Arc<AtomicUsize>,
 +    /// Woken when a reassembly slot is created, so the session
 +    /// watcher can sleep until that slot's expiry instead of
 +    /// discovering it on its next periodic tick.
@@ -7310,7 +8241,7 @@ index 0000000..7a55b90
 +                reserved: 0,
 +                closed: false,
 +            }),
-+            budget: Arc::new(Semaphore::new(QUEUE_BYTES)),
++            budget: Arc::new(AtomicUsize::new(0)),
 +            slot_wake: Arc::new(Notify::new()),
 +            queue_dropped: AtomicU64::new(0),
 +            budget_dropped: AtomicU64::new(0),
@@ -7348,9 +8279,28 @@ index 0000000..7a55b90
 +        )
 +    }
 +
-+    fn reserve(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
-+        let units = u32::try_from(bytes).ok()?.max(1);
-+        self.budget.clone().try_acquire_many_owned(units).ok()
++    fn reserve(&self, bytes: usize) -> Option<Permit> {
++        let bytes = bytes.max(1);
++        let mut used = self.budget.load(Ordering::Acquire);
++        loop {
++            if used.saturating_add(bytes) > QUEUE_BYTES {
++                return None;
++            }
++            match self.budget.compare_exchange_weak(
++                used,
++                used + bytes,
++                Ordering::AcqRel,
++                Ordering::Acquire,
++            ) {
++                Ok(_) => {
++                    return Some(Permit {
++                        budget: self.budget.clone(),
++                        bytes,
++                    });
++                }
++                Err(actual) => used = actual,
++            }
++        }
 +    }
 +
 +    /// Registers a flow's route before its FlowStart is written; datagrams
@@ -7389,19 +8339,43 @@ index 0000000..7a55b90
 +    }
 +
 +    fn remove(&self, flow_id: u32) {
-+        let mut state = lock(&self.state);
-+        if let Some(route) = state.routes.remove(&flow_id) {
-+            route.cancelled.store(true, Ordering::Release);
-+            route.wake.notify_waiters();
++        remove_route(&mut lock(&self.state), flow_id);
++    }
++
++    /// Assemble a completed fragment packet after the hub lock
++    /// dropped (only slot bookkeeping ran under it), then queue it
++    /// under the lock again, re-checking that this exact route is
++    /// still live: a CLOSE that landed during assembly wins and the
++    /// packet drops instead of queueing behind the receiver's
++    /// BrokenPipe — the same ordering the DATA path gets from
++    /// queueing under the lock.
++    fn queue_reassembled(
++        &self,
++        flow_id: u32,
++        sender: mpsc::Sender<Budgeted>,
++        pieces: Vec<Option<Bytes>>,
++        permit: Permit,
++    ) {
++        let total: usize = pieces.iter().flatten().map(Bytes::len).sum();
++        let mut body = Vec::with_capacity(total);
++        for piece in pieces.into_iter().flatten() {
++            body.extend_from_slice(&piece);
 +        }
-+        let removed: usize = state
-+            .slots
-+            .iter()
-+            .filter(|(key, _)| key.0 == flow_id)
-+            .map(|(_, slot)| usize::from(slot.total_len))
-+            .sum();
-+        state.slots.retain(|key, _| key.0 != flow_id);
-+        state.reserved = state.reserved.saturating_sub(removed);
++        let packet = Budgeted {
++            body: Bytes::from(body),
++            _permit: permit,
++        };
++        let state = lock(&self.state);
++        let live = matches!(
++            state.routes.get(&flow_id),
++            Some(route)
++                if route.sender.same_channel(&sender)
++                    && route.ready.load(Ordering::Acquire)
++                    && !route.cancelled.load(Ordering::Acquire)
++        );
++        if live && sender.try_send(packet).is_err() {
++            self.queue_dropped.fetch_add(1, Ordering::Relaxed);
++        }
 +    }
 +
 +    fn expire(state: &mut HubState, now: Instant) {
@@ -7417,11 +8391,24 @@ index 0000000..7a55b90
 +    }
 +}
 +
-+/// A dispatched packet ready to queue, or reassembly pieces whose
-+/// body the caller assembles outside the hub lock.
-+enum Pieces {
-+    Ready(Budgeted),
-+    Fragments(Vec<Option<Bytes>>, OwnedSemaphorePermit),
++/// Remove a flow's route, not just cancel it: dropping the sender
++/// wakes a parked `poll_recv`, which drains what is queued and then
++/// ends, as upstream's cancel does. The flow's reassembly slots and
++/// budget go with it. The caller holds the hub lock, so the removal
++/// orders against dispatch queueing.
++fn remove_route(state: &mut HubState, flow_id: u32) {
++    if let Some(route) = state.routes.remove(&flow_id) {
++        route.cancelled.store(true, Ordering::Release);
++        route.wake.notify_waiters();
++    }
++    let removed: usize = state
++        .slots
++        .iter()
++        .filter(|(key, _)| key.0 == flow_id)
++        .map(|(_, slot)| usize::from(slot.total_len))
++        .sum();
++    state.slots.retain(|key, _| key.0 != flow_id);
++    state.reserved = state.reserved.saturating_sub(removed);
 +}
 +
 +impl DatagramHub for Hub {
@@ -7430,43 +8417,51 @@ index 0000000..7a55b90
 +            return;
 +        };
 +        let flow_id = frame.flow_id();
-+        // Reserve a DATA body's budget before taking the hub lock; the
-+        // semaphore is the contended part, the route check is not.
++        // Reserve a DATA body's budget before taking the hub lock;
++        // the atomic counter is the contended part, the route check
++        // is not.
 +        let reserved = match &frame {
 +            DatagramFrame::Data { payload, .. } => Some(self.reserve(payload.end - payload.start)),
 +            _ => None,
 +        };
-+        // The hot DATA path only clones the route's sender under the
-+        // lock and queues outside it, so a full flow queue or a slow
-+        // receiver never stalls other flows' dispatch. A CLOSE racing
-+        // this dispatch may still see this packet queued; the
-+        // receiver drains queued packets before ending, which is the
-+        // same order upstream's cancel produces.
-+        let packet = {
++        // Queueing a DATA packet happens under the hub lock, the
++        // same lock CLOSE, route removal and cancel take to end a
++        // flow. That ordering is what closes the poll_recv race: a
++        // packet is either queued before the flow ends — and the
++        // receiver drains it before BrokenPipe — or the route is
++        // already gone or cancelled and it drops here. No packet
++        // can land in the channel after the receiver has decided
++        // the flow is over. `try_send` never blocks, so holding
++        // the lock across it costs a wake, not a stall.
++        let completed = {
 +            let mut state = lock(&self.state);
-+            let sender = match state.routes.get(&flow_id) {
++            let route = match state.routes.get(&flow_id) {
 +                Some(route)
 +                    if route.ready.load(Ordering::Acquire)
 +                        && !route.cancelled.load(Ordering::Acquire) =>
 +                {
-+                    route.sender.clone()
++                    route
 +                }
 +                _ => return,
 +            };
 +            match frame {
-+                DatagramFrame::Data { payload, .. } => match reserved.flatten() {
-+                    Some(permit) => Some((
-+                        sender,
-+                        Pieces::Ready(Budgeted {
-+                            body: datagram.slice(payload),
-+                            _permit: permit,
-+                        }),
-+                    )),
-+                    None => {
-+                        self.budget_dropped.fetch_add(1, Ordering::Relaxed);
-+                        None
++                DatagramFrame::Data { payload, .. } => {
++                    match reserved.flatten() {
++                        Some(permit) => {
++                            let packet = Budgeted {
++                                body: datagram.slice(payload),
++                                _permit: permit,
++                            };
++                            if route.sender.try_send(packet).is_err() {
++                                self.queue_dropped.fetch_add(1, Ordering::Relaxed);
++                            }
++                        }
++                        None => {
++                            self.budget_dropped.fetch_add(1, Ordering::Relaxed);
++                        }
 +                    }
-+                },
++                    None
++                }
 +                DatagramFrame::Fragment {
 +                    packet_id,
 +                    index,
@@ -7474,64 +8469,30 @@ index 0000000..7a55b90
 +                    total_len,
 +                    payload,
 +                    ..
-+                } => reassemble(
-+                    self,
-+                    &mut state,
-+                    flow_id,
-+                    Fragment {
-+                        packet_id,
-+                        index,
-+                        count,
-+                        total_len,
-+                        payload: datagram.slice(payload),
-+                    },
-+                )
-+                .map(|(pieces, permit)| (sender, Pieces::Fragments(pieces, permit))),
++                } => {
++                    let sender = route.sender.clone();
++                    reassemble(
++                        self,
++                        &mut state,
++                        flow_id,
++                        Fragment {
++                            packet_id,
++                            index,
++                            count,
++                            total_len,
++                            payload: datagram.slice(payload),
++                        },
++                    )
++                    .map(|(pieces, permit)| (sender, pieces, permit))
++                }
 +                DatagramFrame::Close { .. } => {
-+                    // Remove the route, not just cancel it: dropping
-+                    // the sender wakes a parked `poll_recv`, which
-+                    // drains what is queued and then ends, as
-+                    // upstream's cancel does. The flow's reassembly
-+                    // slots and budget go with it.
-+                    if let Some(route) = state.routes.remove(&flow_id) {
-+                        route.cancelled.store(true, Ordering::Release);
-+                        route.wake.notify_waiters();
-+                    }
-+                    let removed: usize = state
-+                        .slots
-+                        .iter()
-+                        .filter(|(key, _)| key.0 == flow_id)
-+                        .map(|(_, slot)| usize::from(slot.total_len))
-+                        .sum();
-+                    state.slots.retain(|key, _| key.0 != flow_id);
-+                    state.reserved = state.reserved.saturating_sub(removed);
++                    remove_route(&mut state, flow_id);
 +                    None
 +                }
 +            }
 +        };
-+        // Reassembly body assembly runs here, after the hub lock
-+        // dropped; only slot bookkeeping ran under it.
-+        let packet = packet.map(|(sender, pieces)| {
-+            let packet = match pieces {
-+                Pieces::Ready(packet) => packet,
-+                Pieces::Fragments(pieces, permit) => {
-+                    let total: usize = pieces.iter().flatten().map(Bytes::len).sum();
-+                    let mut body = Vec::with_capacity(total);
-+                    for piece in pieces.into_iter().flatten() {
-+                        body.extend_from_slice(&piece);
-+                    }
-+                    Budgeted {
-+                        body: Bytes::from(body),
-+                        _permit: permit,
-+                    }
-+                }
-+            };
-+            (sender, packet)
-+        });
-+        if let Some((sender, packet)) = packet
-+            && sender.try_send(packet).is_err()
-+        {
-+            self.queue_dropped.fetch_add(1, Ordering::Relaxed);
++        if let Some((sender, pieces, permit)) = completed {
++            self.queue_reassembled(flow_id, sender, pieces, permit);
 +        }
 +    }
 +
@@ -7566,7 +8527,7 @@ index 0000000..7a55b90
 +    state: &mut HubState,
 +    flow_id: u32,
 +    fragment: Fragment,
-+) -> Option<(Vec<Option<Bytes>>, OwnedSemaphorePermit)> {
++) -> Option<(Vec<Option<Bytes>>, Permit)> {
 +    let now = Instant::now();
 +    Hub::expire(state, now);
 +    let key = (flow_id, fragment.packet_id);
@@ -7681,7 +8642,17 @@ index 0000000..7a55b90
 +    }
 +
 +    pub(super) fn cancel(&self) {
-+        self.cancelled.store(true, Ordering::Release);
++        // Under the hub lock when the hub is still there, so the
++        // flag orders against dispatch queueing exactly as route
++        // removal does: a packet queued before this cancel drains
++        // before BrokenPipe, and none queues after it. With no hub
++        // left there is no dispatch to order against.
++        if let Some(hub) = self.hub.upgrade() {
++            let _state = lock(&hub.state);
++            self.cancelled.store(true, Ordering::Release);
++        } else {
++            self.cancelled.store(true, Ordering::Release);
++        }
 +        self.wake.notify_waiters();
 +    }
 +
@@ -7724,11 +8695,311 @@ index 0000000..7a55b90
 +    }
 +}
 +
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test code")]
++mod tests {
++    use super::packets::next_packet_id;
++    use super::*;
++    use crate::nowhere::wire::{DatagramKind, Target, datagram_header, encode_fragment_header};
++
++    fn body(target: &Target, payload: &[u8]) -> Vec<u8> {
++        let mut body = Vec::new();
++        target.encode_into(&mut body).unwrap();
++        body.extend_from_slice(payload);
++        body
++    }
++
++    fn data_frame(flow_id: u32, body: &[u8]) -> Bytes {
++        let mut frame = datagram_header(DatagramKind::Data, flow_id).to_vec();
++        frame.extend_from_slice(body);
++        Bytes::from(frame)
++    }
++
++    fn fragment_frame(
++        flow_id: u32,
++        packet_id: u32,
++        index: u8,
++        count: u8,
++        total: &[u8],
++        chunk: usize,
++    ) -> Bytes {
++        let start = usize::from(index) * chunk;
++        let piece = total.get(start..(start + chunk).min(total.len())).unwrap();
++        let header = encode_fragment_header(
++            flow_id,
++            packet_id,
++            index,
++            count,
++            u16::try_from(total.len()).unwrap(),
++        )
++        .unwrap();
++        let mut frame = header.to_vec();
++        frame.extend_from_slice(piece);
++        Bytes::from(frame)
++    }
++
++    #[test]
++    fn routes_drop_until_ready_and_for_unknown_flows() {
++        let hub = Arc::new(Hub::new());
++        let (route, mut receiver) = hub.register(3).unwrap();
++        let payload = body(&Target::Ip("1.2.3.4".parse().unwrap(), 53), b"dns");
++        hub.dispatch(&data_frame(3, &payload));
++        hub.dispatch(&data_frame(4, &payload));
++        assert!(receiver.try_recv().is_err(), "not ready yet");
++        route.activate();
++        hub.dispatch(&data_frame(3, &payload));
++        // CLOSE removes the route: what is queued still drains, then
++        // the channel is disconnected so a parked receiver ends instead
++        // of waiting forever; later datagrams drop.
++        hub.dispatch(&Bytes::copy_from_slice(&datagram_header(
++            DatagramKind::Close,
++            3,
++        )));
++        assert!(route.cancelled());
++        let got = receiver.try_recv().unwrap();
++        assert_eq!(got.body.as_ref(), payload.as_slice());
++        hub.dispatch(&data_frame(3, &payload));
++        assert!(matches!(
++            receiver.try_recv(),
++            Err(mpsc::error::TryRecvError::Disconnected)
++        ));
++        // The flow id is free to register again.
++        assert!(hub.register(3).is_some());
++    }
++
++    #[test]
++    fn packet_ids_wrap_without_zero_or_rewind() {
++        let counter = std::sync::atomic::AtomicU32::new(u32::MAX - 1);
++        assert_eq!(next_packet_id(&counter), u32::MAX - 1);
++        assert_eq!(next_packet_id(&counter), u32::MAX);
++        assert_eq!(next_packet_id(&counter), 1);
++        assert_eq!(next_packet_id(&counter), 2);
++    }
++
++    #[test]
++    fn expire_slots_releases_the_budget_without_new_fragments() {
++        let hub = Arc::new(Hub::new());
++        let (route, _receiver) = hub.register(1).unwrap();
++        route.activate();
++        let total = body(
++            &Target::Ip("1.2.3.4".parse().unwrap(), 53),
++            &vec![7u8; 2500],
++        );
++        hub.dispatch(&fragment_frame(1, 9, 0, 3, &total, 1000));
++        assert!(hub.next_slot_expiry().is_some());
++        // Age the slot past its TTL, then tick: no new fragment arrives.
++        {
++            let mut state = lock(&hub.state);
++            for slot in state.slots.values_mut() {
++                slot.created -= REASSEMBLY_TTL + Duration::from_secs(1);
++            }
++        }
++        hub.expire_slots();
++        assert!(hub.next_slot_expiry().is_none());
++        assert_eq!(lock(&hub.state).reserved, 0);
++    }
++
++    #[test]
++    fn fragments_reassemble_out_of_order_and_conflicts_drop_the_slot() {
++        let hub = Arc::new(Hub::new());
++        let (route, mut receiver) = hub.register(1).unwrap();
++        route.activate();
++        let total = body(&Target::Domain("example.com".into(), 443), &vec![7u8; 2500]);
++        let chunk = 1000;
++        let count = u8::try_from(total.len().div_ceil(chunk)).unwrap();
++        for index in [2u8, 0, 1] {
++            hub.dispatch(&fragment_frame(1, 9, index, count, &total, chunk));
++        }
++        let got = receiver.try_recv().unwrap();
++        assert_eq!(got.body.as_ref(), total.as_slice());
++
++        // A duplicate fragment with different bytes kills the slot, so the
++        // remaining fragment cannot complete the packet.
++        hub.dispatch(&fragment_frame(1, 10, 0, count, &total, chunk));
++        let mut wrong = fragment_frame(1, 10, 0, count, &total, chunk).to_vec();
++        *wrong.last_mut().unwrap() ^= 0xff;
++        hub.dispatch(&Bytes::from(wrong));
++        for index in 1..count {
++            hub.dispatch(&fragment_frame(1, 10, index, count, &total, chunk));
++        }
++        assert!(receiver.try_recv().is_err());
++    }
++
++    #[test]
++    fn duplicate_route_registration_is_refused() {
++        let hub = Arc::new(Hub::new());
++        let (_route, _receiver) = hub.register(1).unwrap();
++        assert!(hub.register(1).is_none());
++    }
++
++    #[test]
++    fn budget_cap_is_exact_and_released_on_drop() {
++        let hub = Hub::new();
++        let whole = hub.reserve(QUEUE_BYTES).unwrap();
++        assert!(hub.reserve(1).is_none(), "cap reached");
++        drop(whole);
++        let one = hub.reserve(1).unwrap();
++        assert!(hub.reserve(QUEUE_BYTES).is_none());
++        drop(one);
++        assert!(hub.reserve(QUEUE_BYTES).is_some());
++    }
++
++    #[test]
++    fn budget_never_overshoots_under_concurrent_reserve() {
++        let hub = Arc::new(Hub::new());
++        let admitted = Arc::new(AtomicUsize::new(0));
++        let mut joins = Vec::new();
++        for _ in 0..8 {
++            let hub = hub.clone();
++            let admitted = admitted.clone();
++            joins.push(std::thread::spawn(move || {
++                let mut held = Vec::new();
++                while let Some(permit) = hub.reserve(64 * 1024) {
++                    admitted.fetch_add(64 * 1024, Ordering::Relaxed);
++                    held.push(permit);
++                }
++                held
++            }));
++        }
++        let held: Vec<_> = joins
++            .into_iter()
++            .flat_map(|join| join.join().unwrap())
++            .collect();
++        assert_eq!(admitted.load(Ordering::Relaxed), QUEUE_BYTES);
++        drop(held);
++        assert!(hub.reserve(QUEUE_BYTES).is_some(), "all released");
++    }
++
++    #[test]
++    fn queued_packets_all_drain_before_close_ends_the_flow() {
++        // R2-N7 regression: everything queued before CLOSE drains,
++        // in order, and only then does the channel end.
++        let hub = Arc::new(Hub::new());
++        let (route, mut receiver) = hub.register(5).unwrap();
++        route.activate();
++        for i in 0..3u8 {
++            let payload = body(&Target::Ip("1.2.3.4".parse().unwrap(), 53), &[i]);
++            hub.dispatch(&data_frame(5, &payload));
++        }
++        hub.dispatch(&Bytes::copy_from_slice(&datagram_header(
++            DatagramKind::Close,
++            5,
++        )));
++        for i in 0..3u8 {
++            let got = receiver.try_recv().unwrap();
++            assert_eq!(got.body.last(), Some(&i));
++        }
++        assert!(matches!(
++            receiver.try_recv(),
++            Err(mpsc::error::TryRecvError::Disconnected)
++        ));
++    }
++
++    #[test]
++    fn cancel_orders_against_dispatch_queueing() {
++        // A packet queued before cancel stays queued for the
++        // receiver to drain; dispatch after cancel drops.
++        let hub = Arc::new(Hub::new());
++        let (route, mut receiver) = hub.register(6).unwrap();
++        route.activate();
++        let payload = body(&Target::Ip("1.2.3.4".parse().unwrap(), 53), b"a");
++        hub.dispatch(&data_frame(6, &payload));
++        route.cancel();
++        hub.dispatch(&data_frame(6, &payload));
++        assert_eq!(
++            receiver.try_recv().unwrap().body.as_ref(),
++            payload.as_slice()
++        );
++        assert!(matches!(
++            receiver.try_recv(),
++            Err(mpsc::error::TryRecvError::Empty)
++        ));
++    }
++
++    #[test]
++    fn fast_hasher_seed_is_process_random_and_stable() {
++        assert_ne!(fast_seed(), 0);
++        assert_eq!(fast_seed(), fast_seed());
++        let hash = |value: u32| {
++            let mut hasher = FastHasher::default();
++            hasher.write_u32(value);
++            hasher.finish()
++        };
++        assert_eq!(hash(42), hash(42), "same process, same hash");
++        assert_ne!(hash(42), hash(43));
++    }
++
++    /// Hub reserve and DATA dispatch cost. Ignored: a measurement,
++    /// not an assertion. Run with `--ignored --nocapture`
++    /// before/after hub changes.
++    #[test]
++    #[ignore = "measurement only"]
++    fn bench_hub_reserve_and_dispatch() {
++        let hub = Arc::new(Hub::new());
++        let started = std::time::Instant::now();
++        let rounds = 2_000_000usize;
++        for _ in 0..rounds {
++            let permit = hub.reserve(1200).unwrap();
++            drop(permit);
++        }
++        let elapsed = started.elapsed();
++        println!(
++            "hub reserve+drop: {rounds} in {elapsed:?} = {:.1} ns/op",
++            elapsed.as_nanos() as f64 / rounds as f64
++        );
++
++        let (route, mut receiver) = hub.register(1).unwrap();
++        route.activate();
++        let payload = body(
++            &Target::Ip("1.2.3.4".parse().unwrap(), 53),
++            &vec![7u8; 1200],
++        );
++        let frame = data_frame(1, &payload);
++        let rounds = 200_000usize;
++        let started = std::time::Instant::now();
++        for _ in 0..rounds {
++            hub.dispatch(&frame);
++            let _ = receiver.try_recv().unwrap();
++        }
++        let elapsed = started.elapsed();
++        println!(
++            "hub dispatch+drain: {rounds} in {elapsed:?} = {:.1} ns/op",
++            elapsed.as_nanos() as f64 / rounds as f64
++        );
++    }
++}
+diff --git a/crates/proxy/src/nowhere/datagram/packets.rs b/crates/proxy/src/nowhere/datagram/packets.rs
+new file mode 100644
+index 0000000..2510a45
+--- /dev/null
++++ b/crates/proxy/src/nowhere/datagram/packets.rs
+@@ -0,0 +1,273 @@
++// SPDX-License-Identifier: GPL-3.0-only
++//! One UDP flow's packet session on a QUIC connection: framing,
++//! fragmentation and the receive queue the hub routes into.
++
++use std::io;
++use std::sync::Mutex;
++use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
++use std::task::{Context, Poll, Waker};
++
++use bytes::Bytes;
++use concord_common::waiters::Ticket;
++use concord_common::{Address, PacketBuf, PacketSession};
++use tokio::sync::mpsc;
++
++use super::super::udp::{address_of, target_of};
++use super::super::wire::{
++    DatagramKind, FRAGMENT_HEADER_LEN, UDP_BODY_MAX, datagram_header, encode_fragment_header,
++};
++use super::{Budgeted, MAX_TARGET_LEN, RouteHandle};
++use crate::util::lock;
++
 +/// The datagrams of one UDP flow on a QUIC connection. Sending is the
 +/// synchronous `send_datagram` (oldest queued datagrams drop under
 +/// pressure, as in Hysteria2) rather than upstream's waiting send, which
 +/// the poll-based `PacketSession` cannot express.
-+pub(super) struct QuicPackets {
++pub(in super::super) struct QuicPackets {
 +    conn: quinn::Connection,
 +    flow_id: u32,
 +    packet_id: AtomicU32,
@@ -7740,7 +9011,7 @@ index 0000000..7a55b90
 +}
 +
 +impl QuicPackets {
-+    pub(super) fn new(
++    pub(in super::super) fn new(
 +        conn: quinn::Connection,
 +        flow_id: u32,
 +        route: RouteHandle,
@@ -7762,7 +9033,7 @@ index 0000000..7a55b90
 +
 +/// The next fragment packet_id, wrapping past `u32::MAX` back to 1
 +/// without ever handing out 0 or rewinding under concurrent senders.
-+fn next_packet_id(counter: &AtomicU32) -> u32 {
++pub(super) fn next_packet_id(counter: &AtomicU32) -> u32 {
 +    loop {
 +        let current = counter.load(Ordering::Relaxed);
 +        let next = if current == u32::MAX { 1 } else { current + 1 };
@@ -7917,13 +9188,14 @@ index 0000000..7a55b90
 +                        Poll::Pending => {
 +                            // A CLOSE or control-stream end removes the
 +                            // route and drops the sender, which wakes
-+                            // this poll through the channel; the flag
-+                            // check after registering the waker covers
-+                            // a cancel that raced the empty queue. A
-+                            // packet queued between the poll above and
-+                            // the flag check must still drain before
-+                            // BrokenPipe, so re-check the queue once
-+                            // before ending.
++                            // this poll through the channel. Dispatch
++                            // queues under the hub lock and ending a
++                            // flow takes the same lock, so once the
++                            // cancelled flag is visible every packet
++                            // that will ever queue is already queued:
++                            // one re-check drains the last of them
++                            // before BrokenPipe, and nothing can land
++                            // behind that decision.
 +                            *lock(&self.recv_waker) = Some(cx.waker().clone());
 +                            if self.closed.load(Ordering::Acquire) || self.route.cancelled() {
 +                                match receiver.try_recv() {
@@ -7940,7 +9212,8 @@ index 0000000..7a55b90
 +                    None => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
 +                }
 +            };
-+            let Some((target, used)) = super::wire::Target::decode_borrowed(&packet.body) else {
++            let Some((target, used)) = super::super::wire::Target::decode_borrowed(&packet.body)
++            else {
 +                continue;
 +            };
 +            buf.extend_from_slice(packet.body.get(used..).unwrap_or_default());
@@ -7972,143 +9245,6 @@ index 0000000..7a55b90
 +        // control stream ending. `close` is the explicit path.
 +        self.route.cancel();
 +        *lock(&self.incoming) = None;
-+    }
-+}
-+
-+#[cfg(test)]
-+#[allow(clippy::unwrap_used, reason = "test code")]
-+mod tests {
-+    use super::*;
-+    use crate::nowhere::wire::Target;
-+
-+    fn body(target: &Target, payload: &[u8]) -> Vec<u8> {
-+        let mut body = Vec::new();
-+        target.encode_into(&mut body).unwrap();
-+        body.extend_from_slice(payload);
-+        body
-+    }
-+
-+    fn data_frame(flow_id: u32, body: &[u8]) -> Bytes {
-+        let mut frame = datagram_header(DatagramKind::Data, flow_id).to_vec();
-+        frame.extend_from_slice(body);
-+        Bytes::from(frame)
-+    }
-+
-+    fn fragment_frame(
-+        flow_id: u32,
-+        packet_id: u32,
-+        index: u8,
-+        count: u8,
-+        total: &[u8],
-+        chunk: usize,
-+    ) -> Bytes {
-+        let start = usize::from(index) * chunk;
-+        let piece = total.get(start..(start + chunk).min(total.len())).unwrap();
-+        let header = encode_fragment_header(
-+            flow_id,
-+            packet_id,
-+            index,
-+            count,
-+            u16::try_from(total.len()).unwrap(),
-+        )
-+        .unwrap();
-+        let mut frame = header.to_vec();
-+        frame.extend_from_slice(piece);
-+        Bytes::from(frame)
-+    }
-+
-+    #[test]
-+    fn routes_drop_until_ready_and_for_unknown_flows() {
-+        let hub = Arc::new(Hub::new());
-+        let (route, mut receiver) = hub.register(3).unwrap();
-+        let payload = body(&Target::Ip("1.2.3.4".parse().unwrap(), 53), b"dns");
-+        hub.dispatch(&data_frame(3, &payload));
-+        hub.dispatch(&data_frame(4, &payload));
-+        assert!(receiver.try_recv().is_err(), "not ready yet");
-+        route.activate();
-+        hub.dispatch(&data_frame(3, &payload));
-+        // CLOSE removes the route: what is queued still drains, then
-+        // the channel is disconnected so a parked receiver ends instead
-+        // of waiting forever; later datagrams drop.
-+        hub.dispatch(&Bytes::copy_from_slice(&datagram_header(
-+            DatagramKind::Close,
-+            3,
-+        )));
-+        assert!(route.cancelled());
-+        let got = receiver.try_recv().unwrap();
-+        assert_eq!(got.body.as_ref(), payload.as_slice());
-+        hub.dispatch(&data_frame(3, &payload));
-+        assert!(matches!(
-+            receiver.try_recv(),
-+            Err(mpsc::error::TryRecvError::Disconnected)
-+        ));
-+        // The flow id is free to register again.
-+        assert!(hub.register(3).is_some());
-+    }
-+
-+    #[test]
-+    fn packet_ids_wrap_without_zero_or_rewind() {
-+        let counter = AtomicU32::new(u32::MAX - 1);
-+        assert_eq!(next_packet_id(&counter), u32::MAX - 1);
-+        assert_eq!(next_packet_id(&counter), u32::MAX);
-+        assert_eq!(next_packet_id(&counter), 1);
-+        assert_eq!(next_packet_id(&counter), 2);
-+    }
-+
-+    #[test]
-+    fn expire_slots_releases_the_budget_without_new_fragments() {
-+        let hub = Arc::new(Hub::new());
-+        let (route, _receiver) = hub.register(1).unwrap();
-+        route.activate();
-+        let total = body(
-+            &Target::Ip("1.2.3.4".parse().unwrap(), 53),
-+            &vec![7u8; 2500],
-+        );
-+        hub.dispatch(&fragment_frame(1, 9, 0, 3, &total, 1000));
-+        assert!(hub.next_slot_expiry().is_some());
-+        // Age the slot past its TTL, then tick: no new fragment arrives.
-+        {
-+            let mut state = lock(&hub.state);
-+            for slot in state.slots.values_mut() {
-+                slot.created -= REASSEMBLY_TTL + Duration::from_secs(1);
-+            }
-+        }
-+        hub.expire_slots();
-+        assert!(hub.next_slot_expiry().is_none());
-+        assert_eq!(lock(&hub.state).reserved, 0);
-+    }
-+
-+    #[test]
-+    fn fragments_reassemble_out_of_order_and_conflicts_drop_the_slot() {
-+        let hub = Arc::new(Hub::new());
-+        let (route, mut receiver) = hub.register(1).unwrap();
-+        route.activate();
-+        let total = body(&Target::Domain("example.com".into(), 443), &vec![7u8; 2500]);
-+        let chunk = 1000;
-+        let count = u8::try_from(total.len().div_ceil(chunk)).unwrap();
-+        for index in [2u8, 0, 1] {
-+            hub.dispatch(&fragment_frame(1, 9, index, count, &total, chunk));
-+        }
-+        let got = receiver.try_recv().unwrap();
-+        assert_eq!(got.body.as_ref(), total.as_slice());
-+
-+        // A duplicate fragment with different bytes kills the slot, so the
-+        // remaining fragment cannot complete the packet.
-+        hub.dispatch(&fragment_frame(1, 10, 0, count, &total, chunk));
-+        let mut wrong = fragment_frame(1, 10, 0, count, &total, chunk).to_vec();
-+        *wrong.last_mut().unwrap() ^= 0xff;
-+        hub.dispatch(&Bytes::from(wrong));
-+        for index in 1..count {
-+            hub.dispatch(&fragment_frame(1, 10, index, count, &total, chunk));
-+        }
-+        assert!(receiver.try_recv().is_err());
-+    }
-+
-+    #[test]
-+    fn duplicate_route_registration_is_refused() {
-+        let hub = Arc::new(Hub::new());
-+        let (_route, _receiver) = hub.register(1).unwrap();
-+        assert!(hub.register(1).is_none());
 +    }
 +}
 diff --git a/crates/proxy/src/nowhere/hash.rs b/crates/proxy/src/nowhere/hash.rs
@@ -8164,10 +9300,10 @@ index 0000000..19804e2
 +}
 diff --git a/crates/proxy/src/nowhere/masked.rs b/crates/proxy/src/nowhere/masked.rs
 new file mode 100644
-index 0000000..6f1c4ca
+index 0000000..7c0ef91
 --- /dev/null
 +++ b/crates/proxy/src/nowhere/masked.rs
-@@ -0,0 +1,214 @@
+@@ -0,0 +1,725 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +//! Morph-masked TLS byte stream for the TCP carrier: record-segmented
 +//! masking with appdata payload passed through without copying.
@@ -8176,7 +9312,7 @@ index 0000000..6f1c4ca
 +use std::pin::Pin;
 +use std::task::{Context, Poll};
 +
-+use concord_common::{BoxRead, BoxStream, BoxWrite, Stream, split_with_lock};
++use concord_common::{BoxRead, BoxStream, BoxWrite, Stream};
 +use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 +
 +use super::morph::TcpMasker;
@@ -8189,27 +9325,291 @@ index 0000000..6f1c4ca
 +    pub(super) pending_pos: usize,
 +}
 +
-+impl MaskedStream {
-+    fn poll_drain_pending(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-+        while self.pending_pos < self.pending.len() {
-+            let rest = self.pending.get(self.pending_pos..).unwrap_or_default();
-+            match Pin::new(&mut self.inner).poll_write(cx, rest) {
-+                Poll::Ready(Ok(0)) => {
-+                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
-+                }
-+                Poll::Ready(Ok(n)) => self.pending_pos += n,
-+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-+                Poll::Pending => return Poll::Pending,
++/// One run of a segmented write: masked bytes held in `pending`, or
++/// passthrough payload borrowed from the caller's buffer. `start` is
++/// the offset in the owning buffer.
++#[derive(Clone, Copy)]
++struct Segment {
++    masked: bool,
++    start: usize,
++    len: usize,
++}
++
++fn poll_drain_pending<W: AsyncWrite + Unpin>(
++    inner: &mut W,
++    pending: &mut Vec<u8>,
++    pending_pos: &mut usize,
++    cx: &mut Context<'_>,
++) -> Poll<io::Result<()>> {
++    while *pending_pos < pending.len() {
++        let rest = pending.get(*pending_pos..).unwrap_or_default();
++        match Pin::new(&mut *inner).poll_write(cx, rest) {
++            Poll::Ready(Ok(0)) => {
++                return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
 +            }
++            Poll::Ready(Ok(n)) => *pending_pos += n,
++            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
++            Poll::Pending => return Poll::Pending,
 +        }
-+        self.pending.clear();
-+        self.pending_pos = 0;
-+        // A Full-grade burst can grow `pending` to megabytes; do not
-+        // pin that capacity for the flow's lifetime once it drains.
-+        if self.pending.capacity() > 256 * 1024 {
-+            self.pending.shrink_to(64 * 1024);
++    }
++    pending.clear();
++    *pending_pos = 0;
++    // A Full-grade burst can grow `pending` to megabytes; do not
++    // pin that capacity for the flow's lifetime once it drains.
++    if pending.capacity() > 256 * 1024 {
++        pending.shrink_to(64 * 1024);
++    }
++    Poll::Ready(Ok(()))
++}
++
++fn poll_read_masked<R: AsyncRead + Unpin>(
++    inner: &mut R,
++    rx: &mut TcpMasker,
++    cx: &mut Context<'_>,
++    buf: &mut ReadBuf<'_>,
++) -> Poll<io::Result<()>> {
++    // Never read past the keystream limit: bytes beyond it could
++    // not be unmasked, and upstream ends the flow there.
++    if buf.remaining() == 0 {
++        return Poll::Ready(Ok(()));
++    }
++    let remaining = rx.remaining();
++    if remaining == 0 {
++        return Poll::Ready(Err(rx.exhausted()));
++    }
++    let allowed = usize::try_from(remaining.min(buf.remaining() as u64)).unwrap_or(usize::MAX);
++    let before = buf.filled().len();
++    let unfilled = buf.initialize_unfilled_to(allowed);
++    let mut inner_buf = ReadBuf::new(unfilled);
++    match Pin::new(&mut *inner).poll_read(cx, &mut inner_buf) {
++        Poll::Ready(Ok(())) => {
++            let count = inner_buf.filled().len();
++            if let Err(err) = rx.apply(inner_buf.filled_mut()) {
++                return Poll::Ready(Err(err));
++            }
++            buf.advance(count);
++            debug_assert_eq!(buf.filled().len(), before + count);
++            Poll::Ready(Ok(()))
 +        }
-+        Poll::Ready(Ok(()))
++        other => other,
++    }
++}
++
++/// Cut `data[..budget]` into alternating masked runs (copied into
++/// `pending` and masked there) and passthrough payload slices.
++/// Returns the segments, how many there are, and how much of
++/// `data` they cover.
++fn build_segments(
++    tx: &mut TcpMasker,
++    pending: &mut Vec<u8>,
++    data: &[u8],
++    budget: usize,
++) -> io::Result<([Segment; 128], usize, usize)> {
++    // 128 slices cover 64 records; the byte bound keeps a buffered
++    // tail (and a Full-grade masked copy) to one bounded chunk.
++    let mut segments = [Segment {
++        masked: false,
++        start: 0,
++        len: 0,
++    }; 128];
++    let mut count = 0usize;
++    let mut pos = 0usize;
++    while pos < budget && count < segments.len() && pos < 256 * 1024 {
++        let passthrough = tx.passthrough_len(budget - pos);
++        if passthrough > 0 {
++            if let Some(slot) = segments.get_mut(count) {
++                *slot = Segment {
++                    masked: false,
++                    start: pos,
++                    len: passthrough,
++                };
++            }
++            count += 1;
++            tx.advance_passthrough(passthrough);
++            pos += passthrough;
++            continue;
++        }
++        let masked = tx.masked_prefix_len(data.get(pos..budget).unwrap_or_default());
++        if masked == 0 {
++            break;
++        }
++        let start = pending.len();
++        pending.extend_from_slice(data.get(pos..pos + masked).unwrap_or_default());
++        if let Some(fresh) = pending.get_mut(start..)
++            && let Err(err) = tx.apply(fresh)
++        {
++            // The masker refused (poisoned keystream); the stream is
++            // unusable either way, and nothing was consumed.
++            pending.truncate(start);
++            return Err(err);
++        }
++        if let Some(slot) = segments.get_mut(count) {
++            *slot = Segment {
++                masked: true,
++                start,
++                len: masked,
++            };
++        }
++        count += 1;
++        pos += masked;
++    }
++    Ok((segments, count, pos))
++}
++
++/// The unwritten wire suffix past `written`, in order: masked
++/// runs copy from `pending`, payload runs from `data` (the one
++/// payload copy, only under backpressure).
++fn unwritten_suffix(
++    segments: &[Segment],
++    pending: &[u8],
++    data: &[u8],
++    written: usize,
++    total: usize,
++) -> Vec<u8> {
++    let mut tail = Vec::with_capacity(total - written);
++    let mut skip = written;
++    for segment in segments {
++        if skip >= segment.len {
++            skip -= segment.len;
++            continue;
++        }
++        let (from, len) = (segment.start + skip, segment.len - skip);
++        skip = 0;
++        tail.extend_from_slice(if segment.masked {
++            pending.get(from..from + len).unwrap_or_default()
++        } else {
++            data.get(from..from + len).unwrap_or_default()
++        });
++    }
++    tail
++}
++
++/// Segmented multi-record write. The whole presented run (bounded by
++/// segment count and bytes, so one call's buffering stays bounded) is
++/// cut into alternating masked runs — record headers and non-appdata
++/// records, copied into `pending` and masked there — and passthrough
++/// appdata payload slices borrowed from `data`, then handed to the
++/// inner stream as one vectored write, repeated while it makes
++/// progress. Payload bytes are copied only when the inner stream
++/// stops part-way: the unwritten wire suffix is then held in
++/// `pending` and the segmented plaintext counts as consumed, the
++/// buffered-writer shape the `Stream` contract allows (callers flush
++/// before switching to reading). The next write, flush or shutdown
++/// drains `pending` first and pends until it does, which is where
++/// backpressure applies; nothing is ever masked twice and wire order
++/// is exact under partial writes.
++#[allow(clippy::too_many_arguments, reason = "the write half's fields")]
++fn poll_write_masked<W: AsyncWrite + Unpin>(
++    inner: &mut W,
++    tx: &mut TcpMasker,
++    pending: &mut Vec<u8>,
++    pending_pos: &mut usize,
++    cx: &mut Context<'_>,
++    data: &[u8],
++) -> Poll<io::Result<usize>> {
++    if *pending_pos < pending.len() {
++        match poll_drain_pending(inner, pending, pending_pos, cx) {
++            Poll::Ready(Ok(())) => {}
++            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
++            // Backpressure: the masked tail has not reached the wire,
++            // so no new plaintext is consumed yet.
++            Poll::Pending => return Poll::Pending,
++        }
++    }
++    if data.is_empty() {
++        return Poll::Ready(Ok(0));
++    }
++    let remaining = tx.remaining();
++    if remaining == 0 {
++        return Poll::Ready(Err(tx.exhausted()));
++    }
++    // Never segment past the keystream limit; the caller re-presents
++    // the rest and gets the exhausted error then, as upstream ends
++    // the flow at the limit.
++    let budget = data
++        .len()
++        .min(usize::try_from(remaining).unwrap_or(usize::MAX));
++    let (segments, count, pos) = match build_segments(tx, pending, data, budget) {
++        Ok(built) => built,
++        Err(err) => return Poll::Ready(Err(err)),
++    };
++    if pos == 0 {
++        return Poll::Ready(Err(tx.exhausted()));
++    }
++    let segments = segments.get(..count).unwrap_or_default();
++    let total: usize = segments.iter().map(|segment| segment.len).sum();
++    debug_assert_eq!(total, pos);
++    let mut written = 0usize;
++    let outcome = loop {
++        if written >= total {
++            break Poll::Ready(Ok(()));
++        }
++        // Rebuild the slice list past `written`; partial writes are
++        // the rare path, the common one builds it once.
++        let mut slices = [io::IoSlice::new(&[]); 128];
++        let mut slice_count = 0usize;
++        let mut skip = written;
++        for segment in segments {
++            if skip >= segment.len {
++                skip -= segment.len;
++                continue;
++            }
++            let (from, len) = (segment.start + skip, segment.len - skip);
++            skip = 0;
++            if let Some(slot) = slices.get_mut(slice_count) {
++                *slot = io::IoSlice::new(if segment.masked {
++                    pending.get(from..from + len).unwrap_or_default()
++                } else {
++                    data.get(from..from + len).unwrap_or_default()
++                });
++            }
++            slice_count += 1;
++        }
++        match Pin::new(&mut *inner)
++            .poll_write_vectored(cx, slices.get(..slice_count).unwrap_or_default())
++        {
++            Poll::Ready(Ok(0)) | Poll::Pending => break Poll::Pending,
++            Poll::Ready(Ok(n)) => written += n.min(total - written),
++            Poll::Ready(Err(err)) => break Poll::Ready(Err(err)),
++        }
++    };
++    if written >= total {
++        pending.clear();
++        *pending_pos = 0;
++        if pending.capacity() > 256 * 1024 {
++            pending.shrink_to(64 * 1024);
++        }
++        return Poll::Ready(Ok(pos));
++    }
++    *pending = unwritten_suffix(segments, pending, data, written, total);
++    *pending_pos = 0;
++    match outcome {
++        Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
++        _ => Poll::Ready(Ok(pos)),
++    }
++}
++
++fn poll_flush_masked<W: AsyncWrite + Unpin>(
++    inner: &mut W,
++    pending: &mut Vec<u8>,
++    pending_pos: &mut usize,
++    cx: &mut Context<'_>,
++) -> Poll<io::Result<()>> {
++    match poll_drain_pending(inner, pending, pending_pos, cx) {
++        Poll::Ready(Ok(())) => Pin::new(&mut *inner).poll_flush(cx),
++        other => other,
++    }
++}
++
++fn poll_shutdown_masked<W: AsyncWrite + Unpin>(
++    inner: &mut W,
++    pending: &mut Vec<u8>,
++    pending_pos: &mut usize,
++    cx: &mut Context<'_>,
++) -> Poll<io::Result<()>> {
++    match poll_drain_pending(inner, pending, pending_pos, cx) {
++        Poll::Ready(Ok(())) => Pin::new(&mut *inner).poll_shutdown(cx),
++        other => other,
 +    }
 +}
 +
@@ -8220,31 +9620,7 @@ index 0000000..6f1c4ca
 +        buf: &mut ReadBuf<'_>,
 +    ) -> Poll<io::Result<()>> {
 +        let this = self.get_mut();
-+        // Never read past the keystream limit: bytes beyond it could
-+        // not be unmasked, and upstream ends the flow there.
-+        if buf.remaining() == 0 {
-+            return Poll::Ready(Ok(()));
-+        }
-+        let remaining = this.rx.remaining();
-+        if remaining == 0 {
-+            return Poll::Ready(Err(this.rx.exhausted()));
-+        }
-+        let allowed = usize::try_from(remaining.min(buf.remaining() as u64)).unwrap_or(usize::MAX);
-+        let before = buf.filled().len();
-+        let unfilled = buf.initialize_unfilled_to(allowed);
-+        let mut inner_buf = ReadBuf::new(unfilled);
-+        match Pin::new(&mut this.inner).poll_read(cx, &mut inner_buf) {
-+            Poll::Ready(Ok(())) => {
-+                let count = inner_buf.filled().len();
-+                if let Err(err) = this.rx.apply(inner_buf.filled_mut()) {
-+                    return Poll::Ready(Err(err));
-+                }
-+                buf.advance(count);
-+                debug_assert_eq!(buf.filled().len(), before + count);
-+                Poll::Ready(Ok(()))
-+            }
-+            other => other,
-+        }
++        poll_read_masked(&mut this.inner, &mut this.rx, cx, buf)
 +    }
 +}
 +
@@ -8255,121 +9631,99 @@ index 0000000..6f1c4ca
 +        data: &[u8],
 +    ) -> Poll<io::Result<usize>> {
 +        let this = self.get_mut();
-+        if this.pending_pos < this.pending.len() {
-+            match this.poll_drain_pending(cx) {
-+                Poll::Ready(Ok(())) => {}
-+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-+                // Backpressure: the masked tail has not reached the wire,
-+                // so no new plaintext is consumed yet.
-+                Poll::Pending => return Poll::Pending,
-+            }
-+        }
-+        if data.is_empty() {
-+            return Poll::Ready(Ok(0));
-+        }
-+        // Core application_data payload is not masked; write it straight
-+        // from the caller's buffer instead of copying it through
-+        // `pending`. Only the payload the masker is already inside
-+        // qualifies, so headers still take the masked path.
-+        let passthrough = this.tx.passthrough_len(data.len());
-+        if passthrough > 0 {
-+            let take = passthrough.min(usize::try_from(this.tx.remaining()).unwrap_or(usize::MAX));
-+            if take == 0 {
-+                return Poll::Ready(Err(this.tx.exhausted()));
-+            }
-+            return match Pin::new(&mut this.inner)
-+                .poll_write(cx, data.get(..take).unwrap_or_default())
-+            {
-+                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero))),
-+                Poll::Ready(Ok(n)) => {
-+                    this.tx.advance_passthrough(n);
-+                    Poll::Ready(Ok(n))
-+                }
-+                other => other,
-+            };
-+        }
-+        let remaining = this.tx.remaining();
-+        if remaining == 0 {
-+            return Poll::Ready(Err(this.tx.exhausted()));
-+        }
-+        // Segment the write at the first passthrough payload: copy and
-+        // mask only the masked run (headers, handshake records), then
-+        // one vectored write of [masked run, payload slice]. The
-+        // payload is consumed only as far as it actually reaches the
-+        // wire; the masked run is consumed whole, held in `pending`
-+        // if the write stops inside it. Never masked twice.
-+        let masked = this
-+            .tx
-+            .masked_prefix_len(data)
-+            .min(usize::try_from(remaining).unwrap_or(usize::MAX));
-+        if masked == 0 {
-+            return Poll::Ready(Err(this.tx.exhausted()));
-+        }
-+        this.pending
-+            .extend_from_slice(data.get(..masked).unwrap_or_default());
-+        let start = this.pending.len() - masked;
-+        if let Some(fresh) = this.pending.get_mut(start..)
-+            && let Err(err) = this.tx.apply(fresh)
-+        {
-+            return Poll::Ready(Err(err));
-+        }
-+        // Payload bytes after the masked run that pass through, capped
-+        // by the keystream budget left after the masked run.
-+        let payload = this
-+            .tx
-+            .passthrough_len(data.len() - masked)
-+            .min(usize::try_from(this.tx.remaining()).unwrap_or(usize::MAX));
-+        if payload == 0 {
-+            return match this.poll_drain_pending(cx) {
-+                // Consumed either way: written, or held masked in
-+                // `pending`. The next write pends until the held tail
-+                // drains, which is where backpressure applies.
-+                Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(masked)),
-+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-+            };
-+        }
-+        let slices = [
-+            io::IoSlice::new(this.pending.get(start..).unwrap_or_default()),
-+            io::IoSlice::new(data.get(masked..masked + payload).unwrap_or_default()),
-+        ];
-+        match Pin::new(&mut this.inner).poll_write_vectored(cx, &slices) {
-+            Poll::Ready(Ok(0)) => Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero))),
-+            Poll::Ready(Ok(n)) if n <= masked => {
-+                this.pending_pos = start + n;
-+                if n == masked {
-+                    this.pending.clear();
-+                    this.pending_pos = 0;
-+                }
-+                Poll::Ready(Ok(masked))
-+            }
-+            Poll::Ready(Ok(n)) => {
-+                this.pending.clear();
-+                this.pending_pos = 0;
-+                let sent = n - masked;
-+                this.tx.advance_passthrough(sent);
-+                Poll::Ready(Ok(masked + sent))
-+            }
-+            // Nothing reached the wire; the masked run stays pending
-+            // and the payload is re-presented by the caller.
-+            Poll::Pending => Poll::Ready(Ok(masked)),
-+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
-+        }
++        poll_write_masked(
++            &mut this.inner,
++            &mut this.tx,
++            &mut this.pending,
++            &mut this.pending_pos,
++            cx,
++            data,
++        )
 +    }
 +
 +    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 +        let this = self.get_mut();
-+        match this.poll_drain_pending(cx) {
-+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_flush(cx),
-+            other => other,
-+        }
++        poll_flush_masked(
++            &mut this.inner,
++            &mut this.pending,
++            &mut this.pending_pos,
++            cx,
++        )
 +    }
 +
 +    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
 +        let this = self.get_mut();
-+        match this.poll_drain_pending(cx) {
-+            Poll::Ready(Ok(())) => Pin::new(&mut this.inner).poll_shutdown(cx),
-+            other => other,
-+        }
++        poll_shutdown_masked(
++            &mut this.inner,
++            &mut this.pending,
++            &mut this.pending_pos,
++            cx,
++        )
++    }
++}
++
++/// The read half of a split `MaskedStream`: its own masker over the
++/// inner read half, no lock shared with the writer.
++struct MaskedRead {
++    inner: BoxRead,
++    rx: TcpMasker,
++}
++
++impl AsyncRead for MaskedRead {
++    fn poll_read(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        buf: &mut ReadBuf<'_>,
++    ) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        poll_read_masked(&mut this.inner, &mut this.rx, cx, buf)
++    }
++}
++
++/// The write half of a split `MaskedStream`: its own masker and
++/// pending tail over the inner write half.
++struct MaskedWrite {
++    inner: BoxWrite,
++    tx: TcpMasker,
++    pending: Vec<u8>,
++    pending_pos: usize,
++}
++
++impl AsyncWrite for MaskedWrite {
++    fn poll_write(
++        self: Pin<&mut Self>,
++        cx: &mut Context<'_>,
++        data: &[u8],
++    ) -> Poll<io::Result<usize>> {
++        let this = self.get_mut();
++        poll_write_masked(
++            &mut this.inner,
++            &mut this.tx,
++            &mut this.pending,
++            &mut this.pending_pos,
++            cx,
++            data,
++        )
++    }
++
++    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        poll_flush_masked(
++            &mut this.inner,
++            &mut this.pending,
++            &mut this.pending_pos,
++            cx,
++        )
++    }
++
++    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++        let this = self.get_mut();
++        poll_shutdown_masked(
++            &mut this.inner,
++            &mut this.pending,
++            &mut this.pending_pos,
++            cx,
++        )
 +    }
 +}
 +
@@ -8378,26 +9732,313 @@ index 0000000..6f1c4ca
 +        default: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
 +            tcp, peer_addr, needs_handshake, direct, into_tcp);
 +
++    /// The directions share nothing but the inner stream — separate
++    /// maskers, and the pending tail is write-only — so the split is
++    /// the inner stream's own split with a masker per half, no lock
++    /// held across a poll. Where the inner stream itself falls back
++    /// to a locked split, that lock is the only one left.
 +    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
-+        split_with_lock(*self)
++        let this = *self;
++        let (read, write) = this.inner.into_split();
++        (
++            Box::new(MaskedRead {
++                inner: read,
++                rx: this.rx,
++            }),
++            Box::new(MaskedWrite {
++                inner: write,
++                tx: this.tx,
++                pending: this.pending,
++                pending_pos: this.pending_pos,
++            }),
++        )
++    }
++}
++
++#[cfg(test)]
++#[allow(clippy::unwrap_used, reason = "test code")]
++mod tests {
++    use super::*;
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    use std::time::Instant;
++
++    use tokio::io::{AsyncReadExt, AsyncWriteExt};
++
++    use super::super::morph::{MaskDirection, MorphCipher, MorphGrade, MorphKeys};
++
++    /// Inner stream that counts write calls and slices, so a bench run
++    /// shows how many vectored writes a shape costs, not just bytes/s.
++    struct Counting {
++        inner: tokio::io::DuplexStream,
++        calls: std::sync::Arc<AtomicUsize>,
++        slices: std::sync::Arc<AtomicUsize>,
++    }
++
++    impl AsyncRead for Counting {
++        fn poll_read(
++            self: Pin<&mut Self>,
++            cx: &mut Context<'_>,
++            buf: &mut ReadBuf<'_>,
++        ) -> Poll<io::Result<()>> {
++            Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
++        }
++    }
++
++    impl AsyncWrite for Counting {
++        fn poll_write(
++            self: Pin<&mut Self>,
++            cx: &mut Context<'_>,
++            buf: &[u8],
++        ) -> Poll<io::Result<usize>> {
++            self.calls.fetch_add(1, Ordering::Relaxed);
++            self.slices.fetch_add(1, Ordering::Relaxed);
++            Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
++        }
++
++        fn poll_write_vectored(
++            self: Pin<&mut Self>,
++            cx: &mut Context<'_>,
++            bufs: &[io::IoSlice<'_>],
++        ) -> Poll<io::Result<usize>> {
++            self.calls.fetch_add(1, Ordering::Relaxed);
++            self.slices.fetch_add(bufs.len(), Ordering::Relaxed);
++            Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
++        }
++
++        fn is_write_vectored(&self) -> bool {
++            true
++        }
++
++        fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Pin::new(&mut self.get_mut().inner).poll_flush(cx)
++        }
++
++        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
++            Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
++        }
++    }
++
++    impl Stream for Counting {}
++
++    fn masked_over(inner: BoxStream, keys: &MorphKeys) -> MaskedStream {
++        MaskedStream {
++            inner,
++            tx: TcpMasker::new(
++                MorphGrade::Core,
++                MaskDirection::Mask,
++                MorphCipher::Aes,
++                &keys.tcp.c2s,
++                &[9u8; 12],
++            ),
++            rx: TcpMasker::new(
++                MorphGrade::Core,
++                MaskDirection::Unmask,
++                MorphCipher::Aes,
++                &keys.tcp.s2c,
++                &[9u8; 12],
++            ),
++            pending: Vec::new(),
++            pending_pos: 0,
++        }
++    }
++
++    /// Multi-record write throughput over a duplex pair: each
++    /// `write_all` carries 16 application_data records of 16 KiB, the
++    /// shape a coalescing TLS writer hands down. Ignored: a
++    /// measurement, not an assertion. Run with `--ignored
++    /// --nocapture` before/after MaskedStream changes; the inner
++    /// write-call count is the deterministic part.
++    #[tokio::test]
++    #[ignore = "measurement only"]
++    async fn bench_masked_stream_multi_record_write() {
++        let keys = MorphKeys::derive(b"0123456789abcdef0123456789abcdef");
++        for records_per_write in [1usize, 16] {
++            let (near, mut far) = tokio::io::duplex(1 << 20);
++            let calls = std::sync::Arc::new(AtomicUsize::new(0));
++            let slices = std::sync::Arc::new(AtomicUsize::new(0));
++            let mut masked = masked_over(
++                Box::new(Counting {
++                    inner: near,
++                    calls: calls.clone(),
++                    slices: slices.clone(),
++                }),
++                &keys,
++            );
++            let mut chunk = Vec::new();
++            for _ in 0..records_per_write {
++                chunk.extend_from_slice(&[23, 3, 3, 0x40, 0x00]);
++                chunk.resize(chunk.len() + 16384, 0xab);
++            }
++            let writes = 16384 / records_per_write; // 256 MiB of payload
++            let total = writes * chunk.len();
++            let reader = tokio::spawn(async move {
++                let mut buf = vec![0u8; 1 << 16];
++                let mut got = 0usize;
++                while got < total {
++                    let n = far.read(&mut buf).await.unwrap();
++                    assert!(n > 0);
++                    got += n;
++                }
++                got
++            });
++            let started = Instant::now();
++            for _ in 0..writes {
++                masked.write_all(&chunk).await.unwrap();
++            }
++            masked.flush().await.unwrap();
++            let got = reader.await.unwrap();
++            let elapsed = started.elapsed();
++            assert_eq!(got, total);
++            println!(
++                "masked core write x{records_per_write} records/write: {} MiB in {elapsed:?} = {:.0} MiB/s, inner write calls {}, slices {}",
++                total >> 20,
++                total as f64 / elapsed.as_secs_f64() / 1_048_576.0,
++                calls.load(Ordering::Relaxed),
++                slices.load(Ordering::Relaxed),
++            );
++        }
++    }
++    fn records(count: usize, payload: usize) -> Vec<u8> {
++        let mut plain = Vec::new();
++        for i in 0..count {
++            let len = payload + i % 7;
++            plain.extend_from_slice(&[23, 3, 3, (len >> 8) as u8, len as u8]);
++            plain.extend((0..len).map(|j| (i + j) as u8));
++        }
++        plain
++    }
++
++    fn one_shot_masked(keys: &MorphKeys, plain: &[u8]) -> Vec<u8> {
++        let mut wire = plain.to_vec();
++        TcpMasker::new(
++            MorphGrade::Core,
++            MaskDirection::Mask,
++            MorphCipher::Aes,
++            &keys.tcp.c2s,
++            &[9u8; 12],
++        )
++        .apply(&mut wire)
++        .unwrap();
++        wire
++    }
++
++    #[tokio::test]
++    async fn multi_record_partial_writes_keep_wire_bytes_exact() {
++        // A tiny duplex buffer forces the vectored write to stop
++        // inside payloads and headers across many records; the held
++        // tail must still produce one-shot masking, byte for byte.
++        let keys = MorphKeys::derive(b"0123456789abcdef0123456789abcdef");
++        let mut plain = vec![22, 3, 1, 0, 4, 1, 2, 3, 4];
++        plain.extend_from_slice(&records(40, 300));
++        plain.extend_from_slice(&[21, 3, 3, 0, 2, 1, 0]);
++        plain.extend_from_slice(&records(3, 0));
++        let expected = one_shot_masked(&keys, &plain);
++
++        let (near, mut far) = tokio::io::duplex(8);
++        let mut masked = masked_over(Box::new(near), &keys);
++        let reader = tokio::spawn(async move {
++            let mut wire = Vec::new();
++            let mut buf = [0u8; 64];
++            loop {
++                let n = far.read(&mut buf).await.unwrap();
++                if n == 0 {
++                    break;
++                }
++                wire.extend_from_slice(&buf[..n]);
++                tokio::task::yield_now().await;
++            }
++            wire
++        });
++        masked.write_all(&plain).await.unwrap();
++        masked.flush().await.unwrap();
++        masked.shutdown().await.unwrap();
++        drop(masked);
++        assert_eq!(reader.await.unwrap(), expected);
++    }
++
++    #[tokio::test]
++    async fn buffered_tail_is_bounded_and_flush_drains_it() {
++        // Under backpressure one write may buffer its segmented tail,
++        // but no more than it presented; flush then delivers the
++        // exact wire bytes once the peer drains.
++        let keys = MorphKeys::derive(b"0123456789abcdef0123456789abcdef");
++        let plain = records(16, 16384);
++        let expected = one_shot_masked(&keys, &plain);
++        let (near, mut far) = tokio::io::duplex(1024);
++        let mut masked = masked_over(Box::new(near), &keys);
++        let accepted = masked.write(&plain).await.unwrap();
++        assert_eq!(accepted, plain.len());
++        assert!(
++            masked.pending.len() <= plain.len(),
++            "tail {} exceeds the presented write {}",
++            masked.pending.len(),
++            plain.len()
++        );
++        assert!(!masked.pending.is_empty(), "duplex filled, tail held");
++        let want = expected.len();
++        let reader = tokio::spawn(async move {
++            let mut wire = vec![0u8; want];
++            far.read_exact(&mut wire).await.unwrap();
++            wire
++        });
++        masked.flush().await.unwrap();
++        assert!(masked.pending.is_empty());
++        assert_eq!(reader.await.unwrap(), expected);
++    }
++
++    #[tokio::test]
++    async fn split_halves_mask_independently() {
++        // Both maskers on the c2s key so the far side can check and
++        // answer with one masker pair of its own.
++        let keys = MorphKeys::derive(b"0123456789abcdef0123456789abcdef");
++        let (near, mut far) = tokio::io::duplex(1 << 16);
++        let masked = MaskedStream {
++            inner: Box::new(near),
++            tx: TcpMasker::new(
++                MorphGrade::Core,
++                MaskDirection::Mask,
++                MorphCipher::Aes,
++                &keys.tcp.c2s,
++                &[9u8; 12],
++            ),
++            rx: TcpMasker::new(
++                MorphGrade::Core,
++                MaskDirection::Unmask,
++                MorphCipher::Aes,
++                &keys.tcp.c2s,
++                &[9u8; 12],
++            ),
++            pending: Vec::new(),
++            pending_pos: 0,
++        };
++        let (mut read, mut write) = Box::new(masked).into_split();
++        let plain = records(4, 1000);
++        write.write_all(&plain).await.unwrap();
++        write.flush().await.unwrap();
++        let mut wire = vec![0u8; plain.len()];
++        far.read_exact(&mut wire).await.unwrap();
++        assert_eq!(wire, one_shot_masked(&keys, &plain));
++        // Answer on the same keystream position the far masker
++        // would have: a fresh masker over the same records.
++        far.write_all(&one_shot_masked(&keys, &plain))
++            .await
++            .unwrap();
++        far.flush().await.unwrap();
++        let mut back = vec![0u8; plain.len()];
++        read.read_exact(&mut back).await.unwrap();
++        assert_eq!(back, plain);
 +    }
 +}
 diff --git a/crates/proxy/src/nowhere/mod.rs b/crates/proxy/src/nowhere/mod.rs
 new file mode 100644
-index 0000000..3795470
+index 0000000..dd094b8
 --- /dev/null
 +++ b/crates/proxy/src/nowhere/mod.rs
-@@ -0,0 +1,743 @@
+@@ -0,0 +1,797 @@
 +// SPDX-License-Identifier: GPL-3.0-only
-+//! Nowhere (NW3) client outbound, both carriers.
-+//!
-+//! Protocol: NodePassProject/Nowhere (GPL-3.0-only). The protocol core in
-+//! the submodules is ported from the vector-validated `nowhere-core`;
-+//! this file is the Concord glue for the TCP carrier: egress dial,
-+//! optional Morph masking of the TLS byte stream, TLS 1.3 with ALPN
-+//! `nw3`, exporter-bound AuthFrame, one Flow per connection, payload
-+//! only after READY. The QUIC carrier (`network: udp`) lives in
-+//! `quic.rs`/`datagram.rs`: one shared connection, AuthFrame on stream 0.
++//! Nowhere (NW3) client outbound, both carriers (GPL-3.0-only).
++//! TCP glue here: egress dial, Morph, TLS 1.3 ALPN `nw3`, AuthFrame,
++//! one Flow per connection, payload only after READY. QUIC: `quic.rs`.
 +
 +mod auth;
 +mod cipher;
@@ -8480,12 +10121,10 @@ index 0000000..3795470
 +/// dial deadline, upstream's `flow_setup_timeout` default.
 +const FLOW_SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 +
-+/// Ember-style pre-connected pool (TCP carrier): connections with the
-+/// Morph prelude, TLS handshake and AuthFrame already done, waiting
-+/// for a FlowStart. A hit saves the dial + TLS + auth round trips
-+/// (about 2 RTT) on a new flow. Refill is demand-driven only — after
-+/// a flow establishes, top the pool back up; expiry never refills, so
-+/// an idle node holds nothing and wakes nothing.
++/// Ember-style pre-connected pool: Morph+TLS+AuthFrame done, waiting
++/// for FlowStart; a hit saves about 2 RTT. Refill is demand-driven,
++/// sized by credit (starts 1, grows on concurrent misses, decays on
++/// hits/time); probes never touch it, idle nodes hold nothing.
 +const POOL_MAX: usize = 8;
 +/// Hard cap on how long a pooled connection may wait for its flow,
 +/// however generous the Portal's own deadline is.
@@ -8494,14 +10133,9 @@ index 0000000..3795470
 +/// hammering a Portal that is refusing or unreachable.
 +const POOL_REFILL_BACKOFF: Duration = Duration::from_secs(10);
 +
-+/// How long a pooled connection may sit authenticated before its
-+/// FlowStart. The Portal bounds the FlowStart wait by its handshake
-+/// timeout, which upstream derives from the shared key (3.0–30.0 s,
-+/// `derive_handshake_timeout`) unless the operator overrides it; the
-+/// client knows the key, so it derives the same bound and keeps a
-+/// 1 s margin under it, capped at `POOL_TTL_CAP`. An operator
-+/// override below the derived value is covered by the fresh-dial
-+/// retry on a pooled failure, before any payload is sent.
++/// Pooled wait bound: Portal handshake timeout derived from the key
++/// (3.0-30.0 s). `auth_sent` stamps at AuthFrame write, before the
++/// Portal's clock starts, so 1 s margin only covers FlowStart transit.
 +fn pool_ttl(shared_key: &[u8; 32]) -> Duration {
 +    let digest = hash::hmac_sha256(shared_key, b"nowhere/handshake-timeout");
 +    let value = u64::from_be_bytes(digest[..8].try_into().unwrap_or_default());
@@ -8509,6 +10143,24 @@ index 0000000..3795470
 +    handshake
 +        .saturating_sub(Duration::from_secs(1))
 +        .min(POOL_TTL_CAP)
++}
++
++/// Probes measure a fresh dial and must not stock the pool.
++fn pool_eligible(enabled: bool, initiator: Initiator, barred: bool, mesh: bool) -> bool {
++    enabled && initiator != Initiator::Probe && !barred && !mesh
++}
++
++/// Standby liveness at borrow: Portal sends nothing pre-FlowStart,
++/// so any readability means dead/desynced. On take, not a monitor
++/// task, so an idle pool wakes nothing.
++fn standby_alive<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> bool {
++    let waker = std::task::Waker::noop();
++    let mut cx = std::task::Context::from_waker(waker);
++    let mut byte = [0u8; 1];
++    let mut buf = tokio::io::ReadBuf::new(&mut byte);
++    std::pin::Pin::new(stream)
++        .poll_read(&mut cx, &mut buf)
++        .is_pending()
 +}
 +
 +struct PooledConn<T> {
@@ -8521,20 +10173,67 @@ index 0000000..3795470
 +    inflight: usize,
 +    generation: u64,
 +    backoff_until: Option<Instant>,
++    /// Standby target (pooled + in flight), capped at `POOL_MAX`.
++    credit: usize,
++    credit_at: Instant,
++    /// Flows currently establishing through this pool.
++    establishing: usize,
++    /// EWMA of dial+TLS+auth duration; scales the hit deadline.
++    last_establish: Option<Duration>,
 +    hits: u64,
 +    misses: u64,
 +    expired: u64,
++    reaped: u64,
 +    refill_failures: u64,
 +}
 +
-+/// The pre-connected pool state machine, generic over the connection
-+/// type so expiry/cap/backoff are unit-testable without a Portal.
-+/// Entries never carry Flow data: a connection enters only after its
-+/// AuthFrame is flushed, and leaves exactly once, to one flow.
++impl<T> Default for PoolState<T> {
++    fn default() -> Self {
++        PoolState {
++            entries: VecDeque::new(),
++            inflight: 0,
++            generation: 0,
++            backoff_until: None,
++            credit: 1,
++            credit_at: Instant::now(),
++            establishing: 0,
++            last_establish: None,
++            hits: 0,
++            misses: 0,
++            expired: 0,
++            reaped: 0,
++            refill_failures: 0,
++        }
++    }
++}
++
++impl<T> PoolState<T> {
++    /// Credit halves every 15 s without a concurrent miss, back to
++    /// the single standby a lone flow needs; lazy, on pool use.
++    fn decay_credit(&mut self, now: Instant) {
++        let halvings = now.duration_since(self.credit_at).as_secs() / 15;
++        if halvings > 0 {
++            self.credit = (self.credit >> halvings.min(3)).max(1);
++            self.credit_at += Duration::from_secs(halvings * 15);
++        }
++    }
++}
++
++/// Pool state machine, generic so credit/expiry/reaping are
++/// unit-testable. Entries carry no Flow data and leave once.
 +struct TcpPool<T> {
 +    enabled: bool,
 +    ttl: Duration,
 +    state: Mutex<PoolState<T>>,
++}
++
++/// Counts one establishing flow for the credit demand signal.
++struct DemandGuard<'a, T>(&'a TcpPool<T>);
++
++impl<T> Drop for DemandGuard<'_, T> {
++    fn drop(&mut self) {
++        self.0.lock().establishing -= 1;
++    }
 +}
 +
 +impl<T> TcpPool<T> {
@@ -8542,16 +10241,7 @@ index 0000000..3795470
 +        TcpPool {
 +            enabled,
 +            ttl,
-+            state: Mutex::new(PoolState {
-+                entries: VecDeque::new(),
-+                inflight: 0,
-+                generation: 0,
-+                backoff_until: None,
-+                hits: 0,
-+                misses: 0,
-+                expired: 0,
-+                refill_failures: 0,
-+            }),
++            state: Mutex::new(PoolState::default()),
 +        }
 +    }
 +
@@ -8559,108 +10249,127 @@ index 0000000..3795470
 +        crate::util::lock(&self.state)
 +    }
 +
-+    /// The oldest still-fresh pooled connection, discarding expired
-+    /// ones. Counts the hit/miss for the debug log.
-+    fn take(&self) -> Option<T> {
-+        if !self.enabled {
++    fn demand(&self) -> DemandGuard<'_, T> {
++        self.lock().establishing += 1;
++        DemandGuard(self)
++    }
++
++    fn note_establish(&self, took: Duration) {
++        let mut state = self.lock();
++        state.last_establish = Some(state.last_establish.map_or(took, |prev| (prev + took) / 2));
++    }
++
++    /// Short READY deadline for a pooled hit (blackhole fails into a
++    /// fresh dial): 2x establishment EWMA (READY is 1 RTT + exit dial,
++    /// establishment 2-3 RTT), floored 1 s, capped 5 s, never over
++    /// half the remaining budget; `None` if that half is too small.
++    fn hit_deadline(&self, remaining: Duration) -> Option<Duration> {
++        let sample = self.lock().last_establish.unwrap_or(Duration::from_secs(1));
++        let base = (sample * 2).clamp(Duration::from_secs(1), Duration::from_secs(5));
++        let half = remaining / 2;
++        (half >= Duration::from_millis(100)).then(|| base.min(half))
++    }
++
++    /// Oldest fresh, live entry. Concurrent miss grows credit, hit
++    /// decays it; probes neither take nor count.
++    fn take_for(&self, initiator: Initiator, mut alive: impl FnMut(&mut T) -> bool) -> Option<T> {
++        if !self.enabled || initiator == Initiator::Probe {
 +            return None;
 +        }
 +        let mut state = self.lock();
 +        let now = Instant::now();
-+        let before = state.entries.len();
-+        state
-+            .entries
-+            .retain(|entry| now.duration_since(entry.auth_sent) < self.ttl);
-+        state.expired += (before - state.entries.len()) as u64;
++        state.decay_credit(now);
++        let mut kept = VecDeque::new();
++        for mut entry in std::mem::take(&mut state.entries) {
++            if now.duration_since(entry.auth_sent) >= self.ttl {
++                state.expired += 1;
++            } else if !alive(&mut entry.conn) {
++                state.reaped += 1;
++            } else {
++                kept.push_back(entry);
++            }
++        }
++        state.entries = kept;
 +        match state.entries.pop_front() {
 +            Some(entry) => {
 +                state.hits += 1;
++                state.credit = state.credit.saturating_sub(1).max(1);
 +                Some(entry.conn)
 +            }
 +            None => {
 +                state.misses += 1;
++                if state.establishing > 1 {
++                    state.credit = (state.credit + 1).min(POOL_MAX);
++                    state.credit_at = now;
++                }
 +                None
 +            }
 +        }
 +    }
 +
-+    /// Claims one refill slot, returning the generation the result
-+    /// must still belong to when it lands. `None` when the pool is
-+    /// full (pooled + in flight), disabled, or backing off.
-+    fn claim_refill(&self) -> Option<u64> {
-+        if !self.enabled {
-+            return None;
++    /// Refill slots up to credit, each tagged with its generation.
++    fn claim_refills(&self, initiator: Initiator) -> Vec<u64> {
++        if !self.enabled || initiator == Initiator::Probe {
++            return Vec::new();
 +        }
 +        let mut state = self.lock();
-+        if state.entries.len() + state.inflight >= POOL_MAX {
-+            return None;
-+        }
 +        if state
 +            .backoff_until
 +            .is_some_and(|until| Instant::now() < until)
 +        {
-+            return None;
++            return Vec::new();
 +        }
-+        state.inflight += 1;
-+        Some(state.generation)
++        state.decay_credit(Instant::now());
++        let target = state.credit.min(POOL_MAX);
++        let mut claimed = Vec::new();
++        while state.entries.len() + state.inflight < target {
++            state.inflight += 1;
++            claimed.push(state.generation);
++        }
++        claimed
 +    }
 +
-+    /// Lands a refill result. A failure drops every pooled entry too
-+    /// (the Portal or path just proved unhealthy, so the rest are
-+    /// suspect) and backs refill off; a result from before a reset
-+    /// or invalidation is discarded, never pooled.
-+    fn finish_refill(&self, generation: u64, conn: Option<T>) {
++    /// Lands a refill with its stamp. Failure drops all entries,
++    /// bumps generation (siblings discarded on landing), backs off.
++    fn finish_refill(&self, generation: u64, conn: Option<(T, Instant)>) {
 +        let mut state = self.lock();
 +        state.inflight = state.inflight.saturating_sub(1);
 +        if generation != state.generation {
 +            return;
 +        }
 +        match conn {
-+            Some(conn) => {
++            Some((conn, auth_sent)) => {
 +                if state.entries.len() < POOL_MAX {
-+                    state.entries.push_back(PooledConn {
-+                        conn,
-+                        auth_sent: Instant::now(),
-+                    });
++                    state.entries.push_back(PooledConn { conn, auth_sent });
 +                }
 +            }
 +            None => {
 +                state.refill_failures += 1;
 +                state.entries.clear();
++                state.generation += 1;
 +                state.backoff_until = Some(Instant::now() + POOL_REFILL_BACKOFF);
 +            }
 +        }
 +    }
 +
-+    /// A pooled connection failed at FlowStart: the whole pool is
-+    /// suspect (network change, Portal restart, key rotation), so
-+    /// drop it and invalidate in-flight refills. The caller retries
-+    /// fresh; backoff clears so a successful retry can refill.
++    /// Pooled failure: drop pool, invalidate refills, reset credit.
 +    fn invalidate(&self) {
 +        let mut state = self.lock();
 +        state.entries.clear();
 +        state.generation += 1;
 +        state.backoff_until = None;
++        state.credit = 1;
++        state.credit_at = Instant::now();
 +    }
 +
-+    /// Network change / session reset: pooled connections belong to
-+    /// the old path and must not be handed out.
++    /// Network change: pooled connections belong to the old path.
 +    fn reset(&self) {
-+        let mut state = self.lock();
-+        state.entries.clear();
-+        state.generation += 1;
-+        state.backoff_until = None;
++        self.invalidate();
 +    }
 +
-+    fn stats(&self) -> (u64, u64, u64, u64, usize) {
-+        let state = self.lock();
-+        (
-+            state.hits,
-+            state.misses,
-+            state.expired,
-+            state.refill_failures,
-+            state.entries.len(),
-+        )
++    fn pooled_credit(&self) -> (usize, usize) {
++        let s = self.lock();
++        (s.entries.len(), s.credit)
 +    }
 +}
 +
@@ -8759,9 +10468,7 @@ index 0000000..3795470
 +            tasks: ctx.tasks.clone(),
 +        })?))
 +    } else {
-+        // Pre-connected pool only on a direct egress: a dialer-proxy
-+        // hop must be chosen per dial (barred/loop checks, group
-+        // picks), so pooled connections must never bypass it.
++        // Pool only on direct egress: a dialer-proxy hop is per-dial.
 +        let pool = TcpPool::new(!egress.is_via(), pool_ttl(&shared_key));
 +        Carrier::Tcp(Arc::new(TcpCarrier {
 +            egress,
@@ -8808,78 +10515,64 @@ index 0000000..3795470
 +        let Carrier::Tcp(tcp) = &self.carrier else {
 +            return Err(io::Error::other("nowhere tcp flow on a quic node"));
 +        };
-+        // The pool is only for ordinary direct dials: a barred dial
-+        // must not reuse a connection another context established,
-+        // and a mesh-carried server is reached through the joined
-+        // network, chosen per dial. (Dialer-proxy nodes never pool:
-+        // see `build`.)
-+        let pool_ok =
-+            tcp.pool.enabled && cx.barred().is_none() && cx.env.mesh_policy(&tcp.server).is_none();
++        // Ordinary direct dials only (see `pool_eligible`/`build`).
++        let pool_ok = pool_eligible(
++            tcp.pool.enabled,
++            cx.initiator,
++            cx.barred().is_some(),
++            cx.env.mesh_policy(&tcp.server).is_some(),
++        );
++        let _demand = pool_ok.then(|| tcp.pool.demand());
 +        let suffix = flow_suffix(kind, dst)?;
-+        if pool_ok && let Some(tls) = tcp.pool.take() {
-+            let (hits, misses, expired, refill_failures, pooled) = tcp.pool.stats();
-+            tracing::debug!(
-+                hits,
-+                misses,
-+                expired,
-+                refill_failures,
-+                pooled,
-+                "nowhere tcp pool hit"
-+            );
-+            match start_flow(tls, &suffix).await {
++        let remaining = cx
++            .remaining()
++            .map_or(FLOW_SETUP_TIMEOUT, |left| left.min(FLOW_SETUP_TIMEOUT));
++        if pool_ok
++            && let Some(deadline) = tcp.pool.hit_deadline(remaining)
++            && let Some(tls) = tcp.pool.take_for(cx.initiator, standby_alive)
++        {
++            tracing::debug!(pooled_credit = ?tcp.pool.pooled_credit(), "nowhere tcp pool hit");
++            match with_deadline(deadline, start_flow(tls, &suffix)).await {
 +                Ok(stream) => {
-+                    self.refill_pool(tcp, cx.env);
++                    self.refill_pool(tcp, cx.env, cx.initiator);
 +                    return Ok(stream);
 +                }
 +                Err(err) if err.retryable_on_fresh() => {
-+                    // The pooled connection died waiting (Portal
-+                    // deadline, restart, network change). No payload
-+                    // was sent, so one fresh attempt is safe; the
-+                    // rest of the pool is suspect and dropped.
++                    // No payload was sent, so a fresh attempt inside
++                    // the remaining budget is safe; pool is suspect.
 +                    tcp.pool.invalidate();
 +                    tracing::debug!(error = %err, "nowhere tcp pooled flow failed; redialing");
 +                }
 +                Err(err) => return Err(err.into_io()),
 +            }
 +        } else if pool_ok {
-+            let (hits, misses, expired, refill_failures, pooled) = tcp.pool.stats();
-+            tracing::debug!(
-+                hits,
-+                misses,
-+                expired,
-+                refill_failures,
-+                pooled,
-+                "nowhere tcp pool miss"
-+            );
++            tracing::debug!(pooled_credit = ?tcp.pool.pooled_credit(), "nowhere tcp pool miss");
 +        }
-+        let tls = self.establish(cx, tcp, Some(&suffix)).await?;
++        let started = Instant::now();
++        let (tls, _auth_sent) = self.establish(cx, tcp, Some(&suffix)).await?;
++        tcp.pool.note_establish(started.elapsed());
 +        let stream = await_ready(tls).await.map_err(FlowStartError::into_io)?;
 +        if pool_ok {
-+            self.refill_pool(tcp, cx.env);
++            self.refill_pool(tcp, cx.env, cx.initiator);
 +        }
 +        Ok(stream)
 +    }
 +
-+    /// Dial + Morph prelude + TLS + AuthFrame, flushed. With a flow
-+    /// suffix the FlowStart rides in the same write (the fresh path,
-+    /// byte-identical to before the pool); without one the connection
-+    /// is pool-ready and must not carry Flow data until taken.
++    /// Dial+Morph+TLS+AuthFrame flushed, plus the AuthFrame write
++    /// instant. A suffix rides in the same write (fresh path);
++    /// without one the connection is pool-ready, no Flow data yet.
 +    async fn establish(
 +        &self,
 +        cx: &DialCx<'_>,
 +        tcp: &TcpCarrier,
 +        suffix: Option<&[u8]>,
-+    ) -> io::Result<TlsConn> {
++    ) -> io::Result<(TlsConn, Instant)> {
 +        establish(cx, tcp, self.morph.as_deref(), &self.credentials, suffix).await
 +    }
 +
-+    /// Tops the pool back up after a flow established, in the
-+    /// background. Demand-driven only: expiry never refills, so an
-+    /// idle node holds no connections and wakes no radio. Refill
-+    /// failures back off inside the pool and never surface to flows,
-+    /// which simply dial fresh.
-+    fn refill_pool(&self, tcp: &Arc<TcpCarrier>, env: &DialEnv) {
-+        while let Some(generation) = tcp.pool.claim_refill() {
++    /// Background refill up to credit; expiry never refills.
++    fn refill_pool(&self, tcp: &Arc<TcpCarrier>, env: &DialEnv, initiator: Initiator) {
++        for generation in tcp.pool.claim_refills(initiator) {
 +            let tcp = tcp.clone();
 +            let morph = self.morph.clone();
 +            let credentials = self.credentials.clone();
@@ -8887,6 +10580,7 @@ index 0000000..3795470
 +            self.tasks.spawn(async move {
 +                let deadline = tokio::time::Instant::now() + FLOW_SETUP_TIMEOUT;
 +                let cx = DialCx::new(&env, Initiator::Proxy, Some(deadline));
++                let started = Instant::now();
 +                let conn = tokio::time::timeout(
 +                    FLOW_SETUP_TIMEOUT,
 +                    establish(&cx, &tcp, morph.as_deref(), &credentials, None),
@@ -8894,7 +10588,9 @@ index 0000000..3795470
 +                .await
 +                .ok()
 +                .and_then(Result::ok);
-+                if conn.is_none() {
++                if conn.is_some() {
++                    tcp.pool.note_establish(started.elapsed());
++                } else {
 +                    tracing::debug!("nowhere tcp pool refill failed; backing off");
 +                }
 +                tcp.pool.finish_refill(generation, conn);
@@ -8903,8 +10599,7 @@ index 0000000..3795470
 +    }
 +}
 +
-+/// The FlowStart bytes after the AuthFrame: kind, then the target for
-+/// a TCP flow. A UDP flow carries no target.
++/// FlowStart bytes: kind, then target for TCP (none for UDP).
 +fn flow_suffix(kind: FlowKind, dst: Option<&Address>) -> io::Result<Vec<u8>> {
 +    let mut suffix = Vec::with_capacity(1 + 257);
 +    suffix.push(kind as u8);
@@ -8922,7 +10617,7 @@ index 0000000..3795470
 +    morph: Option<&MorphSetup>,
 +    credentials: &Credentials,
 +    suffix: Option<&[u8]>,
-+) -> io::Result<TlsConn> {
++) -> io::Result<(TlsConn, Instant)> {
 +    let raw = tcp.egress.dial(cx, &tcp.server).await?;
 +    let masked: BoxStream = match morph {
 +        Some(morph) => Box::new(morph.wrap(raw).await?),
@@ -8943,17 +10638,16 @@ index 0000000..3795470
 +    if let Some(suffix) = suffix {
 +        head.extend_from_slice(suffix);
 +    }
++    // Stamp at write, not after flush: earliest TTL start.
++    let auth_sent = Instant::now();
 +    tls.write_all(&head).await?;
 +    tls.flush().await?;
-+    Ok(tls)
++    Ok((tls, auth_sent))
 +}
 +
-+/// Why a FlowStart did not reach READY, split so a pooled failure can
-+/// decide whether a fresh dial could fare better.
++/// Why a FlowStart did not reach READY; split for fresh-retry choice.
 +enum FlowStartError {
-+    /// The Portal answered: it is alive and this connection was
-+    /// authenticated, so only `InvalidRequest` (the FlowStart wait
-+    /// timed out) is a stale-pool symptom.
++    /// Portal answered; only `InvalidRequest` is a stale-pool symptom.
 +    Refused(SetupResult),
 +    Io(io::Error),
 +}
@@ -8989,9 +10683,18 @@ index 0000000..3795470
 +    }
 +}
 +
-+/// Writes the FlowStart on an authenticated connection and waits for
-+/// READY. No payload may precede READY: the Portal fails the flow if
-+/// target bytes arrive while it is still dialing.
++/// Bounds a pooled hit's READY wait; a timeout is retryable on a
++/// fresh dial because no payload precedes READY.
++async fn with_deadline<T>(
++    deadline: Duration,
++    attempt: impl std::future::Future<Output = Result<T, FlowStartError>>,
++) -> Result<T, FlowStartError> {
++    tokio::time::timeout(deadline, attempt)
++        .await
++        .unwrap_or_else(|_| Err(FlowStartError::Io(io::Error::from(io::ErrorKind::TimedOut))))
++}
++
++/// Writes FlowStart, waits for READY. No payload may precede READY.
 +async fn start_flow(mut tls: TlsConn, suffix: &[u8]) -> Result<BoxStream, FlowStartError> {
 +    tls.write_all(suffix).await.map_err(FlowStartError::Io)?;
 +    tls.flush().await.map_err(FlowStartError::Io)?;
@@ -9126,9 +10829,7 @@ index 0000000..3795470
 +    }
 +}
 +
-+/// The Morph-masked TLS byte stream. Writes are masked into a pending
-+/// buffer first: masked bytes must reach the wire exactly once, in order,
-+/// so a partial write keeps the masked tail instead of re-masking.
++/// Morph-masked TLS stream; partial writes keep the masked tail.
 +#[cfg(test)]
 +mod tests;
 diff --git a/crates/proxy/src/nowhere/morph.rs b/crates/proxy/src/nowhere/morph.rs
@@ -10235,10 +11936,10 @@ index 0000000..b51cef7
 +}
 diff --git a/crates/proxy/src/nowhere/quic.rs b/crates/proxy/src/nowhere/quic.rs
 new file mode 100644
-index 0000000..6116c73
+index 0000000..8d3cfd2
 --- /dev/null
 +++ b/crates/proxy/src/nowhere/quic.rs
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,683 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +//! The QUIC carrier (`network: udp`): one shared connection per node,
 +//! AuthFrame pipelined on stream 0 with the first flow, later flows as
@@ -10331,6 +12032,7 @@ index 0000000..6116c73
 +    batches: AtomicU64,
 +    segments: AtomicU64,
 +    max_segments: AtomicUsize,
++    singles: AtomicU64,
 +    opened: AtomicU64,
 +}
 +
@@ -10590,6 +12292,14 @@ index 0000000..6116c73
 +            }),
 +            wake: Arc::new(Notify::new()),
 +        });
++        // Pair with the close log: morph on or off and the starting
++        // MTU, so a device run's GSO/GRO segment counts at close can
++        // be read against the shape the connection started in.
++        tracing::debug!(
++            morph = self.morph,
++            current_mtu = session.shared.quic.conn.stats().path.current_mtu,
++            "nowhere quic connection established"
++        );
 +        // One watcher per session: reassembly expiry, and idle expiry
 +        // after IDLE_SESSION_TIMEOUT with no flow — cached and barred
 +        // alike. A barred session is never cached, but the direction
@@ -10621,6 +12331,17 @@ index 0000000..6116c73
 +                ack_frequency_frames_tx = stats.frame_tx.ack_frequency,
 +                udp_rx_datagrams = stats.udp_rx.datagrams,
 +                udp_tx_datagrams = stats.udp_tx.datagrams,
++                // Segment counts against IO counts: gro_segments /
++                // udp_rx_ios is the mean GRO batch the socket
++                // actually delivered, gso_segments / udp_tx_ios the
++                // mean GSO batch sent — the A/B evidence for whether
++                // offload coalescing happens on this device at all.
++                // These count every segment, morph or not; the
++                // seal_* fields below are the morph subset.
++                udp_rx_ios = stats.udp_rx.ios,
++                udp_tx_ios = stats.udp_tx.ios,
++                gro_segments = stats.udp_rx.datagrams,
++                gso_segments = stats.udp_tx.datagrams,
 +                datagram_dropped_tx = stats.datagrams_dropped_tx,
 +                datagram_dropped_rx = stats.datagrams_dropped_rx,
 +                hub_queue_dropped,
@@ -10631,6 +12352,7 @@ index 0000000..6116c73
 +                seal_batches = seal_stats.batches.load(Ordering::Relaxed),
 +                seal_segments = seal_stats.segments.load(Ordering::Relaxed),
 +                seal_max_segments = seal_stats.max_segments.load(Ordering::Relaxed),
++                seal_singles = seal_stats.singles.load(Ordering::Relaxed),
 +                seal_opened = seal_stats.opened.load(Ordering::Relaxed),
 +                "nowhere quic connection closed"
 +            );
@@ -10903,10 +12625,10 @@ index 0000000..6116c73
 +}
 diff --git a/crates/proxy/src/nowhere/quic/seal.rs b/crates/proxy/src/nowhere/quic/seal.rs
 new file mode 100644
-index 0000000..47e79c4
+index 0000000..fed8297
 --- /dev/null
 +++ b/crates/proxy/src/nowhere/quic/seal.rs
-@@ -0,0 +1,233 @@
+@@ -0,0 +1,258 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +//! Morph datagram seal below QUIC: per-packet nonce prefix plus
 +//! selective masking, batched nonce generation under one lock.
@@ -10976,6 +12698,7 @@ index 0000000..47e79c4
 +    }
 +
 +    fn seal(&self, payload: &[u8], out: &mut Vec<u8>) {
++        self.stats.singles.fetch_add(1, Ordering::Relaxed);
 +        let mut nonce = [0u8; 12];
 +        lock(&self.state)
 +            .nonces
@@ -11139,13 +12862,37 @@ index 0000000..47e79c4
 +        );
 +        assert!(debug.contains("ack_eliciting_threshold: 9"), "{debug}");
 +    }
++    #[test]
++    fn seal_stats_count_batches_singles_and_opened() {
++        let stats = Arc::new(SealStats::default());
++        let client = spec().seal(stats.clone());
++        let mut out = Vec::new();
++        // One GSO batch of three segments, one single seal.
++        client.seal_batch(&vec![0x40u8; 2500], 1000, &mut out);
++        client.seal(&[0x40u8; 100], &mut out);
++        assert_eq!(stats.batches.load(Ordering::Relaxed), 1);
++        assert_eq!(stats.segments.load(Ordering::Relaxed), 3);
++        assert_eq!(stats.max_segments.load(Ordering::Relaxed), 3);
++        assert_eq!(stats.singles.load(Ordering::Relaxed), 1);
++        // Opening counts GRO segments one by one.
++        let mut wire = Vec::new();
++        client.seal(&[0x40u8; 100], &mut wire);
++        assert!(client.open(&mut wire).is_some());
++        assert_eq!(stats.opened.load(Ordering::Relaxed), 1);
++        assert!(client.open(&mut [0u8; 12]).is_none());
++        assert_eq!(
++            stats.opened.load(Ordering::Relaxed),
++            1,
++            "drops do not count"
++        );
++    }
 +}
 diff --git a/crates/proxy/src/nowhere/tests.rs b/crates/proxy/src/nowhere/tests.rs
 new file mode 100644
-index 0000000..5b2208e
+index 0000000..c3c0b1f
 --- /dev/null
 +++ b/crates/proxy/src/nowhere/tests.rs
-@@ -0,0 +1,728 @@
+@@ -0,0 +1,888 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +#![allow(
 +    clippy::unwrap_used,
@@ -11234,50 +12981,210 @@ index 0000000..5b2208e
 +    assert!(matches!(build(&node, &opts, &ctx()), Err(err) if !err.is_unsupported()));
 +}
 +
-+#[test]
-+fn tcp_pool_cap_expiry_backoff_and_reset() {
++fn pool_with(entries: &[u32]) -> TcpPool<u32> {
 +    let pool: TcpPool<u32> = TcpPool::new(true, Duration::from_secs(27));
-+    assert_eq!(pool.take(), None, "empty pool misses");
-+    // Fill to the cap; further refill claims are refused while full
-+    // (pooled + in flight).
-+    let mut generations = Vec::new();
-+    while let Some(generation) = pool.claim_refill() {
-+        generations.push(generation);
++    pool.lock().credit = entries.len().max(1);
++    let generations = pool.claim_refills(Initiator::Other);
++    for (&entry, generation) in entries.iter().zip(generations) {
++        pool.finish_refill(generation, Some((entry, Instant::now())));
 +    }
-+    assert_eq!(generations.len(), POOL_MAX);
-+    for (i, generation) in generations.into_iter().enumerate() {
-+        pool.finish_refill(generation, Some(i as u32));
++    pool
++}
++
++#[test]
++fn probe_never_takes_or_refills_the_pool() {
++    assert_eq!(Initiator::Probe.as_str(), "probe");
++    assert!(pool_eligible(true, Initiator::Other, false, false));
++    assert!(!pool_eligible(true, Initiator::Probe, false, false));
++    assert!(!pool_eligible(true, Initiator::Other, true, false));
++    assert!(!pool_eligible(true, Initiator::Other, false, true));
++    assert!(!pool_eligible(false, Initiator::Other, false, false));
++
++    let pool = pool_with(&[7]);
++    assert_eq!(pool.take_for(Initiator::Probe, |_| true), None);
++    assert!(pool.claim_refills(Initiator::Probe).is_empty());
++    let state = pool.lock();
++    assert_eq!(state.entries.len(), 1, "probe leaves the entry pooled");
++    assert_eq!((state.hits, state.misses), (0, 0), "probe does not count");
++    drop(state);
++    assert_eq!(pool.take_for(Initiator::Other, |_| true), Some(7));
++}
++
++#[test]
++fn credit_starts_at_one_and_grows_only_on_concurrent_misses() {
++    let pool: TcpPool<u32> = TcpPool::new(true, Duration::from_secs(27));
++    // One flow stocks exactly one standby, not the cap.
++    let claimed = pool.claim_refills(Initiator::Other);
++    assert_eq!(claimed.len(), 1);
++    pool.finish_refill(claimed[0], Some((0, Instant::now())));
++    assert!(pool.claim_refills(Initiator::Other).is_empty(), "at credit");
++    assert_eq!(pool.take_for(Initiator::Other, |_| true), Some(0));
++    assert_eq!(pool.claim_refills(Initiator::Other).len(), 1, "back to one");
++
++    // A lone miss (only itself establishing) does not grow credit.
++    let lone: TcpPool<u32> = TcpPool::new(true, Duration::from_secs(27));
++    let _demand = lone.demand();
++    assert_eq!(lone.take_for(Initiator::Other, |_| true), None);
++    assert_eq!(lone.lock().credit, 1);
++
++    // Concurrent misses grow credit, capped at POOL_MAX.
++    let burst: TcpPool<u32> = TcpPool::new(true, Duration::from_secs(27));
++    let _guards: Vec<_> = (0..12).map(|_| burst.demand()).collect();
++    for _ in 0..12 {
++        assert_eq!(burst.take_for(Initiator::Other, |_| true), None);
 +    }
-+    assert!(pool.claim_refill().is_none(), "full pool claims no refill");
-+    assert_eq!(pool.take(), Some(0), "oldest first");
-+    // Expiry: age every entry past the TTL; take discards them all.
++    assert_eq!(burst.lock().credit, POOL_MAX);
++    assert_eq!(burst.claim_refills(Initiator::Other).len(), POOL_MAX);
++    assert!(burst.claim_refills(Initiator::Other).is_empty(), "cap held");
++}
++
++#[test]
++fn credit_decays_on_hits_and_over_time() {
++    let pool = pool_with(&[1]);
++    pool.lock().credit = 4;
++    assert_eq!(pool.take_for(Initiator::Other, |_| true), Some(1));
++    assert_eq!(pool.lock().credit, 3, "hit decays by one");
++    assert_eq!(pool.claim_refills(Initiator::Other).len(), 3);
++
++    // 8 -> 1 after three 15 s halvings without concurrent demand.
++    let idle: TcpPool<u32> = TcpPool::new(true, Duration::from_secs(27));
 +    {
-+        let mut state = pool.lock();
-+        for entry in state.entries.iter_mut() {
-+            entry.auth_sent -= Duration::from_secs(28);
-+        }
++        let mut state = idle.lock();
++        state.credit = POOL_MAX;
++        state.credit_at -= Duration::from_secs(46);
 +    }
-+    assert_eq!(pool.take(), None);
-+    let (hits, misses, expired, failures, pooled) = pool.stats();
-+    assert_eq!((hits, misses, expired, failures, pooled), (1, 2, 7, 0, 0));
-+    // A refill failure clears pooled entries and backs off claims.
-+    let generation = pool.claim_refill().unwrap();
-+    pool.finish_refill(generation, Some(100));
-+    let generation = pool.claim_refill().unwrap();
-+    pool.finish_refill(generation, None);
-+    assert_eq!(pool.stats().4, 0, "failure drops pooled entries");
-+    assert!(pool.claim_refill().is_none(), "backoff refuses claims");
-+    // Invalidation (pooled failure) clears backoff and stale refill
-+    // results from before it are discarded, never pooled.
++    assert_eq!(idle.claim_refills(Initiator::Other).len(), 1);
++    assert_eq!(idle.lock().credit, 1);
++}
++
++#[test]
++fn standby_dead_entries_are_reaped_at_take() {
++    let pool = pool_with(&[1, 2, 3]);
++    // 1 and 3 are dead fds; only the live 2 may be handed out.
++    assert_eq!(pool.take_for(Initiator::Other, |v| *v == 2), Some(2));
++    let state = pool.lock();
++    assert_eq!(state.reaped, 2);
++    assert!(state.entries.is_empty(), "dead entries do not linger");
++    drop(state);
++    let all_dead = pool_with(&[1, 2]);
++    assert_eq!(all_dead.take_for(Initiator::Other, |_| false), None);
++    assert_eq!(all_dead.lock().reaped, 2);
++}
++
++#[tokio::test]
++async fn standby_alive_only_when_silent() {
++    let (mut near, far) = tokio::io::duplex(64);
++    assert!(standby_alive(&mut near), "silent peer is live");
++    let mut far = far;
++    far.write_all(b"x").await.unwrap();
++    assert!(!standby_alive(&mut near), "stray bytes mean desync");
++    let (mut near, far) = tokio::io::duplex(64);
++    drop(far);
++    assert!(!standby_alive(&mut near), "EOF means dead");
++}
++
++#[test]
++fn tcp_pool_expiry_backoff_generation_and_reset() {
++    let pool: TcpPool<u32> = TcpPool::new(true, Duration::from_secs(27));
++    assert_eq!(pool.take_for(Initiator::Other, |_| true), None);
++    // The auth_sent stamp is kept: an entry stamped 10 s ago is
++    // fresh, one stamped past the TTL expires at take even though
++    // it landed just now.
++    let generation = pool.claim_refills(Initiator::Other)[0];
++    pool.finish_refill(
++        generation,
++        Some((1, Instant::now() - Duration::from_secs(10))),
++    );
++    assert_eq!(pool.take_for(Initiator::Other, |_| true), Some(1));
++    let generation = pool.claim_refills(Initiator::Other)[0];
++    pool.finish_refill(
++        generation,
++        Some((2, Instant::now() - Duration::from_secs(28))),
++    );
++    assert_eq!(pool.take_for(Initiator::Other, |_| true), None);
++    assert_eq!(pool.lock().expired, 1);
++
++    // A refill failure clears pooled entries, backs off, and bumps
++    // the generation so a sibling refill still in flight is
++    // discarded when it lands instead of pooling.
++    let pool = pool_with(&[1]);
++    pool.lock().credit = 3;
++    let generations = pool.claim_refills(Initiator::Other);
++    assert_eq!(generations.len(), 2);
++    pool.finish_refill(generations[0], None);
++    assert!(pool.lock().entries.is_empty(), "failure drops pooled");
++    pool.finish_refill(generations[1], Some((9, Instant::now())));
++    assert!(pool.lock().entries.is_empty(), "sibling discarded");
++    assert!(pool.claim_refills(Initiator::Other).is_empty(), "backoff");
++    assert_eq!(pool.lock().refill_failures, 1);
++
++    // Invalidation clears backoff; a pre-reset refill is discarded.
 +    pool.invalidate();
-+    let stale = pool.claim_refill().unwrap();
++    let stale = pool.claim_refills(Initiator::Other)[0];
 +    pool.reset();
-+    pool.finish_refill(stale, Some(200));
-+    assert_eq!(pool.take(), None, "pre-reset refill is discarded");
++    pool.finish_refill(stale, Some((3, Instant::now())));
++    assert_eq!(pool.take_for(Initiator::Other, |_| true), None);
++    assert_eq!(pool.lock().credit, 1, "reset restores single standby");
++
 +    // Disabled pool (dialer-proxy) never pools.
 +    let disabled: TcpPool<u32> = TcpPool::new(false, Duration::from_secs(27));
-+    assert!(disabled.claim_refill().is_none());
-+    assert_eq!(disabled.take(), None);
++    assert!(disabled.claim_refills(Initiator::Other).is_empty());
++    assert_eq!(disabled.take_for(Initiator::Other, |_| true), None);
++}
++
++#[test]
++fn hit_deadline_scales_with_establish_and_remaining() {
++    let pool: TcpPool<u32> = TcpPool::new(true, Duration::from_secs(27));
++    let budget = Duration::from_secs(20);
++    pool.note_establish(Duration::from_millis(100));
++    assert_eq!(
++        pool.hit_deadline(budget),
++        Some(Duration::from_secs(1)),
++        "floor"
++    );
++    pool.note_establish(Duration::from_millis(1900));
++    assert_eq!(pool.hit_deadline(budget), Some(Duration::from_secs(2)));
++    pool.note_establish(Duration::from_secs(18));
++    assert_eq!(
++        pool.hit_deadline(budget),
++        Some(Duration::from_secs(5)),
++        "cap"
++    );
++    // Never over half the remaining budget: fresh retry keeps half.
++    assert_eq!(
++        pool.hit_deadline(Duration::from_millis(1500)),
++        Some(Duration::from_millis(750))
++    );
++    assert_eq!(pool.hit_deadline(Duration::from_millis(100)), None);
++}
++
++#[tokio::test]
++async fn pooled_blackhole_times_out_short_and_retries_fresh() {
++    let pool = pool_with(&[1]);
++    let tls = pool.take_for(Initiator::Other, |_| true).unwrap();
++    assert_eq!(tls, 1);
++    // Blackhole: READY never arrives. The short deadline, not the
++    // 20 s flow bound, ends the pooled attempt, retryable fresh.
++    let started = Instant::now();
++    let attempt = with_deadline(
++        Duration::from_millis(50),
++        std::future::pending::<Result<(), FlowStartError>>(),
++    )
++    .await;
++    let err = attempt.unwrap_err();
++    assert!(err.retryable_on_fresh());
++    assert!(
++        started.elapsed() < Duration::from_secs(1),
++        "{:?}",
++        started.elapsed()
++    );
++    // Whole pool invalidated; the fresh path then proceeds.
++    pool.invalidate();
++    assert!(pool.lock().entries.is_empty());
++    assert_eq!(pool.claim_refills(Initiator::Other).len(), 1);
++    // A prompt READY passes through untouched.
++    let ok = with_deadline(Duration::from_secs(1), async { Ok::<_, FlowStartError>(7) }).await;
++    assert!(matches!(ok, Ok(7)));
 +}
 +
 +#[test]
@@ -13825,18 +15732,20 @@ index fe6d07c..1d991ac 100644
 +    pub datagrams_dropped_rx: u64,
  }
 diff --git a/xtask/ratchets.txt b/xtask/ratchets.txt
-index 0918eb4..37f9e5e 100644
+index 0918eb4..97646e3 100644
 --- a/xtask/ratchets.txt
 +++ b/xtask/ratchets.txt
-@@ -4,7 +4,7 @@
+@@ -4,8 +4,8 @@
  # Darwin's `ENOBUFS`. Back down when the UDP workloads leave load.rs.
  file-lines tools/bench/src/load.rs 819 raised from 808: the `tcp-duplex` workload is listed, named and dispatched here, with its own module for the rest; back down when the UDP workloads leave load.rs
  file-lines tools/bench/src/runner.rs 858 raised from 852: the TUN device check takes macOS `utun*` too, as `is_tun` with its test, and a launch carries the `mesh` section of the case it profiles; back down when the `--attach` checks leave runner.rs
 -fn-lines crates/config/src/profile.rs::load_raw 159
-+fn-lines crates/config/src/profile.rs::load_raw 165 raised from 159: ajson usage-node exclusion from GLOBAL/include-all expansion; back down when group expansion leaves load_raw
- fn-lines crates/config/src/profile.rs::resolve_groups 130
+-fn-lines crates/config/src/profile.rs::resolve_groups 130
++fn-lines crates/config/src/profile.rs::load_raw 171 raised from 159: ajson usage-node exclusion from GLOBAL/include-all expansion plus usage-name collection for explicit groups; back down when group expansion leaves load_raw
++fn-lines crates/config/src/profile.rs::resolve_groups 148 raised from 130: explicit-group usage-node removal with warnings; back down when group member filtering leaves resolve_groups
  fn-lines crates/dns/src/build.rs::Resolver::assemble 130
  fn-lines crates/rules/src/compile.rs::node_for_cond 160 raised from 158: deferred ASN rules, REMATCH-NAME, and URL-REGEX and USER-AGENT compilation; back down when metadata predicates leave node_for_cond
+ fn-lines crates/rules/src/eval.rs::Ev::eval 151 raised from 132: deferred ASN negation, REMATCH-NAME evaluation, and the dispatch to the HTTP rules; back down when metadata predicates leave eval
 diff --git a/xtask/src/reference_choices.rs b/xtask/src/reference_choices.rs
 index 580a2c3..62fd714 100644
 --- a/xtask/src/reference_choices.rs

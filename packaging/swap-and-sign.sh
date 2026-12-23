@@ -1,7 +1,7 @@
 #!/bin/bash
 # Swap libconcord.so in the official FlClash arm64 APK, zipalign, re-sign.
 #
-# Defaults reproduce the nowhere7 release package in this repository's
+# Defaults reproduce the nowhere9 release package in this repository's
 # layout. Keep the password in a 600-permission file, never on the
 # command line or in shell history:
 #   KEYSTORE_PASSWORD_FILE=$HOME/.config/flclash-nowhere/keystore-password \
@@ -23,13 +23,19 @@
 #     SHA-256 must match the build record build-libconcord.sh wrote
 #     next to it (libconcord.build.txt), an explicit
 #     --expected-lib-sha256, or a previous release record passed with
-#     --release-record-in -- an arbitrary .so with the right exports is
-#     no longer signable as a release (--allow-unpinned downgrades
-#     this to a warning for experiments);
+#     --release-record-in, and the build record's version must equal
+#     the --version being signed. This catches signing a stale or
+#     wrong library by accident; it is not provenance. The build
+#     record is unsigned plain text, so anyone who can write the
+#     record (and holds the keystore) can sign an arbitrary .so --
+#     the checks make that a deliberate act, not an accident, and
+#     --allow-unpinned downgrades them to warnings for experiments;
 #   * the Concord tree is at the pinned baseline commit with the
-#     integration patch applied exactly, and the tsnet pin recorded
-#     at build time agrees with --expected-tsnet-sha256 here (the two
-#     pins cannot silently contradict each other);
+#     integration patch applied exactly and nothing else changed
+#     (the changed/untracked path set equals the patch's path set),
+#     and the tsnet pin recorded at build time agrees with
+#     --expected-tsnet-sha256 here (the two pins cannot silently
+#     contradict each other);
 #   * toolchain binaries (zipalign/aapt2/apksigner.jar/llvm-readelf)
 #     match the recorded linux-x86_64 hashes (observed values, see
 #     build-libconcord.sh header for what that does and does not prove);
@@ -64,7 +70,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 
-VERSION="${NOWHERE_VERSION:-nowhere7}"
+VERSION="${NOWHERE_VERSION:-nowhere9}"
 FLCLASH_VERSION="${FLCLASH_VERSION:-0.9.7}"
 CONCORD_DIR="${CONCORD_DIR:-$ROOT_DIR/concord-097}"
 OFFICIAL_APK="${OFFICIAL_APK:-$SCRIPT_DIR/FlClash-$FLCLASH_VERSION-android-arm64.apk}"
@@ -81,6 +87,7 @@ EXPECTED_PACKAGE="${EXPECTED_PACKAGE:-com.follow.clash}"
 EXPECTED_VERSION_CODE="${EXPECTED_VERSION_CODE:-2026124018}"
 EXPECTED_MIN_SDK="${EXPECTED_MIN_SDK:-24}"
 ALLOW_UNPINNED=0
+CHECK_SOURCE_ONLY=0
 ALLOW_TOOLCHAIN_MISMATCH=0
 FORCE=0
 EXPECTED_LIB_SHA256="${EXPECTED_LIB_SHA256:-}"
@@ -98,12 +105,12 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
 usage() {
   cat <<'EOF'
 Usage: swap-and-sign.sh [options]
-  --version <nowhereN>        release label (default: nowhere7)
+  --version <nowhereN>        release label (default: nowhere9)
   --flclash-version <x.y.z>   official FlClash version (default: 0.9.7)
   --concord-dir <dir>         patched Concord tree (default: ../concord-097)
   --official-apk <path>       official arm64 APK (default: ./FlClash-0.9.7-android-arm64.apk)
   --lib <path>                built libconcord.so (default: <concord>/target/.../libconcord.so)
-  --out <path>                output APK (default: ./FlClash-0.9.7-nowhere7-arm64.apk)
+  --out <path>                output APK (default: ./FlClash-0.9.7-nowhere9-arm64.apk)
   --keystore <path>           signing keystore (default: ./flclash-nowhere.keystore, env KEYSTORE_PATH)
   --alias <name>              key alias (default: flclash-nowhere, env KEY_ALIAS)
   --ndk <dir>                 NDK for llvm-readelf (default: env ANDROID_NDK_HOME or ./toolchain/android-ndk-r28c)
@@ -123,6 +130,10 @@ Usage: swap-and-sign.sh [options]
   --allow-toolchain-mismatch  warn instead of failing on toolchain binary
                               hash mismatch
   --force                     overwrite --out / release record if they exist
+  --check-source-only         run the source-identity and library-record
+                              checks (including build-record version)
+                              and exit; nothing is signed and no
+                              password, keystore or build-tools needed
   --release-record <path>     release record file (default: <out>.release.txt)
 Password: prefer KEYSTORE_PASSWORD_FILE (600-permission file, first line;
 and KEY_PASSWORD_FILE if different) so the password stays out of shell
@@ -164,6 +175,7 @@ while [ $# -gt 0 ]; do
     --allow-unpinned) ALLOW_UNPINNED=1; shift ;;
     --allow-toolchain-mismatch) ALLOW_TOOLCHAIN_MISMATCH=1; shift ;;
     --force) FORCE=1; shift ;;
+    --check-source-only) CHECK_SOURCE_ONLY=1; shift ;;
     --release-record) need_arg "$1" $#; RELEASE_RECORD="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
@@ -202,16 +214,102 @@ check_binary_hash() { # name path expected
   printf '%s' "$actual"
 }
 
+# The reverse-check proves the patch files' contents; it does not see
+# files outside the patch (an extra .cargo/config.toml, a stray
+# build.rs, a deleted file the patch never touched). The patch is
+# uncommitted by design, so "clean" cannot mean an empty status: the
+# set of paths git reports changed, staged or untracked must equal
+# the set of paths the patch touches, no more and no less. Ignored
+# files under .cargo/ are checked too, since an ignored cargo config
+# would otherwise inject build settings invisibly. This is a
+# consistency check, not provenance: it shows the tree is baseline
+# plus this patch, not who built or signed anything.
+verify_tree_matches_patch() { # concord-dir patch-file
+  python3 - "$1" "$2" <<'PYEOF'
+import subprocess, sys
+
+tree, patch = sys.argv[1], sys.argv[2]
+
+def git(*args):
+    return subprocess.run(["git", "-C", tree, *args],
+                          capture_output=True, check=True).stdout
+
+def records(raw):
+    return [rec for rec in raw.split(b"\0") if rec]
+
+patch_paths = set()
+recs = records(git("apply", "--numstat", "-z", patch))
+at = 0
+while at < len(recs):
+    fields = recs[at].split(b"\t", 2)
+    at += 1
+    if len(fields) < 3:
+        continue
+    if fields[2]:
+        patch_paths.add(fields[2])
+    else:
+        # Rename/copy: the path field is empty and the old and new
+        # names follow as their own records.
+        for _ in range(2):
+            if at < len(recs):
+                patch_paths.add(recs[at])
+                at += 1
+
+status_paths = set()
+recs = records(git("status", "--porcelain=v1", "-z",
+                   "--untracked-files=all"))
+at = 0
+while at < len(recs):
+    rec = recs[at]
+    at += 1
+    status_paths.add(rec[3:])
+    if b"R" in rec[:2] or b"C" in rec[:2]:
+        # Rename/copy: the original name follows as its own record.
+        if at < len(recs):
+            status_paths.add(recs[at])
+            at += 1
+
+ignored_cargo = records(git("ls-files", "--others", "--ignored",
+                            "--exclude-standard", "-z", "--", ".cargo"))
+
+def show(paths):
+    return ", ".join(sorted(p.decode("utf-8", "surrogateescape")
+                            for p in paths)[:20])
+
+extra = status_paths - patch_paths
+missing = patch_paths - status_paths
+ok = True
+if extra:
+    ok = False
+    print(f"error: files changed outside the patch: {show(extra)}",
+          file=sys.stderr)
+if missing:
+    ok = False
+    print(f"error: patch files not changed in the tree: {show(missing)}",
+          file=sys.stderr)
+if ignored_cargo:
+    ok = False
+    print(f"error: ignored files under .cargo/: {show(ignored_cargo)}",
+          file=sys.stderr)
+if ok:
+    print(f"source: tree is exactly baseline + patch "
+          f"({len(patch_paths)} paths, no file outside the patch)")
+sys.exit(0 if ok else 1)
+PYEOF
+}
+
 [ -n "$LIB" ] || LIB="$CONCORD_DIR/target/aarch64-linux-android/release/libconcord.so"
-[ -f "$OFFICIAL_APK" ] || fail "official APK not found: $OFFICIAL_APK"
 [ -f "$LIB" ] || fail "libconcord.so not found: $LIB (run build-libconcord.sh first)"
-[ -f "$KEYSTORE" ] || fail "keystore not found: $KEYSTORE"
-command -v zip >/dev/null || fail "zip not on PATH"
-command -v unzip >/dev/null || fail "unzip not on PATH"
-command -v python3 >/dev/null || fail "python3 not on PATH (used for entry comparison)"
-for tool in zipalign apksigner aapt2; do
-  [ -x "$BUILD_TOOLS/$tool" ] || fail "$tool not found in build-tools dir: $BUILD_TOOLS"
-done
+command -v python3 >/dev/null || fail "python3 not on PATH (used for entry comparison and the tree check)"
+if [ "$CHECK_SOURCE_ONLY" != 1 ]; then
+  [ -f "$OFFICIAL_APK" ] || fail "official APK not found: $OFFICIAL_APK"
+  [ -f "$KEYSTORE" ] || fail "keystore not found: $KEYSTORE"
+  command -v zip >/dev/null || fail "zip not on PATH"
+  command -v unzip >/dev/null || fail "unzip not on PATH"
+  for tool in zipalign apksigner aapt2; do
+    [ -x "$BUILD_TOOLS/$tool" ] || fail "$tool not found in build-tools dir: $BUILD_TOOLS"
+  done
+fi
 case "$(uname -s)-$(uname -m)" in
   Linux-x86_64)  HOST_TAG="linux-x86_64" ;;
   Darwin-x86_64) HOST_TAG="darwin-x86_64" ;;
@@ -219,7 +317,7 @@ case "$(uname -s)-$(uname -m)" in
   *) fail "unsupported build host: $(uname -s)-$(uname -m)" ;;
 esac
 READELF="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf"
-[ -x "$READELF" ] || fail "llvm-readelf not found: $READELF"
+[ "$CHECK_SOURCE_ONLY" = 1 ] || [ -x "$READELF" ] || fail "llvm-readelf not found: $READELF"
 
 if [ -z "${JAVA_HOME:-}" ]; then
   for jdk in "$SCRIPT_DIR"/toolchain/jdk-*; do
@@ -245,12 +343,12 @@ if [ -n "${KEY_PASSWORD_FILE:-}" ]; then
   KEY_PW="$(printf '%s' "$KEY_PW" | tr -d '\r')"
 fi
 unset KEYSTORE_PASSWORD KEY_PASSWORD KEYSTORE_PASSWORD_FILE KEY_PASSWORD_FILE
-[ -n "$KS_PW" ] || fail "set KEYSTORE_PASSWORD_FILE (preferred) or KEYSTORE_PASSWORD"
+[ "$CHECK_SOURCE_ONLY" = 1 ] || [ -n "$KS_PW" ] || fail "set KEYSTORE_PASSWORD_FILE (preferred) or KEYSTORE_PASSWORD"
 [ -n "$KEY_PW" ] || KEY_PW="$KS_PW"
 
 # --- Output must not clobber anything -------------------------------------
 [ -n "$RELEASE_RECORD" ] || RELEASE_RECORD="${OUT%.apk}.release.txt"
-if [ "$FORCE" != 1 ]; then
+if [ "$FORCE" != 1 ] && [ "$CHECK_SOURCE_ONLY" != 1 ]; then
   [ ! -e "$OUT" ] || fail "output already exists: $OUT (use --force to overwrite, or bump --version)"
   [ ! -e "$RELEASE_RECORD" ] || fail "release record already exists: $RELEASE_RECORD (use --force to overwrite)"
 fi
@@ -262,6 +360,10 @@ done
 
 # --- Source identity: baseline commit + patch applied ----------------------
 [ -n "$PATCH_FILE" ] || PATCH_FILE="$ROOT_DIR/nowhere-concord-097.patch"
+case "$PATCH_FILE" in
+  /*) ;;
+  *) PATCH_FILE="$PWD/$PATCH_FILE" ;;
+esac
 PATCH_SHA256=""
 CONCORD_HEAD="unknown"
 if git -C "$CONCORD_DIR" rev-parse --git-dir >/dev/null 2>&1; then
@@ -281,6 +383,13 @@ if [ -f "$PATCH_FILE" ]; then
   PATCH_SHA256="$(sha256_of "$PATCH_FILE")"
   if git -C "$CONCORD_DIR" apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
     echo "source: patch $(basename "$PATCH_FILE") applied exactly (sha256 $PATCH_SHA256)"
+    if ! verify_tree_matches_patch "$CONCORD_DIR" "$PATCH_FILE"; then
+      if [ "$ALLOW_UNPINNED" = 1 ]; then
+        echo "warning: Concord tree is not exactly baseline + patch (--allow-unpinned)" >&2
+      else
+        fail "Concord tree is not exactly baseline + patch (see above; refusing to sign)"
+      fi
+    fi
   elif [ "$ALLOW_UNPINNED" = 1 ]; then
     echo "warning: patch $PATCH_FILE is not applied exactly to $CONCORD_DIR (--allow-unpinned)" >&2
   else
@@ -326,6 +435,19 @@ for record in "$RELEASE_RECORD_IN" "$BUILD_RECORD"; do
     pin_check "tsnet pin (build record vs --expected-tsnet-sha256)" \
       "$rec_tsnet" "$EXPECTED_TSNET_SHA256"
   fi
+  # A library built and recorded as one release must not be signed
+  # under another release's label. A previous release record passed
+  # with --release-record-in may legitimately name an older label
+  # (repackaging the same library), so only the build record next
+  # to the library is held to the target version.
+  rec_version="$(record_value "$record" version)"
+  if [ -n "$rec_version" ] && [ "$rec_version" != "$VERSION" ]; then
+    if [ "$record" = "$BUILD_RECORD" ]; then
+      pin_check "build record version" "$rec_version" "$VERSION"
+    else
+      echo "warning: $(basename "$record") is for $rec_version, signing as $VERSION" >&2
+    fi
+  fi
 done
 if [ "$lib_identity_checked" != 1 ]; then
   if [ "$ALLOW_UNPINNED" = 1 ]; then
@@ -333,6 +455,11 @@ if [ "$lib_identity_checked" != 1 ]; then
   else
     fail "libconcord.so identity unchecked: no build record at $BUILD_RECORD and no --expected-lib-sha256/--release-record-in; refusing to sign an unverified library (rebuild with build-libconcord.sh)"
   fi
+fi
+
+if [ "$CHECK_SOURCE_ONLY" = 1 ]; then
+  echo "source and library-record checks passed for $VERSION (nothing signed)"
+  exit 0
 fi
 
 # --- Toolchain binary hashes ------------------------------------------------

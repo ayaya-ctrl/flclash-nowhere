@@ -19,7 +19,10 @@ auto-update warning below before installing.
   与官方签名不同。安装前须先卸载官方版（先备份配置/订阅，卸载清数据）；
   本仓库各 nowhereN 包同签名，可互相覆盖安装。
 - **用量信息只出现在节点列表**，不在配置页显示；它以一个只读信息节点的形式
-  挂在节点列表底部。
+  挂在节点列表底部。不要把这个用量节点写进 `proxy-groups` 的成员列表或
+  规则目标：显式组列名会被 core 移除并给出警告，`GLOBAL`/`include-all`
+  本就不收它。手动在 app 里选中它 core 阻止不了——它指向本机拒绝端口
+  （127.0.0.1:1），选中只会让连接可见地失败，不会直连泄漏。
 - **没有手工添加 nowhere 节点的表单**：core 的 config-schema 里已登记
   nowhere 的字段与枚举（`proxy-keys`），但 FlClash 编辑器并不消费
   `proxy-keys`，所以 app 里仍无 nowhere 表单/字段补全，节点只能来自
@@ -31,8 +34,12 @@ auto-update warning below before installing.
   层目前只读响应中的 `proxies` 数组、不读 warnings/subscriptionInfo，
   所以用户界面上看不到这些警告，全部节点失败时逐节点原因也会丢失。
   这是 app 层限制，只换 libconcord.so 修不了。
-- **grade `full` / cipher `chacha` 未真机验证**，只有单元测试向量；
-  真机验证过的是默认组合 morph + core + aes + fade。
+- **grade `full` / cipher `chacha` 已 loopback 实测、未真机验证**：
+  TCP 载体五组合（morph 关、core+aes、full+aes、core+chacha、
+  full+chacha）各 5/5 通过本地 Portal loopback（含池冷/暖、错 key
+  不毒化，见 REPORT.md），不止单元测试向量；但真机 + 真实 Portal 上
+  验证过的只有默认组合 morph + core + aes + fade，full/chacha 的
+  真机与 QUIC 载体组合仍无证据。
 - **Tailscale 未真机验证**：`libconcord_tsnet.so` 保留官方库原样，未重编，
   在换核包上的加载与功能没有真机证据。
 - **QUIC 载体互通靠真机证据**：开发环境禁 UDP，loopback 只验证了 TCP 载体；
@@ -74,11 +81,11 @@ auto-update warning below before installing.
 
 ```sh
 # Android SDK build-tools
-apksigner verify --print-certs FlClash-0.9.7-nowhere8-arm64.apk
+apksigner verify --print-certs FlClash-0.9.7-nowhere9-arm64.apk
 # 输出中的 "Signer #1 certificate SHA-256 digest" 须与上面一致
 
 # 或用 keytool 看 APK 内证书（v2/v3 签名时 keytool 可能读不到，优先 apksigner）
-keytool -printcert -jarfile FlClash-0.9.7-nowhere8-arm64.apk
+keytool -printcert -jarfile FlClash-0.9.7-nowhere9-arm64.apk
 ```
 
 APK 本身的 SHA-256 写在每个 Release 的说明与发布记录里；但 APK 哈希与
@@ -114,7 +121,7 @@ Release 同属一个 GitHub 账号信任根，**证书指纹才是独立信任�
 - `REPORT.md` — 整合、互通测试与性能审计报告
 - `docs/` — Nowhere 协议与 Concord 架构源码笔记
 - `packaging/` — libconcord.so 交叉编译与换库重签脚本（参数化，见下）
-- `.github/workflows/ci.yml` — 干净基线 apply 补丁 + 定向测试 + schema 检查
+- `.github/workflows/ci.yml` — 干净基线 apply 补丁 + 定向测试 + schema/fmt/clippy 检查
 
 ## 配置示例 / Example
 
@@ -182,18 +189,27 @@ morph/grade/cipher 必须完全一致，否则静默超时。
 - 另需 `zip`/`unzip`/`python3`/`git`。
 
 脚本逐项断言、任一不符即中止：Concord 树 git HEAD 必须是基线 commit
-`75f4014f32e149732979cf167485820199263400` 且整合补丁已精确 apply
-（`git apply --reverse --check`）；工具链版本与二进制 SHA-256
+`75f4014f32e149732979cf167485820199263400`、整合补丁已精确 apply
+（`git apply --reverse --check`），且树里被改动/暂存/未跟踪的路径集合
+恰好等于补丁触及的路径集合——补丁之外的文件（多一个
+`.cargo/config.toml`、多余的 `build.rs`、被删的无关文件）会让构建/签名
+中止，`.cargo/` 下被 ignore 的文件也查。两个脚本都有
+`--check-source-only` 只跑这些源码与记录校验、不构建不签名。工具链版本与二进制 SHA-256
 （clang/ld.lld/rustc/cargo、zipalign/aapt2/apksigner.jar/llvm-readelf，
 linux-x86_64 上与发布构建所用工具链的记录值比对——这是「记录观测值」
 而非厂商公布的逐二进制哈希，能发现工具链被换，不能证明工具链
 原始纯净）；官方 APK SHA-256、tsnet SHA-256（且与构建时记录的 pin
 一致，两处 pin 不得矛盾）、导出符号、NEEDED、badging；被签名的
 libconcord.so 必须与构建记录（`libconcord.build.txt`，构建脚本写在
-库旁边）或 `--expected-lib-sha256` 一致，任意一个导出符号对的 .so
-签不成 release。输出 APK/发布记录已存在时拒绝覆盖（`--force` 才
-覆盖）。实验性绕过开关（`--allow-unpinned` 等）只供本地调试，
-不要用它们产出对外包。
+库旁边，含构建时的 version 标签、须与签名 `--version` 一致）或
+`--expected-lib-sha256` 一致。这些校验的定位要说清：它们是**一致性
+检查，不是溯源证明**。构建记录是无签名的纯文本，能挡住误签旧库/
+错版本/与补丁不一致的树这类事故；但持有签名密钥、又能改构建记录
+的人，仍可把任意 .so 签成 release——脚本无法证明某个 .so 确实由
+补丁源码构建。真正的信任锚是上面公布的证书指纹与 Release 记录的
+哈希，第三方复核靠按本文步骤重建后比对哈希。输出 APK/发布记录已
+存在时拒绝覆盖（`--force` 才覆盖）。实验性绕过开关
+（`--allow-unpinned` 等）只供本地调试，不要用它们产出对外包。
 
 ```sh
 # 1. 取 Concord 基线并打补丁（目录名与脚本默认值一致）
@@ -201,8 +217,8 @@ git clone https://github.com/concord-net/concord concord-097
 git -C concord-097 checkout 75f4014f32e149732979cf167485820199263400
 git -C concord-097 apply ../nowhere-concord-097.patch
 
-# 2. 交叉编译 libconcord.so（默认 nowhere8 / concord-097 / NDK r28c）
-packaging/build-libconcord.sh --version nowhere8
+# 2. 交叉编译 libconcord.so（默认 nowhere9 / concord-097 / NDK r28c）
+packaging/build-libconcord.sh --version nowhere9
 
 # 3. 把官方 FlClash-0.9.7-android-arm64.apk 放到 packaging/ 后换库重签。
 #    密码放 600 权限文件（首次用 read -s 写入，避免进 shell history），
@@ -211,13 +227,13 @@ install -m 600 /dev/null ~/.config/flclash-nowhere-keystore-password
 read -rsp 'keystore password: ' pw; printf '%s\n' "$pw" > ~/.config/flclash-nowhere-keystore-password; unset pw; echo
 KEYSTORE_PATH=/path/to/your.keystore \
 KEYSTORE_PASSWORD_FILE=~/.config/flclash-nowhere-keystore-password \
-packaging/swap-and-sign.sh --version nowhere8 \
+packaging/swap-and-sign.sh --version nowhere9 \
   --expected-cert-sha256 <你的证书指纹>
 ```
 
 两个脚本都可参数化（`--concord-dir`、`--official-apk`、`--out`、
 `--ndk`、`--build-tools`、`--alias` 等，见各自 `--help`），默认值对应
-当前 nowhere8 构建。自己生成的 keystore 与本仓库 Release 签名不同，
+当前 nowhere9 构建。自己生成的 keystore 与本仓库 Release 签名不同，
 装机前同样要先卸载已有版本。
 
 **tsnet 匹配**：`libconcord_tsnet.so` 不重编、保留官方库，脚本以

@@ -1,22 +1,24 @@
 # Nowhere 整合进 FlClash（Concord）— 报告
 
-## 当前状态（2026-12-23，nowhere8）
+## 当前状态（2026-12-23，nowhere9）
 
 基线 FlClash 0.9.7 / Concord `75f4014f32e149732979cf167485820199263400` /
-Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere8-arm64.apk**
-（49,959,828 字节，SHA256
-`da27d81feed83fa84fc2c9e1130b8e487dda38b32550d36c4770443a68f7fab0`，
-libconcord.so SHA256
-`0f481e07091c7ecbdf3d5abb7653be15bf779f8206cdcfc3108a357ebf616d66`），
-同 keystore 签名可覆盖安装 nowhere7，签名证书 SHA256 指纹
+Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere9-arm64.apk**
+（49,976,212 字节，SHA256
+`a0a0270c6b27f18e1b6fb8fdc236fcc82e5154ee1485518c87382bef4d7c624c`，
+libconcord.so 35,908,616 字节 SHA256
+`2ee8f444a86776056812877b8374fd204de40e6f1941342fd9d949e3d4774536`），
+同 keystore 签名可覆盖安装 nowhere8，签名证书 SHA256 指纹
 `d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`。
-nowhere8 修复第二轮审计成立项并做性能优化（TCP 预连接池、BBR
-起步、MaskedStream 真直通等，逐项销账见文末「第二轮审计修复与
-性能优化（nowhere8）」）；convert 警告 Dart 不读、编辑器无表单、
+nowhere9 修复第三轮审计成立项并继续性能优化（探活排除预连接池、
+credit 衰减、standby 回收、池命中短 deadline、MaskedStream 多
+record vectored、hub 原子预算等，逐项销账见文末「第三轮审计修复
+与性能优化（nowhere9）」）；convert 警告 Dart 不读、编辑器无表单、
 签名密钥单份无备份仍是如实披露的限制。QUIC 窗口 16/128MiB、
 ACK 每 10 包、关 explicit pacing、DATAGRAM 4MiB、keepalive 15s
 冻结不变，待真机 A/B 中位数数据裁决。QUIC 数据面 VM 禁 UDP
-无法本地互通，靠真机验证。
+无法本地互通，靠真机验证。CI 加固版（含 fmt/clippy/xtask 步骤）
+随本版源码同步，tag 包含加固 CI。
 以下为按时间顺序的历史记录，顶部状态与文末章节为准。
 
 ## 一句话结论
@@ -963,3 +965,69 @@ libconcord.so 与官方不同。
 首字节）；UDP 下载切网；静置 5 分钟；Speedtest 同服务器
 TCP/UDP 交替各 3 次中位数对比 nowhere7；回收连接关闭日志
 ack/dropped/mtu/lost/seal_max_segments 供参数 A/B 裁决。
+
+## 第三轮审计修复与性能优化（nowhere9，2026-12-23）
+
+对象：第三轮审计报告（nowhere8 b364c250/main 2f86fd3，C-N1..N4、
+S1/S2/S3/S5/S6/S7 + 第一、二轮残留 + 性能清单 1-10）。逐项核实
+后修复成立项；宿主层做不到的如实披露，不假装修好。
+
+修复：C-N1 探活排除（新增 Initiator::Probe，url-test/健康检查/
+delay API/fallback/smart 探活全部汇聚单一 probe() 拨号点标记，
+池三重排除：不命中、不 refill、不计 credit，测速不再低约 2 RTT
+污染选路）；池 credit 衰减（初始备 1、并发 miss 才扩至 8、命中
+-1、无并发 15s 减半）；standby 借出前活性检查回收死 fd；
+池命中短 deadline（clamp(2×establish EWMA, 1s, 5s) 且 ≤剩余预算
+一半）+黑洞整池失效窗口内 fresh 重拨，不再挂满 20s；refill 失败
+bump generation；auth_sent 改 AuthFrame 写出瞬间打戳。S1 脚本
+git status 恰等于补丁路径集校验（含未跟踪/被 ignore 的 .cargo）、
+表述改如实（一致性检查非溯源）；S2 脚本默认 nowhere9、swap 校验
+build record version；S3 json5 数字 token 1KiB 上限扫描中拒；
+S5 usage 谓词要求键集恰为写出的 8 键；S6 carried group 重名改名
+去重、组引用组支持、环剪边、空组级联；S7 FastHasher 进程级随机
+种子。残留：R2-N7 poll_recv 竞态消除（锁内排队+顺序点明确）；
+R2-N9 builtin-only 组警告覆盖 [DIRECT,REJECT] 等形状；R2-N3 汇总
+行计入上限（总数永不超 cap）；M3 YAML Morph 五键 near-miss 升
+quarantine（其余键仍 Warn）；M7 controller shapes usage 缺失省略
+不拼 0、用量节点单侧缺失如实展示；M2 显式组用量节点移除+警告、
+default-selected 清理。CI 加固随本版 tag（permissions read、
+persist-credentials:false、action SHA pin、假绿防护、fmt/clippy/
+xtask schema 步骤、runner pin ubuntu-24.04）；README full/chacha
+表述与本报告一致（loopback 五组合实测）。
+
+性能：MaskedStream 多 record vectored 合并（16 records/write 时
+内层 write 调用 16896→1792，-89%【实测确定性指标】；吞吐中位
+3561→5955 MiB/s【dev profile 口径，共享 CPU 噪声大，不宣称精确
+百分比】；单 record 不回退）；MaskedStream 拆半边（读写独立
+masker，无锁 split）；hub 预算 Semaphore→AtomicUsize CAS
+（reserve+drop 105.4→82.1 ns/op、dispatch+drain 834→700 ns/op
+【实测】）；GSO/GRO 日志补全（关闭日志 gro_segments/gso_segments/
+udp_rx_ios/udp_tx_ios/seal_singles + 建连日志）。冻结不改：
+窗口 16/128MiB、ACK10+关 pacing（无受控 A/B）；DATAGRAM 4MiB
+不降（864Mbps 时 BDP 约 8.4MB，1MiB 仅约 12% BDP，突发吸收变差；
+排队收益只在 buffer 填满时兑现）；keepalive 15s 不改（会话 180s
+过期下省电可忽略，25s 有 NAT 映射风险）。
+
+验证：config lib 502 passed；nowhere 58 passed/11 ignored；
+common 132、group 351、controller 通过（一次 group/controller
+组合跑出现 1 例失败、复跑全过，疑似时序 flaky）；golden 3、
+capabilities 1；xtask 194 passed（schema/ratchets/tunables/vendor
+门禁，超限函数/文件已拆分而非记录放行）；clippy config/proxy/
+common/group/controller --all-targets -D warnings 干净；fmt 通过；
+patch 15760 行/90 文件对 75f4014 apply --check 干净，脚本
+--check-source-only 通过（树恰为基线+补丁 90 路径）；TCP loopback
+五组合（morph0/core-aes/full-aes/core-chacha/full-chacha）各 4/4
+含池命中/barred 绕过/错 key 不挂死。QUIC 数据面 VM 禁 UDP 靠真机。
+
+新包：FlClash-0.9.7-nowhere9-arm64.apk，49,976,212 字节，
+SHA256 a0a0270c6b27f18e1b6fb8fdc236fcc82e5154ee1485518c87382bef4d7c624c，
+libconcord.so 35,908,616 字节 SHA256
+2ee8f444a86776056812877b8374fd204de40e6f1941342fd9d949e3d4774536，
+同 keystore 可覆盖安装 nowhere8，701 条目逐条 SHA256 仅
+libconcord.so 与官方不同，证书指纹不变。
+
+真机复测：覆盖安装 nowhere9；自动组探活后看连接数（探活不应
+每节点备 8 条）与选路延迟；TCP 冷 Flow 首字节；UDP 下载切网；
+静置 5 分钟；Speedtest 同服务器 TCP/UDP 交替各 3 次中位数对比
+nowhere8；回收连接关闭日志 ack/dropped/mtu/lost/gro_segments/
+gso_segments 供参数 A/B 裁决。

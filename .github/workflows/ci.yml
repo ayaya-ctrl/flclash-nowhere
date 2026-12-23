@@ -1,0 +1,67 @@
+name: CI
+
+# Applies the patch to a clean Concord baseline and runs the targeted
+# config/nowhere tests plus the schema gate. Only public resources are
+# referenced; no signing keys or subscription data are involved.
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # Concord submodule commit pinned by FlClash v0.9.7 (tag commit d488ab6).
+  CONCORD_BASELINE: 75f4014f32e149732979cf167485820199263400
+  PATCH_FILE: nowhere-concord-097.patch
+
+jobs:
+  patch-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v4
+
+      - name: Check out Concord baseline
+        uses: actions/checkout@v4
+        with:
+          repository: concord-net/concord
+          ref: ${{ env.CONCORD_BASELINE }}
+          path: concord-097
+
+      - name: Apply patch to clean baseline
+        working-directory: concord-097
+        run: |
+          git apply --check "../$PATCH_FILE"
+          git apply "../$PATCH_FILE"
+
+      # The baseline's rust-toolchain.toml pins the toolchain (1.100.0);
+      # rustup honours it inside the tree.
+      - name: Install pinned Rust toolchain
+        working-directory: concord-097
+        run: |
+          rustup show
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo registry and target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            concord-097/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('concord-097/Cargo.lock') }}-${{ hashFiles('nowhere-concord-097.patch') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Schema is current
+        working-directory: concord-097
+        run: cargo run --locked -p xtask -- schema --check
+
+      - name: Config and ajson tests
+        working-directory: concord-097
+        run: cargo test --locked -p concord-config --lib ajson
+
+      - name: Nowhere outbound tests
+        working-directory: concord-097
+        run: cargo test --locked -p concord-proxy --lib nowhere

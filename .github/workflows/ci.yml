@@ -3,11 +3,26 @@ name: CI
 # Applies the patch to a clean Concord baseline and runs the targeted
 # config/nowhere tests plus the schema gate. Only public resources are
 # referenced; no signing keys or subscription data are involved.
+#
+# Supply-chain hygiene:
+#   * the GITHUB_TOKEN is read-only (permissions below) and is not
+#     persisted into either checkout, so patched code executed later in
+#     the job cannot read it from .git/config;
+#   * every action is pinned to a full commit SHA (tag in the trailing
+#     comment; verified with `git ls-remote` on 2026-12-23);
+#   * the cargo cache key includes the pinned Rust toolchain file, and
+#     restore-keys only fall back within the same toolchain + Cargo.lock
+#     (a different patch may reuse, a different toolchain/lock may not).
 
 on:
   push:
+    branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 env:
   # Concord submodule commit pinned by FlClash v0.9.7 (tag commit d488ab6).
@@ -17,20 +32,29 @@ env:
 jobs:
   patch-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Check out this repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Check out Concord baseline
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: concord-net/concord
           ref: ${{ env.CONCORD_BASELINE }}
           path: concord-097
+          persist-credentials: false
 
-      - name: Apply patch to clean baseline
+      - name: Verify baseline commit and apply patch
         working-directory: concord-097
         run: |
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$CONCORD_BASELINE" ]; then
+            echo "error: Concord HEAD is $actual, expected $CONCORD_BASELINE" >&2
+            exit 1
+          fi
           git apply --check "../$PATCH_FILE"
           git apply "../$PATCH_FILE"
 
@@ -44,24 +68,35 @@ jobs:
           cargo --version
 
       - name: Cache cargo registry and target
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             concord-097/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('concord-097/Cargo.lock') }}-${{ hashFiles('nowhere-concord-097.patch') }}
+          key: ${{ runner.os }}-cargo-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-${{ hashFiles('nowhere-concord-097.patch') }}
           restore-keys: |
-            ${{ runner.os }}-cargo-
+            ${{ runner.os }}-cargo-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-
 
       - name: Schema is current
         working-directory: concord-097
         run: cargo run --locked -p xtask -- schema --check
 
+      # A test filter that matches nothing exits 0 in cargo ("0 passed"),
+      # which would silently turn this gate green if a module is renamed.
+      # Assert at least one test actually ran and passed in each step.
       - name: Config and ajson tests
         working-directory: concord-097
-        run: cargo test --locked -p concord-config --lib ajson
+        run: |
+          set -o pipefail
+          cargo test --locked -p concord-config --lib ajson 2>&1 | tee /tmp/ajson-tests.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/ajson-tests.log \
+            || { echo "error: ajson filter matched no passing tests" >&2; exit 1; }
 
       - name: Nowhere outbound tests
         working-directory: concord-097
-        run: cargo test --locked -p concord-proxy --lib nowhere
+        run: |
+          set -o pipefail
+          cargo test --locked -p concord-proxy --lib nowhere 2>&1 | tee /tmp/nowhere-tests.log
+          grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/nowhere-tests.log \
+            || { echo "error: nowhere filter matched no passing tests" >&2; exit 1; }

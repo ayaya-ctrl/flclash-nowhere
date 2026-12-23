@@ -351,7 +351,13 @@ for base in {git_dir, common_dir}:
                 "true", "yes", "on", "1")
             if (key in DENY_EXACT
                     or (key.startswith(DENY_PREFIX)
-                        and key != "extensions.worktreeconfig")
+                        and key not in ("extensions.worktreeconfig",
+                                        # actions/checkout sets
+                                        # protocol.version=2 for its
+                                        # fetch; inert for the local
+                                        # git calls here, unlike
+                                        # protocol.allow (denied).
+                                        "protocol.version"))
                     or (key.startswith(("diff.", "merge.", "submodule."))
                         and key.endswith(DENY_SUFFIX))
                     or (key == "core.sparsecheckout" and trueish)

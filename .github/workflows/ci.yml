@@ -80,14 +80,15 @@ jobs:
       # The packaging scripts' source-identity check must pass on
       # exactly this tree (baseline + patch, nothing else, including
       # ignored files and git hiding mechanisms). It needs no NDK.
-      # Also: both scripts must be executable (git mode 100755),
-      # shellcheck-clean, and carry a byte-identical shared
-      # source-check block so the two cannot drift apart.
+      # Both scripts must be shellcheck-clean and carry a
+      # byte-identical shared source-check block so the two cannot
+      # drift apart. They are invoked via bash explicitly: the
+      # publish channel does not preserve git file modes, so the
+      # scripts land as 100644 and an executable-bit gate would
+      # fail on the channel, not on the scripts.
       - name: Packaging scripts (source check, shellcheck, shared block)
         run: |
-          test -x packaging/build-libconcord.sh
-          test -x packaging/swap-and-sign.sh
-          packaging/build-libconcord.sh --check-source-only \
+          bash packaging/build-libconcord.sh --check-source-only \
             --concord-dir concord-097 --patch-file "$PATCH_FILE"
           shellcheck packaging/build-libconcord.sh packaging/swap-and-sign.sh
           for f in packaging/build-libconcord.sh packaging/swap-and-sign.sh; do

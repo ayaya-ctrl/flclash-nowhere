@@ -1,8 +1,16 @@
 name: CI
 
 # Applies the patch to a clean Concord baseline and runs the targeted
-# config/nowhere tests plus the schema gate. Only public resources are
-# referenced; no signing keys or subscription data are involved.
+# config/nowhere tests plus the schema, formatting and clippy gates.
+# Only public resources are referenced; no signing keys or
+# subscription data are involved.
+#
+# The runner is pinned to ubuntu-24.04 rather than ubuntu-latest:
+# latest silently moves to a new image (preinstalled toolchain,
+# libraries) under the same cache key, which can turn a green gate
+# red -- or mask a break -- without any change in this repository.
+# Pinning makes the image a deliberate bump; the cost is bumping it
+# by hand before GitHub retires the image.
 #
 # Supply-chain hygiene:
 #   * the GITHUB_TOKEN is read-only (permissions below) and is not
@@ -31,7 +39,7 @@ env:
 
 jobs:
   patch-tests:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - name: Check out this repository
@@ -64,8 +72,11 @@ jobs:
         working-directory: concord-097
         run: |
           rustup show
+          rustup component add clippy rustfmt
           rustc --version
           cargo --version
+          cargo clippy --version
+          cargo fmt --version
 
       - name: Cache cargo registry and target
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
@@ -81,6 +92,21 @@ jobs:
       - name: Schema is current
         working-directory: concord-097
         run: cargo run --locked -p xtask -- schema --check
+
+      - name: Formatting
+        working-directory: concord-097
+        run: cargo fmt --all --check
+
+      # The crates the patch touches most; --all-targets so test
+      # code is linted too, -D warnings so a lint cannot pass as a
+      # warning nobody reads.
+      - name: Clippy
+        working-directory: concord-097
+        run: >-
+          cargo clippy --locked
+          -p concord-config -p concord-proxy
+          -p concord-group -p concord-controller
+          --all-targets -- -D warnings
 
       # A test filter that matches nothing exits 0 in cargo ("0 passed"),
       # which would silently turn this gate green if a module is renamed.

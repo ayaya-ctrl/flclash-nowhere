@@ -189,7 +189,10 @@ jobs:
             >> concord-097/.git/config
           expect alternateRefsCommand 1
           git -C concord-097 config --unset core.alternateRefsCommand || true
-          printf '[core]\n\tsparseCheckout = false\n\tsparseCheckoutCone = true\n[extensions]\n\tworktreeConfig = true\n[protocol]\n\tversion = 2\n[gc]\n\tauto = 0\n' \
+          printf '[index]\n\tsparse = true\n' >> concord-097/.git/config
+          expect index-sparse-true 1
+          git -C concord-097 config --unset index.sparse || true
+          printf '[core]\n\tsparseCheckout = false\n\tsparseCheckoutCone = true\n[extensions]\n\tworktreeConfig = true\n[protocol]\n\tversion = 2\n[gc]\n\tauto = 0\n[index]\n\tsparse = false\n' \
             >> concord-097/.git/config
           expect checkout-written-keys 0
 
@@ -320,7 +323,11 @@ jobs:
           for spec in "concord-config 400" "concord-proxy 100" \
                       "concord-group 300" "concord-common 100"; do
             set -- $spec
-            cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"
+            if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
+              echo "::error::$1 lib tests failed: $(grep -E '^    [a-z_]+::' "/tmp/$1-tests.log" | head -5 | tr '\n' ' ')"
+              grep -A 5 '^failures:$' "/tmp/$1-tests.log" | head -20 || true
+              exit 1
+            fi
             passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' "/tmp/$1-tests.log" \
               | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
             echo "$1 passed: $passed (floor $2)"
@@ -336,7 +343,11 @@ jobs:
                       "concord-engine 30" "concord-proto 3" \
                       "concord-tls 50" "concord-quic 20"; do
             set -- $spec
-            cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"
+            if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
+              echo "::error::$1 lib tests failed: $(grep -E '^    [a-z_]+::' "/tmp/$1-tests.log" | head -5 | tr '\n' ' ')"
+              grep -A 5 '^failures:$' "/tmp/$1-tests.log" | head -20 || true
+              exit 1
+            fi
             passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' "/tmp/$1-tests.log" \
               | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
             echo "$1 passed: $passed (floor $2)"

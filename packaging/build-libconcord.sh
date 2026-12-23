@@ -492,6 +492,12 @@ for path in sorted(patch_paths | status_paths):
 if problems:
     for problem in problems:
         print(f"error: {problem}", file=sys.stderr)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            # Surface as a workflow annotation so the failure
+            # reason is visible without downloading job logs.
+            print("::error title=source check::"
+                  + problem.replace("%", "%25")
+                           .replace("\r", "%0D").replace("\n", "%0A"))
     sys.exit(1)
 print(f"source: worktree is exactly baseline + patch "
       f"({len(patch_paths)} paths; ignored files, index flags, "

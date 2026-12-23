@@ -311,8 +311,7 @@ for base in {git_dir, common_dir}:
 DENY_EXACT = {
     "core.fsmonitor", "core.hookspath", "core.excludesfile",
     "core.attributesfile", "core.pager", "core.editor", "core.sshcommand",
-    "core.gitproxy", "core.askpass", "core.sparsecheckout",
-    "core.sparsecheckoutcone", "core.untrackedcache", "core.worktree",
+    "core.gitproxy", "core.askpass", "core.worktree",
     "core.alternateobjectdirectories", "include.path",
     "sequence.editor", "protocol.allow", "transfer.hideRefs".lower(),
 }
@@ -344,16 +343,38 @@ for base in {git_dir, common_dir}:
                     continue
                 m = re.match(r"([A-Za-z][A-Za-z0-9-]*)[ \t]*(?:=(.*))?$", line)
                 if m and section:
+                    # None (bare key, no '=') is git-true; an
+                    # explicit empty value is git-false. Keep the
+                    # distinction for the boolean checks below.
                     entries.append((f"{section}.{m.group(1).lower()}",
-                                    (m.group(2) or "").strip()))
+                                    None if m.group(2) is None
+                                    else m.group(2).strip()))
         for key, value in entries:
-            if (key in DENY_EXACT or key.startswith(DENY_PREFIX)
+            # Value-gated keys: actions/checkout writes
+            # core.sparseCheckout=false + sparseCheckoutCone=true
+            # into config.worktree (and extensions.worktreeConfig
+            # into config) even for a full checkout. sparse=false
+            # hides nothing and cone alone is inert while sparse
+            # is off, so only a true-ish sparseCheckout fails
+            # (the info/sparse-checkout file check above stays).
+            # core.untrackedCache never fails: every git call here
+            # runs with -c core.untrackedCache=false, so a cached
+            # untracked listing cannot hide files from the check.
+            # extensions.worktreeConfig=true is likewise inert --
+            # it only makes git read config.worktree, whose keys
+            # are checked here; other extensions.* still fail.
+            lowered = "" if value is None else value.lower()
+            trueish = value is None or lowered in (
+                "true", "yes", "on", "1")
+            if (key in DENY_EXACT
+                    or (key.startswith(DENY_PREFIX)
+                        and key != "extensions.worktreeconfig")
                     or (key.startswith(("diff.", "merge.", "submodule."))
                         and key.endswith(DENY_SUFFIX))
+                    or (key == "core.sparsecheckout" and trueish)
                     or (key == "core.filemode"
-                        and value.lower() in ("false", "no", "off", "0"))
-                    or (key == "core.bare"
-                        and value.lower() in ("true", "yes", "on", "1"))):
+                        and lowered in ("false", "no", "off", "0"))
+                    or (key == "core.bare" and trueish)):
                 problems.append(f"dangerous git config key in {path}: {key}")
 
 replace_refs = git("for-each-ref", "--format=%(refname)",

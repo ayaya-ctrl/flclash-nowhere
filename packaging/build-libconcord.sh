@@ -517,6 +517,11 @@ CONFIG_ALLOW = {
     # key -- fails.
     "core.sparsecheckout": "bool-false",
     "core.sparsecheckoutcone": "bool",
+    # actions/checkout also writes index.sparse=false into
+    # config.worktree when disabling sparse checkout; a sparse
+    # index collapses out-of-cone directories and can hide files
+    # from status, so only the disabled form is allowlisted.
+    "index.sparse": "bool-false",
     # Every git call here runs with -c core.untrackedCache=false,
     # so a cached untracked listing cannot hide files.
     "core.untrackedcache": "bool",

@@ -179,7 +179,7 @@ jobs:
           echo "share_link passed: $passed (floor 20)"
           [ "$passed" -ge 20 ] \
             || { echo "error: share_link passed count $passed below floor 20" >&2; exit 1; }
-          cargo test --locked -p concord-config --lib golden 2>&1 | tee /tmp/golden-tests.log
+          cargo test --locked -p concord-config --test golden 2>&1 | tee /tmp/golden-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/golden-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
           echo "golden passed: $passed (floor 3)"

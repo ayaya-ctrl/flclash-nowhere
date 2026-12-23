@@ -12410,6 +12410,55 @@ index a9a9cf4..39dcec5 100644
      }
      Value::Object(map)
  }
+diff --git a/crates/engine/src/engine/lifecycle_tests.rs b/crates/engine/src/engine/lifecycle_tests.rs
+index 37ba603..9abb4a6 100644
+--- a/crates/engine/src/engine/lifecycle_tests.rs
++++ b/crates/engine/src/engine/lifecycle_tests.rs
+@@ -42,9 +42,9 @@ struct Fetched {
+ }
+ 
+ impl Fetched {
+-    async fn goes_on(counter: &AtomicUsize) -> bool {
++    async fn goes_on(counter: &AtomicUsize, patience: Duration) -> bool {
+         let before = counter.load(Ordering::SeqCst);
+-        timeout(PATIENCE, async {
++        timeout(patience, async {
+             while counter.load(Ordering::SeqCst) == before {
+                 sleep(Duration::from_millis(20)).await;
+             }
+@@ -54,12 +54,16 @@ impl Fetched {
+     }
+ 
+     async fn assert_goes_on(&self, phase: &str) {
++        self.assert_goes_on_within(phase, PATIENCE).await;
++    }
++
++    async fn assert_goes_on_within(&self, phase: &str, patience: Duration) {
+         assert!(
+-            Self::goes_on(&self.checks).await,
++            Self::goes_on(&self.checks, patience).await,
+             "health checks paused: {phase}"
+         );
+         assert!(
+-            Self::goes_on(&self.provider).await,
++            Self::goes_on(&self.provider, patience).await,
+             "provider updates paused: {phase}"
+         );
+     }
+@@ -286,7 +290,12 @@ async fn engine_stop_ends_everything_engine_start_began() {
+             Listening::DNS_ONLY,
+             "stopped"
+         );
+-        fetched.assert_goes_on("stopped").await;
++        // The group's written 1s interval is raised to the 30s
++        // health-check minimum at load, so the next round after
++        // the stop can be a full cadence away.
++        fetched
++            .assert_goes_on_within("stopped", Duration::from_secs(45))
++            .await;
+         assert_eq!(
+             settled_tasks(&engine).await,
+             applied,
 diff --git a/crates/engine/src/ops.rs b/crates/engine/src/ops.rs
 index 99252a2..3e40092 100644
 --- a/crates/engine/src/ops.rs

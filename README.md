@@ -44,10 +44,6 @@ auto-update warning below before installing.
   在换核包上的加载与功能没有真机证据。
 - **QUIC 载体互通靠真机证据**：开发环境禁 UDP，loopback 只验证了 TCP 载体；
   QUIC 的互通与测速来自真机（见 REPORT.md）。
-- **Morphe YouTube 经 Nowhere 节点可能播不了**：信息流/评论可加载、视频
-  播放失败（403），初步判断与 Portal 的 IPv6 出口和 googlevideo 签名绑定
-  有关，尚未解决；VLESS 等 IPv4 出口节点不受影响。可把
-  `googlevideo.com` / `youtubei.googleapis.com` 分流到其他节点绕开。
 - **QUIC 窗口/ACK 参数冻结待 A/B 数据**：当前 stream/conn 窗口 16/128 MiB、
   ACK 每 10 包、关 explicit pacing，是单机测速下定的，未经受控 A/B
   （交替中位数、晚高峰高丢包）裁决，不要当作已调优结论。

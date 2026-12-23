@@ -1,10 +1,17 @@
 name: CI
 
-# Applies the patch to a clean Concord baseline and runs the targeted
-# config/nowhere tests, the full xtask gate suite, and the schema,
-# formatting, clippy, shellcheck and packaging source-check gates.
-# Only public resources are referenced; no signing keys or
-# subscription data are involved.
+# Applies the patch to a clean Concord baseline and runs the full
+# lib test suites of every crate the patch touches, the full
+# xtask gate suite, and the schema, formatting, clippy,
+# shellcheck and packaging gates (source check, shared-block
+# diff, adversarial mini-tree cases, swap wrapper check). Only
+# public resources are referenced; no signing keys or
+# subscription data are involved. There is no Android
+# build/signing smoke test: that needs the NDK, build-tools and
+# a signing key, none of which belong in CI; the packaging
+# scripts' check-only and adversarial gates are the CI-side
+# substitute, and the release build itself is verified by its
+# build/release records.
 #
 # The runner is pinned to the ubuntu-24.04 label rather than
 # ubuntu-latest. That is a label pin, not an image digest pin:
@@ -24,10 +31,14 @@ name: CI
 #   * every action is pinned to a full commit SHA (tag in the trailing
 #     comment; verified with `git ls-remote` on 2026-12-23), and
 #     dependabot proposes pin bumps weekly;
-#   * the cargo cache key includes the runner OS/arch, the pinned
-#     Rust toolchain file, Cargo.lock and the patch itself, with no
-#     restore-keys: a different patch, lockfile or toolchain never
-#     reuses another build's target/ or registry cache.
+#   * the cargo cache key includes the runner OS/arch, the runner
+#     image version and shellcheck version (read from the runner
+#     itself in a step below, since the label pin still rolls),
+#     this workflow file, both packaging scripts, the pinned Rust
+#     toolchain file, Cargo.lock and the patch itself, with no
+#     restore-keys: a different patch, lockfile, toolchain, image
+#     or CI definition never reuses another build's target/ or
+#     registry cache.
 
 on:
   push:
@@ -90,12 +101,97 @@ jobs:
         run: |
           bash packaging/build-libconcord.sh --check-source-only \
             --concord-dir concord-097 --patch-file "$PATCH_FILE"
+          shellcheck --version
           shellcheck packaging/build-libconcord.sh packaging/swap-and-sign.sh
           for f in packaging/build-libconcord.sh packaging/swap-and-sign.sh; do
             sed -n '/^# BEGIN shared-source-check/,/^# END shared-source-check/p' \
               "$f" > "/tmp/$(basename "$f").shared"
           done
           diff /tmp/build-libconcord.sh.shared /tmp/swap-and-sign.sh.shared
+
+      # The swap wrapper itself (not just the shared block): with
+      # no library built, check-only must report the source
+      # result, state that library-record checks did not run, and
+      # exit 1 -- and must not read the password file.
+      - name: Swap wrapper check-only (no library yet)
+        run: |
+          set +e
+          KEYSTORE_PASSWORD_FILE=/nonexistent/password \
+            bash packaging/swap-and-sign.sh --check-source-only \
+              --concord-dir concord-097 --patch-file "$PATCH_FILE" \
+              > /tmp/swap-check.log 2>&1
+          rc=$?
+          set -e
+          cat /tmp/swap-check.log
+          [ "$rc" = 1 ]
+          grep -q 'source checks passed' /tmp/swap-check.log
+          grep -q 'library-record checks NOT run' /tmp/swap-check.log
+
+      # Adversarial regression gate for the source check on a
+      # miniature tree: content-exactness (hunk-outside append,
+      # chmod), the git config allowlist (sparseCheckout=2 and
+      # core.alternateRefsCommand must fail, the keys
+      # actions/checkout writes must pass), and honest pin
+      # labelling (a pin override must not claim full-pin).
+      - name: Packaging adversarial mini-tree cases
+        run: |
+          set -eu
+          mini="$(mktemp -d)"
+          mkdir -p "$mini/packaging" "$mini/concord-097/crates"
+          cp packaging/build-libconcord.sh packaging/swap-and-sign.sh \
+            "$mini/packaging/"
+          cd "$mini/concord-097"
+          git init -q -b main
+          git config user.email ci@example.invalid
+          git config user.name ci
+          printf 'line1\nline2\nline3\n' > a.txt
+          printf 'untouched\n' > c.txt
+          printf 'target/\n' > .gitignore
+          printf 'x\n' > crates/.keep
+          git add -A
+          git commit -qm baseline
+          head="$(git rev-parse HEAD)"
+          printf 'line1\nline2 patched\nline3\n' > a.txt
+          git add -A
+          git diff --cached > "$mini/nowhere-concord-097.patch"
+          git reset -q --hard HEAD
+          git apply "$mini/nowhere-concord-097.patch"
+          cd "$mini"
+          check() {
+            bash packaging/build-libconcord.sh --check-source-only \
+              --expected-concord-commit "$head" > /tmp/mini-check.log 2>&1
+          }
+          expect() { # name wanted-exit
+            set +e
+            check
+            rc=$?
+            set -e
+            if [ "$rc" != "$2" ]; then
+              echo "FAIL $1: want exit $2, got $rc" >&2
+              cat /tmp/mini-check.log >&2
+              exit 1
+            fi
+            echo "ok $1 (exit $rc)"
+          }
+          expect clean 0
+          grep -q 'NOT full-pin' /tmp/mini-check.log
+          printf 'evil appended\n' >> concord-097/a.txt
+          expect hunk-outside-append 1
+          git -C concord-097 checkout -- a.txt
+          git -C concord-097 apply "$mini/nowhere-concord-097.patch"
+          chmod +x concord-097/a.txt
+          expect chmod-patch-file 1
+          chmod -x concord-097/a.txt
+          printf '[core]\n\tsparseCheckout = 2\n' >> concord-097/.git/config
+          expect sparseCheckout-2 1
+          git -C concord-097 config --unset core.sparseCheckout || true
+          printf '[core]\n\talternateRefsCommand = echo pwned\n' \
+            >> concord-097/.git/config
+          expect alternateRefsCommand 1
+          git -C concord-097 config --unset core.alternateRefsCommand || true
+          printf '[core]\n\tsparseCheckout = false\n\tsparseCheckoutCone = true\n[extensions]\n\tworktreeConfig = true\n[protocol]\n\tversion = 2\n[gc]\n\tauto = 0\n' \
+            >> concord-097/.git/config
+          expect checkout-written-keys 0
 
       # The baseline's rust-toolchain.toml pins the toolchain (1.100.0);
       # rustup honours it inside the tree.
@@ -109,6 +205,18 @@ jobs:
           cargo clippy --version
           cargo fmt --version
 
+      # The ubuntu-24.04 label still rolls weekly; read the actual
+      # image and shellcheck versions off the runner so the cache
+      # key below changes with them instead of silently reusing
+      # artifacts across an image bump.
+      - name: Runner image and tool versions
+        id: runner-info
+        run: |
+          echo "image=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+          echo "shellcheck=$(shellcheck --version | sed -n 's/^version: //p')" >> "$GITHUB_OUTPUT"
+          uname -a
+          shellcheck --version
+
       - name: Cache cargo registry and target
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -116,7 +224,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             concord-097/target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-${{ hashFiles('nowhere-concord-097.patch') }}
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-info.outputs.image }}-shellcheck-${{ steps.runner-info.outputs.shellcheck }}-cargo-${{ hashFiles('.github/workflows/ci.yml', 'packaging/build-libconcord.sh', 'packaging/swap-and-sign.sh') }}-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-${{ hashFiles('nowhere-concord-097.patch') }}
           # No restore-keys on purpose (see header): exact key only.
 
       - name: Schema is current
@@ -128,8 +236,8 @@ jobs:
         run: cargo fmt --all --check
 
       # Every crate the patch touches (vendor/quinn-proto excluded:
-      # vendored code, linted upstream); --all-targets so test
-      # code is linted too, -D warnings so a lint cannot pass as a
+      # vendored code, linted upstream); --all-targets so test code
+      # is linted too, -D warnings so a lint cannot pass as a
       # warning nobody reads.
       - name: Clippy
         working-directory: concord-097
@@ -163,7 +271,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --locked -p concord-config --lib ajson 2>&1 | tee /tmp/ajson-tests.log
-          passed="$(grep -Eo '^test result: ok\. [1-9][0-9]* passed' /tmp/ajson-tests.log \
+          passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/ajson-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
           echo "ajson passed: $passed (floor 40)"
           [ "$passed" -ge 40 ] \
@@ -197,19 +305,41 @@ jobs:
           [ "$passed" -ge 50 ] \
             || { echo "error: nowhere passed count $passed below floor 50" >&2; exit 1; }
 
-      - name: Group and common tests
+      # Full lib suites of every crate the patch touches, not just
+      # the nowhere/ajson filters above: a patch that breaks an
+      # unrelated config/proxy/engine test must go red here, not
+      # on a user's phone. Floors are set well below the counts
+      # recorded in REPORT.md (config lib 502 at nowhere9, group
+      # 351, common 132, tls 333) and below the #[test] counts of
+      # the smaller crates, so they catch a renamed module or a
+      # mass-disabled suite without needing a bump per added test.
+      - name: Full lib tests (config/proxy/group/common)
         working-directory: concord-097
         run: |
           set -o pipefail
-          cargo test --locked -p concord-group --lib 2>&1 | tee /tmp/group-tests.log
-          passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/group-tests.log \
-            | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "group passed: $passed (floor 300)"
-          [ "$passed" -ge 300 ] \
-            || { echo "error: group passed count $passed below floor 300" >&2; exit 1; }
-          cargo test --locked -p concord-common --lib 2>&1 | tee /tmp/common-tests.log
-          passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/common-tests.log \
-            | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "common passed: $passed (floor 100)"
-          [ "$passed" -ge 100 ] \
-            || { echo "error: common passed count $passed below floor 100" >&2; exit 1; }
+          for spec in "concord-config 400" "concord-proxy 100" \
+                      "concord-group 300" "concord-common 100"; do
+            set -- $spec
+            cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"
+            passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' "/tmp/$1-tests.log" \
+              | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
+            echo "$1 passed: $passed (floor $2)"
+            [ "$passed" -ge "$2" ] \
+              || { echo "error: $1 passed count $passed below floor $2" >&2; exit 1; }
+          done
+
+      - name: Full lib tests (api/controller/engine/proto/tls/quic)
+        working-directory: concord-097
+        run: |
+          set -o pipefail
+          for spec in "concord-api 20" "concord-controller 5" \
+                      "concord-engine 30" "concord-proto 3" \
+                      "concord-tls 50" "concord-quic 20"; do
+            set -- $spec
+            cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"
+            passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' "/tmp/$1-tests.log" \
+              | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
+            echo "$1 passed: $passed (floor $2)"
+            [ "$passed" -ge "$2" ] \
+              || { echo "error: $1 passed count $passed below floor $2" >&2; exit 1; }
+          done

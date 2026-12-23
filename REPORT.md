@@ -1,24 +1,28 @@
 # Nowhere 整合进 FlClash（Concord）— 报告
 
-## 当前状态（2026-12-23，nowhere9）
+## 当前状态（2026-12-23，nowhere10）
 
 基线 FlClash 0.9.7 / Concord `75f4014f32e149732979cf167485820199263400` /
-Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere9-arm64.apk**
-（49,976,212 字节，SHA256
-`a0a0270c6b27f18e1b6fb8fdc236fcc82e5154ee1485518c87382bef4d7c624c`，
-libconcord.so 35,908,616 字节 SHA256
-`2ee8f444a86776056812877b8374fd204de40e6f1941342fd9d949e3d4774536`），
-同 keystore 签名可覆盖安装 nowhere8，签名证书 SHA256 指纹
+Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere10-arm64.apk**
+（49,992,596 字节，SHA256
+`2a4b34279a7abb455b86fe6bb97527bc2f4cf59247d8ced58865f23595d88fe3`，
+libconcord.so 35,954,552 字节 SHA256
+`2ace3b0b467a2ea4cf383b4dfa9e778a1f0735a48492b6880ac9033bbf2c6792`），
+同 keystore 签名可覆盖安装 nowhere9，签名证书 SHA256 指纹
 `d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`。
-nowhere9 修复第三轮审计成立项并继续性能优化（探活排除预连接池、
-credit 衰减、standby 回收、池命中短 deadline、MaskedStream 多
-record vectored、hub 原子预算等，逐项销账见文末「第三轮审计修复
-与性能优化（nowhere9）」）；convert 警告 Dart 不读、编辑器无表单、
-签名密钥单份无备份仍是如实披露的限制。QUIC 窗口 16/128MiB、
-ACK 每 10 包、关 explicit pacing、DATAGRAM 4MiB、keepalive 15s
-冻结不变，待真机 A/B 中位数数据裁决。QUIC 数据面 VM 禁 UDP
-无法本地互通，靠真机验证。CI 加固版（含 fmt/clippy/xtask 步骤）
-随本版源码同步，tag 包含加固 CI。
+nowhere10 修复从严复审（nowhere9，第二轮）成立项并继续性能优化，
+逐项销账见文末「从严复审修复与性能优化（nowhere10）」；上一轮遗留的
+高优先级 H1 net=、H3 merge 放大、H4 provider usage、H5 链接丢字段、
+H6 XHTTP、H2 carried groups 送达/SSRF 本版已修。仍如实披露的限制：
+convert 警告 Dart 不读、编辑器无 nowhere 表单、签名密钥单份无备份
+（需离线备份）、QUIC+dialer-proxy 域名 server 改为 fail-closed 报错
+（原为本机解析泄漏）、crates/quic socket 层 GRO 坏 segment 项未动。
+QUIC 窗口 16/128MiB、ACK 每 10 包、关 explicit pacing、DATAGRAM
+4MiB、keepalive 15s 冻结不变，待真机受控 A/B 中位数裁决；GRO/GSO
+日志语义已修正（rx ios 逐包计数、比值测不出 GRO 已明示，seal stats
+改建连差分），A/B 证据不再误读。QUIC 数据面 VM 禁 UDP 无法本地
+互通，靠真机验证。CI 加固版（xtask 全量/clippy 扩覆盖/shellcheck/
+runner label pin）随本版源码同步，tag 须含新 CI（先更新 CI 再打 tag）。
 以下为按时间顺序的历史记录，顶部状态与文末章节为准。
 
 ## 一句话结论

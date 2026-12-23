@@ -1,0 +1,35 @@
+# Signing material and build outputs must never be committed.
+# The keystore belongs in ~/.config/flclash-nowhere/ (the swap
+# script's default), not in this tree; these patterns are the
+# safety net for the legacy in-tree location and stray copies.
+*.keystore
+*.jks
+*keystore-password*
+*password*.txt
+.env
+.env.*
+
+# Release packages and records are published as Release assets,
+# not committed.
+*.apk
+*.idsig
+*.release.txt
+*.build.txt
+
+# Local toolchains and checkouts (see README 构建 section).
+packaging/toolchain/
+concord-097/
+concord/
+target/
+target-*/
+
+# A cargo config at the repository root would be an ancestor
+# config for concord-097 and redirect the build; the packaging
+# scripts reject it, and it must not be committed either.
+.cargo/
+
+*.log
+.DS_Store
+.idea/
+.vscode/
+*.swp

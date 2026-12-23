@@ -1,0 +1,9 @@
+# Keep the SHA-pinned actions current: dependabot proposes the
+# bump (with the new commit SHA) instead of the pins silently
+# ageing. Review the diff like any other supply-chain change.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

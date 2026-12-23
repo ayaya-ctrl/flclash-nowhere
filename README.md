@@ -81,11 +81,11 @@ auto-update warning below before installing.
 
 ```sh
 # Android SDK build-tools
-apksigner verify --print-certs FlClash-0.9.7-nowhere9-arm64.apk
+apksigner verify --print-certs FlClash-0.9.7-nowhere10-arm64.apk
 # 输出中的 "Signer #1 certificate SHA-256 digest" 须与上面一致
 
 # 或用 keytool 看 APK 内证书（v2/v3 签名时 keytool 可能读不到，优先 apksigner）
-keytool -printcert -jarfile FlClash-0.9.7-nowhere9-arm64.apk
+keytool -printcert -jarfile FlClash-0.9.7-nowhere10-arm64.apk
 ```
 
 APK 本身的 SHA-256 写在每个 Release 的说明与发布记录里；但 APK 哈希与
@@ -121,7 +121,8 @@ Release 同属一个 GitHub 账号信任根，**证书指纹才是独立信任�
 - `REPORT.md` — 整合、互通测试与性能审计报告
 - `docs/` — Nowhere 协议与 Concord 架构源码笔记
 - `packaging/` — libconcord.so 交叉编译与换库重签脚本（参数化，见下）
-- `.github/workflows/ci.yml` — 干净基线 apply 补丁 + 定向测试 + schema/fmt/clippy 检查
+- `.github/workflows/ci.yml` — 干净基线 apply 补丁 + 定向测试（计数下限）+ xtask 全量门禁 + schema/fmt/clippy/shellcheck/打包源码校验
+- `.gitignore` — keystore/密码/APK/工具链等绝不提交的清单
 
 ## 配置示例 / Example
 
@@ -190,26 +191,50 @@ morph/grade/cipher 必须完全一致，否则静默超时。
 
 脚本逐项断言、任一不符即中止：Concord 树 git HEAD 必须是基线 commit
 `75f4014f32e149732979cf167485820199263400`、整合补丁已精确 apply
-（`git apply --reverse --check`），且树里被改动/暂存/未跟踪的路径集合
-恰好等于补丁触及的路径集合——补丁之外的文件（多一个
-`.cargo/config.toml`、多余的 `build.rs`、被删的无关文件）会让构建/签名
-中止，`.cargo/` 下被 ignore 的文件也查。两个脚本都有
-`--check-source-only` 只跑这些源码与记录校验、不构建不签名。工具链版本与二进制 SHA-256
-（clang/ld.lld/rustc/cargo、zipalign/aapt2/apksigner.jar/llvm-readelf，
+（`git apply --reverse --check`），且工作树恰好等于基线+补丁——不只是
+`git status` 路径集相等：全树被 ignore 的文件也查（只有
+`target/`、`target-*/` 等构建产物白名单除外，被 ignore 的
+`build.rs`/`.env`/`docs/private/` 会让构建/签名中止），git 自身的隐藏
+机制一律拒绝（`.git/info/exclude`/`info/attributes` 有生效行、
+skip-worktree/assume-unchanged 标记、sparse-checkout、replace ref、
+grafts、`.git/config` 里的 fsmonitor/hooks/filter 驱动/include.path
+等危险键），祖先目录的 `.cargo/config`（cargo 会向上发现）也拒绝；
+补丁文件缺失直接失败，不降级为标记文件检查。构建前会 unset 能重定向
+构建/签名的继承环境（`RUSTC_WRAPPER`、`JAVA_TOOL_OPTIONS`、
+`PYTHONPATH`、`GIT_DIR`、`LD_PRELOAD` 等，名字记入记录），构建用全新
+隔离的 `CARGO_TARGET_DIR`（预置 `target/` 不会被复用），
+`$CARGO_HOME/config` 存在默认失败（`--allow-cargo-home-config` 显式
+放行并记入记录）。两个脚本都有 `--check-source-only` 只跑源码（及
+库记录）校验、不构建不签名，且不能与任何 `--allow-*` 组合（退出码
+2），绿了就是全 pin 检查通过。工具链版本与二进制 SHA-256
+（clang/ld.lld/rustc/cargo、zipalign/aapt2/apksigner.jar/llvm-readelf
+断言比对，ar/ranlib/cmake/ninja/java/zip/python3/git 记录哈希；
 linux-x86_64 上与发布构建所用工具链的记录值比对——这是「记录观测值」
 而非厂商公布的逐二进制哈希，能发现工具链被换，不能证明工具链
 原始纯净）；官方 APK SHA-256、tsnet SHA-256（且与构建时记录的 pin
-一致，两处 pin 不得矛盾）、导出符号、NEEDED、badging；被签名的
+一致，两处 pin 不得矛盾）、ELF 架构/对齐/TEXTREL/BIND_NOW、导出符号、
+NEEDED、badging、签名方案 v2+v3 且单签名者、证书指纹（默认断言上面
+公布的值，传空值是错误；换自己的 key 须显式传
+`--expected-cert-sha256` 并记入记录）、条目逐个 SHA-256 与元数据
+（压缩方式/属性/时间戳）除 libconcord.so 外与官方一致；被签名的
 libconcord.so 必须与构建记录（`libconcord.build.txt`，构建脚本写在
-库旁边，含构建时的 version 标签、须与签名 `--version` 一致）或
-`--expected-lib-sha256` 一致。这些校验的定位要说清：它们是**一致性
-检查，不是溯源证明**。构建记录是无签名的纯文本，能挡住误签旧库/
-错版本/与补丁不一致的树这类事故；但持有签名密钥、又能改构建记录
-的人，仍可把任意 .so 签成 release——脚本无法证明某个 .so 确实由
-补丁源码构建。真正的信任锚是上面公布的证书指纹与 Release 记录的
-哈希，第三方复核靠按本文步骤重建后比对哈希。输出 APK/发布记录已
-存在时拒绝覆盖（`--force` 才覆盖）。实验性绕过开关
-（`--allow-unpinned` 等）只供本地调试，不要用它们产出对外包。
+库旁边，含构建时的 version 标签、须与签名 `--version` 一致，缺
+version 或 `release-grade: no` 的记录默认拒绝签名）一致，单独
+`--expected-lib-sha256` 而无任何记录也会失败（无从核 version）。
+构建/发布记录都会写明 `allow-flags`、`env-overrides`、
+`neutralized-env` 与 `release-grade`，事后能区分全 pin 构建与放行
+构建。这些校验的定位要说清：它们是**一致性检查，不是溯源证明**。
+构建记录是无签名的纯文本，能挡住误签旧库/错版本/与补丁不一致的树
+这类事故；但持有签名密钥、又能改构建记录的人，仍可把任意 .so 签成
+release——脚本无法证明某个 .so 确实由补丁源码构建。真正的信任锚是
+上面公布的证书指纹与 Release 记录的哈希，第三方复核靠按本文步骤
+重建后比对哈希。输出 APK/发布记录已存在时拒绝覆盖（悬空 symlink
+也算已存在，`--force` 才覆盖），且以原子 rename 发布。密码文件
+group/other 可读会被拒绝；keystore 默认放在
+`~/.config/flclash-nowhere/`（仓库内旧路径仅作带警告的回退，
+`.gitignore` 兜底防误提交）。实验性绕过开关（`--allow-unpinned`
+等）只供本地调试，不要用它们产出对外包，记录里会写
+`release-grade: no`。
 
 ```sh
 # 1. 取 Concord 基线并打补丁（目录名与脚本默认值一致）
@@ -217,8 +242,8 @@ git clone https://github.com/concord-net/concord concord-097
 git -C concord-097 checkout 75f4014f32e149732979cf167485820199263400
 git -C concord-097 apply ../nowhere-concord-097.patch
 
-# 2. 交叉编译 libconcord.so（默认 nowhere9 / concord-097 / NDK r28c）
-packaging/build-libconcord.sh --version nowhere9
+# 2. 交叉编译 libconcord.so（默认 nowhere10 / concord-097 / NDK r28c）
+packaging/build-libconcord.sh --version nowhere10
 
 # 3. 把官方 FlClash-0.9.7-android-arm64.apk 放到 packaging/ 后换库重签。
 #    密码放 600 权限文件（首次用 read -s 写入，避免进 shell history），
@@ -227,13 +252,13 @@ install -m 600 /dev/null ~/.config/flclash-nowhere-keystore-password
 read -rsp 'keystore password: ' pw; printf '%s\n' "$pw" > ~/.config/flclash-nowhere-keystore-password; unset pw; echo
 KEYSTORE_PATH=/path/to/your.keystore \
 KEYSTORE_PASSWORD_FILE=~/.config/flclash-nowhere-keystore-password \
-packaging/swap-and-sign.sh --version nowhere9 \
+packaging/swap-and-sign.sh --version nowhere10 \
   --expected-cert-sha256 <你的证书指纹>
 ```
 
 两个脚本都可参数化（`--concord-dir`、`--official-apk`、`--out`、
 `--ndk`、`--build-tools`、`--alias` 等，见各自 `--help`），默认值对应
-当前 nowhere9 构建。自己生成的 keystore 与本仓库 Release 签名不同，
+当前 nowhere10 构建。自己生成的 keystore 与本仓库 Release 签名不同，
 装机前同样要先卸载已有版本。
 
 **tsnet 匹配**：`libconcord_tsnet.so` 不重编、保留官方库，脚本以

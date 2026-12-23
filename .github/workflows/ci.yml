@@ -1,26 +1,33 @@
 name: CI
 
 # Applies the patch to a clean Concord baseline and runs the targeted
-# config/nowhere tests plus the schema, formatting and clippy gates.
+# config/nowhere tests, the full xtask gate suite, and the schema,
+# formatting, clippy, shellcheck and packaging source-check gates.
 # Only public resources are referenced; no signing keys or
 # subscription data are involved.
 #
-# The runner is pinned to ubuntu-24.04 rather than ubuntu-latest:
-# latest silently moves to a new image (preinstalled toolchain,
-# libraries) under the same cache key, which can turn a green gate
-# red -- or mask a break -- without any change in this repository.
-# Pinning makes the image a deliberate bump; the cost is bumping it
-# by hand before GitHub retires the image.
+# The runner is pinned to the ubuntu-24.04 label rather than
+# ubuntu-latest. That is a label pin, not an image digest pin:
+# GitHub does not offer digest-pinned hosted runners, and the
+# ubuntu-24.04 image still rolls forward with weekly updates. The
+# label pin only removes the large silent jump when `latest` moves
+# to a new Ubuntu release; small image changes under the same label
+# remain possible, which is why the cargo cache below uses an exact
+# key with no restore-keys fallback (a changed image simply misses
+# the cache instead of reusing artifacts built under another one
+# mixed with a different patch).
 #
 # Supply-chain hygiene:
 #   * the GITHUB_TOKEN is read-only (permissions below) and is not
 #     persisted into either checkout, so patched code executed later in
 #     the job cannot read it from .git/config;
 #   * every action is pinned to a full commit SHA (tag in the trailing
-#     comment; verified with `git ls-remote` on 2026-12-23);
-#   * the cargo cache key includes the pinned Rust toolchain file, and
-#     restore-keys only fall back within the same toolchain + Cargo.lock
-#     (a different patch may reuse, a different toolchain/lock may not).
+#     comment; verified with `git ls-remote` on 2026-12-23), and
+#     dependabot proposes pin bumps weekly;
+#   * the cargo cache key includes the runner OS/arch, the pinned
+#     Rust toolchain file, Cargo.lock and the patch itself, with no
+#     restore-keys: a different patch, lockfile or toolchain never
+#     reuses another build's target/ or registry cache.
 
 on:
   push:
@@ -32,6 +39,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   # Concord submodule commit pinned by FlClash v0.9.7 (tag commit d488ab6).
   CONCORD_BASELINE: 75f4014f32e149732979cf167485820199263400
@@ -40,7 +51,7 @@ env:
 jobs:
   patch-tests:
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Check out this repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -66,6 +77,25 @@ jobs:
           git apply --check "../$PATCH_FILE"
           git apply "../$PATCH_FILE"
 
+      # The packaging scripts' source-identity check must pass on
+      # exactly this tree (baseline + patch, nothing else, including
+      # ignored files and git hiding mechanisms). It needs no NDK.
+      # Also: both scripts must be executable (git mode 100755),
+      # shellcheck-clean, and carry a byte-identical shared
+      # source-check block so the two cannot drift apart.
+      - name: Packaging scripts (source check, shellcheck, shared block)
+        run: |
+          test -x packaging/build-libconcord.sh
+          test -x packaging/swap-and-sign.sh
+          packaging/build-libconcord.sh --check-source-only \
+            --concord-dir concord-097 --patch-file "$PATCH_FILE"
+          shellcheck packaging/build-libconcord.sh packaging/swap-and-sign.sh
+          for f in packaging/build-libconcord.sh packaging/swap-and-sign.sh; do
+            sed -n '/^# BEGIN shared-source-check/,/^# END shared-source-check/p' \
+              "$f" > "/tmp/$(basename "$f").shared"
+          done
+          diff /tmp/build-libconcord.sh.shared /tmp/swap-and-sign.sh.shared
+
       # The baseline's rust-toolchain.toml pins the toolchain (1.100.0);
       # rustup honours it inside the tree.
       - name: Install pinned Rust toolchain
@@ -85,9 +115,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             concord-097/target
-          key: ${{ runner.os }}-cargo-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-${{ hashFiles('nowhere-concord-097.patch') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-${{ hashFiles('nowhere-concord-097.patch') }}
+          # No restore-keys on purpose (see header): exact key only.
 
       - name: Schema is current
         working-directory: concord-097
@@ -97,32 +126,89 @@ jobs:
         working-directory: concord-097
         run: cargo fmt --all --check
 
-      # The crates the patch touches most; --all-targets so test
+      # Every crate the patch touches (vendor/quinn-proto excluded:
+      # vendored code, linted upstream); --all-targets so test
       # code is linted too, -D warnings so a lint cannot pass as a
       # warning nobody reads.
       - name: Clippy
         working-directory: concord-097
         run: >-
           cargo clippy --locked
-          -p concord-config -p concord-proxy
-          -p concord-group -p concord-controller
+          -p concord-api -p concord-common -p concord-config
+          -p concord-controller -p concord-engine -p concord-group
+          -p concord-proto -p concord-proxy -p concord-quic
+          -p concord-tls -p xtask
           --all-targets -- -D warnings
 
       # A test filter that matches nothing exits 0 in cargo ("0 passed"),
       # which would silently turn this gate green if a module is renamed.
-      # Assert at least one test actually ran and passed in each step.
+      # Each step asserts a passed-count floor (set below the counts
+      # recorded in REPORT.md for the current release, so a renamed
+      # module or a mass-disabled test suite goes red, while ordinary
+      # test additions do not need a floor bump every time).
+      - name: xtask gates (schema/ratchets/tunables/vendor)
+        working-directory: concord-097
+        run: |
+          set -o pipefail
+          cargo test --locked -p xtask 2>&1 | tee /tmp/xtask-tests.log
+          passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/xtask-tests.log \
+            | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
+          echo "xtask passed: $passed (floor 170)"
+          [ "$passed" -ge 170 ] \
+            || { echo "error: xtask passed count $passed below floor 170" >&2; exit 1; }
+
       - name: Config and ajson tests
         working-directory: concord-097
         run: |
           set -o pipefail
           cargo test --locked -p concord-config --lib ajson 2>&1 | tee /tmp/ajson-tests.log
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/ajson-tests.log \
-            || { echo "error: ajson filter matched no passing tests" >&2; exit 1; }
+          passed="$(grep -Eo '^test result: ok\. [1-9][0-9]* passed' /tmp/ajson-tests.log \
+            | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
+          echo "ajson passed: $passed (floor 40)"
+          [ "$passed" -ge 40 ] \
+            || { echo "error: ajson passed count $passed below floor 40" >&2; exit 1; }
+
+      - name: Share-link and golden tests
+        working-directory: concord-097
+        run: |
+          set -o pipefail
+          cargo test --locked -p concord-config --lib share_link 2>&1 | tee /tmp/share-link-tests.log
+          passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/share-link-tests.log \
+            | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
+          echo "share_link passed: $passed (floor 20)"
+          [ "$passed" -ge 20 ] \
+            || { echo "error: share_link passed count $passed below floor 20" >&2; exit 1; }
+          cargo test --locked -p concord-config --lib golden 2>&1 | tee /tmp/golden-tests.log
+          passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/golden-tests.log \
+            | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
+          echo "golden passed: $passed (floor 3)"
+          [ "$passed" -ge 3 ] \
+            || { echo "error: golden passed count $passed below floor 3" >&2; exit 1; }
 
       - name: Nowhere outbound tests
         working-directory: concord-097
         run: |
           set -o pipefail
           cargo test --locked -p concord-proxy --lib nowhere 2>&1 | tee /tmp/nowhere-tests.log
-          grep -Eq '^test result: ok\. [1-9][0-9]* passed' /tmp/nowhere-tests.log \
-            || { echo "error: nowhere filter matched no passing tests" >&2; exit 1; }
+          passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/nowhere-tests.log \
+            | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
+          echo "nowhere passed: $passed (floor 50)"
+          [ "$passed" -ge 50 ] \
+            || { echo "error: nowhere passed count $passed below floor 50" >&2; exit 1; }
+
+      - name: Group and common tests
+        working-directory: concord-097
+        run: |
+          set -o pipefail
+          cargo test --locked -p concord-group --lib 2>&1 | tee /tmp/group-tests.log
+          passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/group-tests.log \
+            | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
+          echo "group passed: $passed (floor 300)"
+          [ "$passed" -ge 300 ] \
+            || { echo "error: group passed count $passed below floor 300" >&2; exit 1; }
+          cargo test --locked -p concord-common --lib 2>&1 | tee /tmp/common-tests.log
+          passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/common-tests.log \
+            | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
+          echo "common passed: $passed (floor 100)"
+          [ "$passed" -ge 100 ] \
+            || { echo "error: common passed count $passed below floor 100" >&2; exit 1; }

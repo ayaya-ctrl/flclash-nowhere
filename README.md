@@ -1,20 +1,107 @@
 # flclash-nowhere
 
-把 [Nowhere](https://github.com/NodePassProject/Nowhere) 协议整合进 [FlClash](https://github.com/chen08209/FlClash) 的 Concord 内核：在 Clash YAML 中新增 `type: nowhere` 出站，支持 TCP（TLS 1.3）与 UDP（QUIC）双载体、Morph 掩码（grade core + cipher aes + prelude-policy fade）。另支持 Anywhere 的 ajson 订阅直导入：订阅转换与 proxy-provider 内容均可解析 ajson（Nowhere 节点默认 morph/core/aes/fade），ajson 文档本身不是 profile、校验层会拒绝并逼 app 走转换（详见 REPORT.md 的 ajson 章节，含带 `User-Agent: Anywhere` + `X-Anywhere-Format: ajson/1` 双头的 provider 包装模板）。
+把 [Nowhere](https://github.com/NodePassProject/Nowhere) 协议整合进
+[FlClash](https://github.com/concord-net/FlClash) 的 Concord 内核：在 Clash YAML 中新增
+`type: nowhere` 出站，支持 TCP（TLS 1.3）与 UDP（QUIC）双载体、Morph 掩码
+（默认 grade core + cipher aes + prelude-policy fade）。另支持 Anywhere 的 ajson
+订阅格式解析（见下「ajson：core 能解析 ≠ app 能拿到」）。
 
-Nowhere protocol integration for FlClash's Concord core: adds a `type: nowhere` outbound to Clash YAML, with TCP (TLS 1.3) and UDP (QUIC) carriers and Morph masking (grade core, cipher aes, prelude-policy fade). It also reads Anywhere's ajson subscription format where a subscription's proxies are taken (subscription conversion and proxy-provider content), defaulting Nowhere nodes to morph/core/aes/fade; an ajson document loaded as a profile is refused so the host falls back to converting it (see the ajson section of REPORT.md, including a provider wrapper template carrying the `User-Agent: Anywhere` + `X-Anywhere-Format: ajson/1` headers).
+Nowhere protocol integration for FlClash's Concord core: adds a `type: nowhere`
+outbound to Clash YAML with TCP (TLS 1.3) and UDP (QUIC) carriers and Morph
+masking, plus parsing of Anywhere's ajson subscription format. This is an
+unofficial, self-signed rebuild: only `lib/arm64-v8a/libconcord.so` differs
+from the official FlClash APK. Read the known limitations and the
+auto-update warning below before installing.
+
+## 已知限制（先读）/ Known limitations
+
+- **非官方自签包**：只替换官方 APK 内的 `libconcord.so` 后用本地密钥重签，
+  与官方签名不同。安装前须先卸载官方版（先备份配置/订阅，卸载清数据）；
+  本仓库各 nowhereN 包同签名，可互相覆盖安装。
+- **用量信息只出现在节点列表**，不在配置页显示；它以一个只读信息节点的形式
+  挂在节点列表底部。
+- **没有手工添加 nowhere 节点的表单**：FlClash 编辑器无 nowhere 字段补全，
+  节点只能来自订阅转换、proxy-provider 或手写 YAML。
+- **grade `full` / cipher `chacha` 未真机验证**，只有单元测试向量；
+  真机验证过的是默认组合 morph + core + aes + fade。
+- **Tailscale 未真机验证**：`libconcord_tsnet.so` 保留官方库原样，未重编，
+  在换核包上的加载与功能没有真机证据。
+- **QUIC 载体互通靠真机证据**：开发环境禁 UDP，loopback 只验证了 TCP 载体；
+  QUIC 的互通与测速来自真机（见 REPORT.md）。
+- **Morphe YouTube 经 Nowhere 节点可能播不了**：信息流/评论可加载、视频
+  播放失败（403），初步判断与 Portal 的 IPv6 出口和 googlevideo 签名绑定
+  有关，尚未解决；VLESS 等 IPv4 出口节点不受影响。可把
+  `googlevideo.com` / `youtubei.googleapis.com` 分流到其他节点绕开。
+- **QUIC 窗口/ACK 参数冻结待 A/B 数据**：当前 stream/conn 窗口 16/128 MiB、
+  ACK 每 10 包、关 explicit pacing，是单机测速下定的，未经受控 A/B
+  （交替中位数、晚高峰高丢包）裁决，不要当作已调优结论。
+- **pin 只认叶子**：`pin` 是 Portal 叶证书的 SHA-256，与上游一致；
+  中间证书指纹不会命中。`sni: none` / `pin: none` 表示缺省（上游语义）。
+  `pin` 与 `skip-cert-verify` 同设时 pin 优先。
+- **QUIC 载体 + `dialer-proxy` 时 Portal 域名本机解析**：TCP 载体把域名交
+  egress 拨号可远程解析；QUIC 载体先在本机解析再经 egress 拨 IP，
+  Portal 主机名对本机解析器可见（与 Concord 其他 QUIC 出站一致）。
+  Flow 内的目标域名两载体都由 Portal 解析。
+
+## ⚠ 关掉 app 内自动检查更新
+
+换核包没有改 app 层，FlClash 的更新检查仍指向官方仓库
+`concord-net/FlClash`。收到官方新版提示后**不要下载安装**：签名不同，
+安装会失败；若卸载后装官方版，会丢 nowhere 功能与全部数据。
+请在设置里关闭自动检查更新，升级只用本仓库的 nowhereN 包覆盖安装。
+
+## 签名证书 / Signing certificate
+
+本仓库 Release 的 nowhereN APK 由同一把本地 RSA 4096 密钥签名
+（keystore 不随源码发布，别名 `flclash-nowhere`）：
+
+- 证书 SHA-256 指纹：
+  `d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`
+- Subject / Issuer：`CN=FlClash Nowhere (unofficial), O=local build`（自签）
+- 有效期：2026-12-21 至 2056-12-13
+- 签名方案：v2 + v3（无 v1）
+
+安装前核对指纹（任一方式）：
+
+```sh
+# Android SDK build-tools
+apksigner verify --print-certs FlClash-0.9.7-nowhere7-arm64.apk
+# 输出中的 "Signer #1 certificate SHA-256 digest" 须与上面一致
+
+# 或用 keytool 看 APK 内证书（v2/v3 签名时 keytool 可能读不到，优先 apksigner）
+keytool -printcert -jarfile FlClash-0.9.7-nowhere7-arm64.apk
+```
+
+APK 本身的 SHA-256 写在每个 Release 的说明与发布记录里；但 APK 哈希与
+Release 同属一个 GitHub 账号信任根，**证书指纹才是独立信任锚**——
+请把指纹另行保存/多渠道核对，不要只信同仓库文件。
+
+**密钥丢失处置**：签名密钥只有一份本地保管。若丢失，后续包只能换新密钥，
+所有已装用户必须卸载（清数据）后重装新包，无法覆盖升级；若泄露，
+他人可签同包名恶意包覆盖安装——发现指纹不符的「新版」一律不要装。
 
 ## 基线 / Baseline
 
-- FlClash 0.9.7，Concord 子模块 commit `75f4014f32e149732979cf167485820199263400`
-- Nowhere v3.6.2（协议层与 v3.6.1 线格式兼容）
+- FlClash [v0.9.7](https://github.com/concord-net/FlClash/releases/tag/v0.9.7)
+  （tag commit `d488ab6`），官方 arm64 APK
+  `FlClash-0.9.7-android-arm64.apk`（49,893,320 字节，
+  SHA-256 `691d481b8d6737070501470db54590cee123d3730170466b35f1615f61a8d5ce`）
+- Concord 子模块 commit `75f4014f32e149732979cf167485820199263400`
+  （[concord-net/concord](https://github.com/concord-net/concord)）
+- Nowhere v3.6.2（与 v3.6.1 线格式兼容）
+- 官方 `libconcord_tsnet.so` 原样保留，SHA-256
+  `8fc72e13664da287fad68747ccacec9e9f5a172776429c6edaa9ea623f6b9a24`
+  （打包脚本校验；源码在 Concord 的 `crates/tsnet/go`，基于
+  sagernet/tailscale，vendored 登记见 Concord `vendor/PATCHES.md` 的
+  tailscale 一节）
 
 ## 内容 / Contents
 
-- `nowhere-concord-097.patch` — 对 Concord 的完整整合补丁（apply 到上述 Concord commit）
-- `REPORT.md` — 整合、互通测试与四轮性能审计报告
+- `nowhere-concord-097.patch` — 对 Concord 上述 commit 的完整整合补丁
+- `REPORT.md` — 整合、互通测试与性能审计报告
 - `docs/` — Nowhere 协议与 Concord 架构源码笔记
-- `packaging/` — libconcord.so 交叉编译与换库重签脚本（签名密钥自备，见下）
+- `packaging/` — libconcord.so 交叉编译与换库重签脚本（参数化，见下）
+- `.github/workflows/ci.yml` — 干净基线 apply 补丁 + 定向测试 + schema 检查
 
 ## 配置示例 / Example
 
@@ -24,7 +111,7 @@ proxies:
     type: nowhere
     server: example.com
     port: 8848
-    key: "0123456789abcdef0123456789abcdef"  # 32 位小写 hex Shared Key
+    key: "0123456789abcdef0123456789abcdef"  # 示例值；填 32 位小写 hex Shared Key
     network: tcp        # tcp | udp
     morph: true
     grade: core         # core | full
@@ -33,22 +120,102 @@ proxies:
     udp: true
 ```
 
-可选字段：`sni`、`pin`（自签证书 leaf SHA-256 指纹）、`skip-cert-verify`。
+可选字段：`sni`、`pin`（叶证书 SHA-256，见已知限制）、
+`skip-cert-verify`。Morph 参数是预共享的、不协商：节点与 Portal 两侧
+morph/grade/cipher 必须完全一致，否则静默超时。
+
+## ajson：core 能解析 ≠ app 能拿到
+
+两件事要分开：
+
+1. **core 能解析 ajson**（本补丁提供）：订阅转换与 proxy-provider 内容
+   只要拿到 ajson 文档（`"anywhere": 1` 的 JSON5），就能解析出节点
+   （Nowhere 节点默认 morph/core/aes/fade）；ajson 文档本身不是 profile，
+   校验层会拒绝并逼 app 走转换。
+2. **app 能不能拿到 ajson 取决于服务端分发**（本补丁不提供）：换核包只换
+   内核，宿主抓订阅的请求头不在包内——没有 `User-Agent: Anywhere` /
+   `X-Anywhere-Format: ajson/1` 注入。直导入订阅链接时，服务端按
+   FlClash 现有 UA 分发什么格式就拿到什么；只有服务端对现有 UA 也返回
+   ajson 时直导入才成立。
+
+拿不到时可用 provider 包装模板（REPORT.md 的 ajson 章节）：在 profile 里
+手写一个 proxy-provider，手工带上双头去抓订阅。注意代价：
+
+- 订阅 URL 以明文写进 profile 文件，备份/分享 profile 即泄露订阅；
+- UA 伪装成 Anywhere 可能触发服务端的风控或封号策略，自行评估。
 
 ## 构建 / Build
 
-1. 克隆 Concord 到上述 commit，`git apply nowhere-concord-097.patch`。
-2. 用 Android NDK r28c 交叉编译 `libconcord.so`（arm64-v8a）：`packaging/build-libconcord.sh`（需设置 `ANDROID_NDK_HOME`）。
-3. 取官方 FlClash 0.9.7 arm64 APK，替换 `lib/arm64-v8a/libconcord.so` 后用自己的 keystore 重签：`packaging/swap-and-sign.sh`（需设置 `KEYSTORE_PATH` 与 `KEYSTORE_PASSWORD` 环境变量）。
+前置：Android NDK **r28c**（28.2.13676358）、rustup（Concord 树内
+`rust-toolchain.toml` pin Rust **1.100.0**，脚本断言树内实际版本；
+宿主机默认 rustc 更新不影响）、Android build-tools（zipalign/apksigner/
+aapt2）、JDK、`zip`/`unzip`/`python3`。脚本对工具链版本、官方 APK
+SHA-256、tsnet SHA-256、导出符号、NEEDED、badging 逐项断言，
+任一不符即中止，不会签出名实不符的包。
 
-注意：重签后签名与官方版不同，安装前需先卸载官方版（先备份配置）；后续自建包之间可覆盖安装。
+```sh
+# 1. 取 Concord 基线并打补丁（目录名与脚本默认值一致）
+git clone https://github.com/concord-net/concord concord-097
+git -C concord-097 checkout 75f4014f32e149732979cf167485820199263400
+git -C concord-097 apply ../nowhere-concord-097.patch
 
-Note: re-signed builds differ from the official signature; uninstall the official app first (back up your config), subsequent self-built packages overlay each other.
+# 2. 交叉编译 libconcord.so（默认 nowhere7 / concord-097 / NDK r28c）
+packaging/build-libconcord.sh --version nowhere7
+
+# 3. 把官方 FlClash-0.9.7-android-arm64.apk 放到 packaging/ 后换库重签
+#    密码只走环境变量/文件，不进 apksigner 的 argv；别名默认 flclash-nowhere
+KEYSTORE_PATH=/path/to/your.keystore \
+KEYSTORE_PASSWORD='...' \
+packaging/swap-and-sign.sh --version nowhere7 \
+  --expected-cert-sha256 <你的证书指纹>
+```
+
+两个脚本都可参数化（`--concord-dir`、`--official-apk`、`--out`、
+`--ndk`、`--build-tools`、`--alias` 等，见各自 `--help`），默认值对应
+当前 nowhere7 构建。自己生成的 keystore 与本仓库 Release 签名不同，
+装机前同样要先卸载已有版本。
+
+**tsnet 匹配**：`libconcord_tsnet.so` 不重编、保留官方库，脚本以
+SHA-256 pin 校验它与官方 APK 一致。注意这只是打包期校验：上游在
+Android 上本就不做运行时 pin（库在已签名 APK 内、按裸名经 linker
+namespace 加载），注入运行时 pin 反而会让加载器找不到库、打断
+Tailscale，因此脚本不注入。**升版清单**：换 FlClash/Concord 基线时，
+官方 APK、其 SHA-256 pin、tsnet SHA-256 pin、badging 期望值、Concord
+子模块 commit 必须整套更新；绝不能新核心配旧 tsnet（C ABI 无版本握手）。
+
+**可复现程度**：脚本固定 `SOURCE_DATE_EPOCH`（默认 zip 纪元）、
+remap 构建机路径、zip 条目去 extra 字段，并自动生成发布记录
+（`<apk>.release.txt`：APK 大小/SHA-256、libconcord.so 大小/SHA-256、
+官方 APK 与 tsnet 哈希、证书指纹）。同一 libconcord.so + 同一密钥
+重复打包逐字节一致（已验证）。但 libconcord.so 本身跨机器逐字节复现
+不保证：NDK/Rust 版本已 pin 并断言，仍可能受构建机环境（路径 remap
+覆盖不到的 C 依赖、并行构建顺序等）影响——第三方至多做到功能等价，
+用发布记录里的 libconcord.so 哈希比对即可知是否逐字节相同。
 
 ## 许可证 / License
 
-GPL-3.0。FlClash/Concord 为 GPL-3.0，Nowhere 为 GPL-3.0-only；本仓库的补丁与文档按 GPL-3.0 发布，移植代码保留上游版权与 SPDX 声明。详见 [LICENSE](LICENSE)。
+组合 effectively **GPL-3.0-only**：Nowhere 为 GPL-3.0-only，Concord 为
+GPL-3.0-or-later，FlClash 为 GPL-3.0；本仓库补丁与文档按 GPL-3.0 发布，
+移植代码保留上游版权与 SPDX 声明。详见 [LICENSE](LICENSE)。
 
-GPL-3.0. FlClash/Concord are GPL-3.0 and Nowhere is GPL-3.0-only; this repository's patch and documentation are released under GPL-3.0, with upstream copyright and SPDX notices preserved in ported code. See [LICENSE](LICENSE).
+Release APK 的 corresponding source：本仓库的
+`nowhere-concord-097.patch` + `packaging/` 脚本，加上 FlClash v0.9.7
+（tag commit `d488ab6`）、其 Concord 子模块 commit
+`75f4014f32e149732979cf167485820199263400`、Nowhere v3.6.2；APK 内
+其余文件（含 `libconcord_tsnet.so`，源码见 Concord `crates/tsnet/go`
+与 vendored tailscale）与官方 FlClash v0.9.7 arm64 APK 逐字节相同，
+官方 APK 的 SHA-256 见「基线」。
 
-上游 / Upstream: [FlClash](https://github.com/chen08209/FlClash) · [Nowhere](https://github.com/NodePassProject/Nowhere) · [anywhere-rs](https://github.com/NodePassProject/anywhere-rs)
+Effectively GPL-3.0-only: Nowhere is GPL-3.0-only, Concord is
+GPL-3.0-or-later, FlClash is GPL-3.0. Corresponding source for the
+Release APKs is this repository's patch and packaging scripts plus
+FlClash v0.9.7 (`d488ab6`), its Concord submodule commit above, and
+Nowhere v3.6.2; everything else in the APK, including
+`libconcord_tsnet.so`, is byte-identical to the official FlClash v0.9.7
+arm64 APK.
+
+上游 / Upstream:
+[FlClash](https://github.com/concord-net/FlClash) ·
+[Concord](https://github.com/concord-net/concord) ·
+[Nowhere](https://github.com/NodePassProject/Nowhere) ·
+[anywhere-rs](https://github.com/NodePassProject/anywhere-rs)

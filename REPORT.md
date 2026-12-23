@@ -1,6 +1,24 @@
 # Nowhere 整合进 FlClash（Concord）— 报告
 
-日期：2026-12-21（合入与互通测试同日）。状态：**第一阶段（TCP 载体）已合入并与上游 Portal 完成 loopback 互通（Morph 开/关两轮）；第二阶段 QUIC 载体已实现并通过定向编译/单元测试，但本 VM 禁止一切 UDP sendto，QUIC 互通未能在本机验证（互通测试已写好，UDP 可用环境/真机可跑）。Android 打包已完成（换核路线，见文末「Android 打包」）。** patch 见 `nowhere-concord.patch`（含互通测试代码）。
+## 当前状态（2026-12-23，nowhere7）
+
+基线 FlClash 0.9.7 / Concord `75f4014f32e149732979cf167485820199263400` /
+Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere7-arm64.apk**
+（49,931,156 字节，SHA256
+`b2745f5f27877bd9ac85daf2d65e15602cab40e9b28b774f4058a3ab051a301d`，
+libconcord.so SHA256
+`c14dac07129c59c4e3a2af48ef8c5834cd2be244155c1f4f53afe3079090e882`），
+同 keystore 签名可覆盖安装 nowhere6，签名证书 SHA256 指纹
+`d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`。
+nowhere7 修复 2026-12-23 外部审计报告全部成立项（逐项销账见文末
+「审计修复（nowhere7）」）；QUIC 窗口 16/128MiB、ACK 每 10 包、关
+explicit pacing 冻结不变，待 A/B 中位数数据裁决。TCP 载体 loopback
+互通实测（Morph AES+core+fade 与 morph off 两轮 4/4）；QUIC 载体
+VM 禁 UDP 无法本地互通，真机已验（nowhere2 起 Speedtest，最新单次
+UDP 约 864 vs TCP 约 924 Mbps，中位数复测待做）。已知限制前置见
+公开仓库 README（用量只在节点列表、配置页不显示、无手工表单、
+grade full/chacha 与 Tailscale 未真机验证、关 app 内自动更新）。
+以下为按时间顺序的历史记录，顶部状态与文末章节为准。
 
 ## 一句话结论
 
@@ -357,8 +375,8 @@ SHA256 `4e7b0808495d3b75fe7ca73c37571266db293840954e1bf84b93c248dd190050`），
 - Tailscale：本机构建未带 Go，tsnet 库未重编（构建警告，预期内）；
   APK 内保留官方 `libconcord_tsnet.so`，核心运行时加载它且不校验哈希
   （Android 官方构建本就不 pin）。Tailscale 功能未真机验证。
-- 签名密钥由构建者自备（RSA 4096），
-  签名密钥与密码由构建者自行保管，不随源码发布。
+- 签名密钥：本地 keystore（RSA 4096，30 年，不随源码发布），
+  密码单独保管（600 权限，不写进报告）。
   后续更新包必须用同一密钥签名才能覆盖安装本包，密钥文件勿删。
 
 安装步骤（真机）：
@@ -775,3 +793,116 @@ SHA256 0357aebb7a8142c468883bd48cec66175f7ac4bd2a037e1c83124d52c311f7b3，
 更新），进代理页节点列表滚到底部，应看到「用量 已用 X/Y · 剩余 Z
 · 到期 …」节点；不要选中它。配置页卡片仍不显示用量（app 层限制，
 见上）。provider 包装配置用法则在代理页 provider 列表看用量条。
+
+## 审计修复（2026-12-23，nowhere7）
+
+外部审计报告（H1-H5、M1-M16、L1-L12、P1-P12、O1-O10，含动态验证
+第九节）逐项核实后修复。性能红线：硬件 AES/GSO/AES 扩展密钥缓存
+不回退；窗口 16/128MiB、ACK 每 10 包、关 explicit pacing、DATAGRAM
+4MiB 缓冲冻结（O3/O4 待 A/B 中位数+晚高峰数据裁决，改参数可能降速）。
+
+已修：
+- H1 ajson 嗅探裸 `/` 死循环（前进一字节+步数上限，回归测试）。
+- H2 ajson 警告三路径送达（provider 并入 Content.report；convert 带
+  warnings 字段，非 ajson 响应字节不变）。
+- H3 key/pin/server/port 校验前移 parse 层 quarantine，坏 key 不再
+  fail-open 到 DIRECT（回归测试；ajson 路径 port=0/空 server 原已拒）。
+- H4 构建/换库脚本参数化入库（默认 nowhere7），README 三步可复现。
+- H5 README 公布签名证书指纹与核对命令、密钥丢失处置。
+- M1 模板合并上限（proxies ≤10000、合并克隆 ≤64MiB、JSON5 值/字符串
+  总量上限，回归测试）。
+- M2 用量死节点 `x-usage-info` 标记：不进 GLOBAL/include-all、encode
+  跳过，节点保留。
+- M3 未知键记 note、近似拼写（gradee/morphh 等）invalid 并提示。
+- M4 QUIC CLOSE/控制流结束后 poll_recv 排空返回 BrokenPipe，route 移除。
+- M5 TCP Morph keystream 上限与上游一致（ChaCha 2^38-64、AES 2^48）。
+- M6 schema/api.json 再生，usage 全 None 返回 None、缺失保持缺失。
+- M7 provider usage 整组替换、全 None 不写、unchanged 路径重应用。
+- M8 README 区分「core 能解析」与「app 能拿到」（宿主抓取头不在
+  换核包内，Dart 层限制，文档明示为替代）。
+- M9 config-schema nowhere 字段/枚举登记；vendor/PATCHES.md 登记
+  ACK 阈值、explicit_pacing、DATAGRAM 丢弃计数三项 vendored 改动。
+- M10 工具链 pin+校验（NDK r28c、Rust 1.100.0 树内断言、官方 APK
+  SHA256、tsnet 打包期 pin、badging/符号断言失败退出）、密码 env:
+  来源不进 argv、mktemp+trap。
+- M11 tsnet 打包期 SHA256 pin 并断言与官方一致；不注入运行时 pin
+  （上游 Android 本就不 pin，注入会打断加载，脚本留实验开关并注明）；
+  升版清单含 tsnet 匹配。
+- M12 SOURCE_DATE_EPOCH、remap 补全、发布记录自动生成
+  （APK/lib 大小与 SHA256、证书指纹），README 说明可复现边界。
+- M13 README 明示关 app 内自动检查更新（官方版签名墙）。
+- M14 移植文件补 Copyright (C) 2026 NodePassProject + SPDX，新文件
+  补 SPDX；README 许可证 effectively GPL-3.0-only、FlClash/Concord/
+  tsnet 来源指针。
+- M15 REPORT 顶部当前状态（本节上方）+ README 已知限制前置。
+- M16 publish/.github/workflows/ci.yml（干净基线 apply patch +
+  schema check + ajson/nowhere 定向测试）+ CONTRIBUTING.md。
+- L1 重组槽周期过期（watcher 睡到最近到期，≤30s）。
+- L2 Flow 建立内部上限 20s（两载体，min(caller deadline, 20s)）。
+- L3 UoT 坏 Target 包丢弃继续；发送超限/非法域名静默丢弃。
+- L4 pin 改叶子-only 校验（与上游一致），文档同步。
+- L5 QUIC+dialer-proxy 本机解析文档明示（无低风险远程解析路径）。
+- L6 nowhere:// 分享链接 encode/decode 对称。
+- L7 SHA256/HMAC/ChaCha20 换 workspace crate（ChaCha SIMD），
+  Credentials/MorphKeys 只保留用到的钥匙，Debug 全脱敏
+  （含 NowhereOpts）。
+- L8 prelude 取/发/标记同锁；fade 改上游拒绝采样。
+- L9 sni/pin `none`=缺省（parse+build）；udp:false 对 QUIC 节点记
+  note；dispatch 每 64 包 yield；packet_id 回绕 CAS 不发 0；
+  MaskedStream Core appdata 直通（O9）。
+- L10 重复键 note/anywhere 重复报错、carried groups 坏组 note、
+  smux/udp-over-tcp 吞掉 note、ss 空密码 note、grade/cipher=none
+  不静默变默认、hysteria 速率 clamp/brutal 带宽 note、base64 ajson
+  provider 与 convert 一致。
+- O1 Nowhere endpoint 本地 CID 0→8（切网/NAT rebinding 迁移）。
+- O2 无活跃 Flow 180s 关缓存会话（停 keepalive 永久唤醒）。
+- O5 UDP 发送 headroom 原地组帧（2 分配 2 拷贝→1 分配 1 拷贝），
+  接收 dispatch 不 clone Sender、permit 移出锁外、域名免 String。
+- O6 Seal open 返回偏移去 memmove（GRO 两次拷贝→一次）。
+- O7 AesCtr 字宽 XOR+4 块并行 encrypt_blocks、连续段免 seek。
+- O8 DATAGRAM 丢弃计数（vendor tx/rx + hub queue/budget）入连接
+  关闭 debug 日志；4MiB 缓冲数值冻结。
+- O10 见 O5 锁外 permit/route 无 clone。
+
+不成立/已销账不修：
+- L11 stored/页对齐建议：动态验证推翻（官方同样 deflate 非对齐、
+  extractNativeLibs=true），不做 zip -0；其余脚本小项已随 M10 修。
+- L12 三版同字节数：机制查清（verity padding 对齐吸收），发布记录
+  已由脚本自动生成。
+- H3 port=0/空 server 子项：ajson 路径原已被拒，仅 YAML 路径成立，
+  已随 H3 一并前移校验。
+- L9 分片 TooLarge 孤儿：上游 parity，改不 retry 会把可恢复 MTU
+  shrink 变丢包，不改。
+- L10 flow-style JSON 带顶层 anywhere 误 claim：与畸形 ajson 不可
+  区分，保留报错；链接 query 重复键 first-wins、path 段丢弃未改。
+- P10/P11/P12：推测/无定论，靠真机 debug 日志与 A/B 数据，不预改。
+
+冻结待数据：O3 ACK/pacing 对齐、O4 窗口分级/回退、P5 发送缓冲
+数值。用连接关闭日志 ack_frames_tx 与 datagram 计数、交替中位数、
+晚高峰高丢包三组数据裁决。
+
+验证：concord-config lib 482 passed；golden 3、capabilities 1；
+group provider 64；nowhere 单元 37 passed/7 ignored（含上游向量）；
+concord-tls 333；xtask 全量 194 passed（schema/ratchets/tunables/
+vendor 登记门禁）；clippy 改动 crate --all-targets -D warnings 干净；
+fmt 通过；patch 对 Concord 75f4014 `git apply --check` 干净
+（75 文件）；TCP loopback 互通 Morph AES+core+fade 4/4、morph off
+4/4（错误 key 分别 10s 超时拒绝/2.3ms 拒绝，均不挂死；UoT echo
+因 VM 禁 UDP 跳过）。QUIC 互通 VM 无法验，靠真机。
+
+新包：FlClash-0.9.7-nowhere7-arm64.apk，49,931,156 字节，SHA256
+b2745f5f27877bd9ac85daf2d65e15602cab40e9b28b774f4058a3ab051a301d，
+libconcord.so 35,810,248 字节 SHA256
+c14dac07129c59c4e3a2af48ef8c5834cd2be244155c1f4f53afe3079090e882，
+同 keystore 签名（证书指纹
+d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a，
+v2+v3、701 条目仅 libconcord.so 不同、badging/符号断言通过）可
+覆盖安装 nowhere6。构建：`packaging/build-libconcord.sh --version
+nowhere7` + `packaging/swap-and-sign.sh --version nowhere7`。
+
+真机复测：覆盖安装 nowhere7；刷新 ajson 订阅看节点列表底部用量
+节点（且 GLOBAL/include-all 组里不应出现它）；UDP 节点下载中切
+WiFi↔5G 看是否不断流（CID 8）；选中 UDP 节点后静置 5 分钟以上
+再用，看会话是否已过期重建、待机唤醒是否减少；同节点同
+Speedtest 服务器 TCP/UDP 交替各 3 次取中位数与 nowhere6 对比
+（预期不降速，拷贝消除可能略升）。

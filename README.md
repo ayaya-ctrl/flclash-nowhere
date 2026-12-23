@@ -20,8 +20,17 @@ auto-update warning below before installing.
   本仓库各 nowhereN 包同签名，可互相覆盖安装。
 - **用量信息只出现在节点列表**，不在配置页显示；它以一个只读信息节点的形式
   挂在节点列表底部。
-- **没有手工添加 nowhere 节点的表单**：FlClash 编辑器无 nowhere 字段补全，
-  节点只能来自订阅转换、proxy-provider 或手写 YAML。
+- **没有手工添加 nowhere 节点的表单**：core 的 config-schema 里已登记
+  nowhere 的字段与枚举（`proxy-keys`），但 FlClash 编辑器并不消费
+  `proxy-keys`，所以 app 里仍无 nowhere 表单/字段补全，节点只能来自
+  订阅转换、proxy-provider 或手写 YAML。
+- **ajson 转换警告用户看不到（convert 路径）**：被跳过节点（direct、
+  sudoku、无效节点）的警告在 provider 路径会并入 core 的
+  Content.report（app 日志/报告可见）；但直导入走 convert 时，警告与
+  `subscriptionInfo` 只存在于 core 的 convert 响应里，FlClash 的 Dart
+  层目前只读响应中的 `proxies` 数组、不读 warnings/subscriptionInfo，
+  所以用户界面上看不到这些警告，全部节点失败时逐节点原因也会丢失。
+  这是 app 层限制，只换 libconcord.so 修不了。
 - **grade `full` / cipher `chacha` 未真机验证**，只有单元测试向量；
   真机验证过的是默认组合 morph + core + aes + fade。
 - **Tailscale 未真机验证**：`libconcord_tsnet.so` 保留官方库原样，未重编，
@@ -65,20 +74,24 @@ auto-update warning below before installing.
 
 ```sh
 # Android SDK build-tools
-apksigner verify --print-certs FlClash-0.9.7-nowhere7-arm64.apk
+apksigner verify --print-certs FlClash-0.9.7-nowhere8-arm64.apk
 # 输出中的 "Signer #1 certificate SHA-256 digest" 须与上面一致
 
 # 或用 keytool 看 APK 内证书（v2/v3 签名时 keytool 可能读不到，优先 apksigner）
-keytool -printcert -jarfile FlClash-0.9.7-nowhere7-arm64.apk
+keytool -printcert -jarfile FlClash-0.9.7-nowhere8-arm64.apk
 ```
 
 APK 本身的 SHA-256 写在每个 Release 的说明与发布记录里；但 APK 哈希与
 Release 同属一个 GitHub 账号信任根，**证书指纹才是独立信任锚**——
 请把指纹另行保存/多渠道核对，不要只信同仓库文件。
 
-**密钥丢失处置**：签名密钥只有一份本地保管。若丢失，后续包只能换新密钥，
-所有已装用户必须卸载（清数据）后重装新包，无法覆盖升级；若泄露，
-他人可签同包名恶意包覆盖安装——发现指纹不符的「新版」一律不要装。
+**密钥丢失处置**：签名密钥目前只有一份本地保管，**尚无备份**（本文不
+声称已做任何备份）。若丢失，后续包只能换新密钥，所有已装用户必须
+卸载（清数据）后重装新包，无法覆盖升级；若泄露，他人可签同包名
+恶意包覆盖安装——发现指纹不符的「新版」一律不要装。建议维护者尽快
+做一份离线加密备份（keystore + 密码分开存放、异地保存），并定期
+验证备份可读；在备份真正完成前，请按「单点故障」理解本包的升级
+连续性。
 
 ## 基线 / Baseline
 
@@ -146,12 +159,41 @@ morph/grade/cipher 必须完全一致，否则静默超时。
 
 ## 构建 / Build
 
-前置：Android NDK **r28c**（28.2.13676358）、rustup（Concord 树内
-`rust-toolchain.toml` pin Rust **1.100.0**，脚本断言树内实际版本；
-宿主机默认 rustc 更新不影响）、Android build-tools（zipalign/apksigner/
-aapt2）、JDK、`zip`/`unzip`/`python3`。脚本对工具链版本、官方 APK
-SHA-256、tsnet SHA-256、导出符号、NEEDED、badging 逐项断言，
-任一不符即中止，不会签出名实不符的包。
+工具链取得方式（版本与脚本断言一致；下载后先验哈希再解压）：
+
+- **Android NDK r28c**（28.2.13676358）：从
+  `https://dl.google.com/android/repository/android-ndk-r28c-linux.zip`
+  下载（722,261,334 字节，官方 SHA-1
+  `a7b54a5de87fecd125a17d54f73c446199e72a64`，见 android/ndk 的 r28c
+  release 页；macOS/Windows 包与哈希同页）。或用 SDK Manager 装
+  `ndk;28.2.13676358`。解压后把目录放到 `packaging/toolchain/android-ndk-r28c`
+  或用 `--ndk` / `ANDROID_NDK_HOME` 指过去。
+- **Android build-tools 36.0.0**（zipalign/apksigner/aapt2）：SDK Manager
+  装 `build-tools;36.0.0`，目录放到 `packaging/toolchain/android-16`
+  或用 `--build-tools` / `ANDROID_BUILD_TOOLS` 指过去。
+- **JDK 21**：Temurin 21（发布构建用 21.0.13.1+2，adoptium/temurin21-binaries
+  的 GitHub release，tarball SHA-256 以该 release 公布值为准）；设
+  `JAVA_HOME` 或放到 `packaging/toolchain/jdk-*`。
+- **Rust**：装 [rustup](https://rustup.rs)，并
+  `rustup target add aarch64-linux-android`；Concord 树内
+  `rust-toolchain.toml` pin Rust **1.100.0**，rustup 会在树内自动选用
+  （并校验组件哈希），宿主机默认 rustc 更新不影响，脚本断言树内
+  实际版本。
+- 另需 `zip`/`unzip`/`python3`/`git`。
+
+脚本逐项断言、任一不符即中止：Concord 树 git HEAD 必须是基线 commit
+`75f4014f32e149732979cf167485820199263400` 且整合补丁已精确 apply
+（`git apply --reverse --check`）；工具链版本与二进制 SHA-256
+（clang/ld.lld/rustc/cargo、zipalign/aapt2/apksigner.jar/llvm-readelf，
+linux-x86_64 上与发布构建所用工具链的记录值比对——这是「记录观测值」
+而非厂商公布的逐二进制哈希，能发现工具链被换，不能证明工具链
+原始纯净）；官方 APK SHA-256、tsnet SHA-256（且与构建时记录的 pin
+一致，两处 pin 不得矛盾）、导出符号、NEEDED、badging；被签名的
+libconcord.so 必须与构建记录（`libconcord.build.txt`，构建脚本写在
+库旁边）或 `--expected-lib-sha256` 一致，任意一个导出符号对的 .so
+签不成 release。输出 APK/发布记录已存在时拒绝覆盖（`--force` 才
+覆盖）。实验性绕过开关（`--allow-unpinned` 等）只供本地调试，
+不要用它们产出对外包。
 
 ```sh
 # 1. 取 Concord 基线并打补丁（目录名与脚本默认值一致）
@@ -159,20 +201,23 @@ git clone https://github.com/concord-net/concord concord-097
 git -C concord-097 checkout 75f4014f32e149732979cf167485820199263400
 git -C concord-097 apply ../nowhere-concord-097.patch
 
-# 2. 交叉编译 libconcord.so（默认 nowhere7 / concord-097 / NDK r28c）
-packaging/build-libconcord.sh --version nowhere7
+# 2. 交叉编译 libconcord.so（默认 nowhere8 / concord-097 / NDK r28c）
+packaging/build-libconcord.sh --version nowhere8
 
-# 3. 把官方 FlClash-0.9.7-android-arm64.apk 放到 packaging/ 后换库重签
-#    密码只走环境变量/文件，不进 apksigner 的 argv；别名默认 flclash-nowhere
+# 3. 把官方 FlClash-0.9.7-android-arm64.apk 放到 packaging/ 后换库重签。
+#    密码放 600 权限文件（首次用 read -s 写入，避免进 shell history），
+#    不要写在命令行上；别名默认 flclash-nowhere。
+install -m 600 /dev/null ~/.config/flclash-nowhere-keystore-password
+read -rsp 'keystore password: ' pw; printf '%s\n' "$pw" > ~/.config/flclash-nowhere-keystore-password; unset pw; echo
 KEYSTORE_PATH=/path/to/your.keystore \
-KEYSTORE_PASSWORD='...' \
-packaging/swap-and-sign.sh --version nowhere7 \
+KEYSTORE_PASSWORD_FILE=~/.config/flclash-nowhere-keystore-password \
+packaging/swap-and-sign.sh --version nowhere8 \
   --expected-cert-sha256 <你的证书指纹>
 ```
 
 两个脚本都可参数化（`--concord-dir`、`--official-apk`、`--out`、
 `--ndk`、`--build-tools`、`--alias` 等，见各自 `--help`），默认值对应
-当前 nowhere7 构建。自己生成的 keystore 与本仓库 Release 签名不同，
+当前 nowhere8 构建。自己生成的 keystore 与本仓库 Release 签名不同，
 装机前同样要先卸载已有版本。
 
 **tsnet 匹配**：`libconcord_tsnet.so` 不重编、保留官方库，脚本以
@@ -196,7 +241,9 @@ remap 构建机路径、zip 条目去 extra 字段，并自动生成发布记录
 
 组合 effectively **GPL-3.0-only**：Nowhere 为 GPL-3.0-only，Concord 为
 GPL-3.0-or-later，FlClash 为 GPL-3.0；本仓库补丁与文档按 GPL-3.0 发布，
-移植代码保留上游版权与 SPDX 声明。详见 [LICENSE](LICENSE)。
+移植代码（Nowhere 协议核心）保留上游 NodePassProject 版权与 SPDX
+声明；ajson 解析等为本整合新写的代码只带 SPDX 声明、不挂
+NodePassProject 版权。详见 [LICENSE](LICENSE)。
 
 Release APK 的 corresponding source：本仓库的
 `nowhere-concord-097.patch` + `packaging/` 脚本，加上 FlClash v0.9.7

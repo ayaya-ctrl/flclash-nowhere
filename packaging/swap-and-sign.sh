@@ -2,8 +2,10 @@
 # Swap libconcord.so in the official FlClash arm64 APK, zipalign, re-sign.
 #
 # Defaults reproduce the nowhere7 release package in this repository's
-# layout:
-#   KEYSTORE_PASSWORD=... packaging/swap-and-sign.sh \
+# layout. Keep the password in a 600-permission file, never on the
+# command line or in shell history:
+#   KEYSTORE_PASSWORD_FILE=$HOME/.config/flclash-nowhere/keystore-password \
+#     packaging/swap-and-sign.sh \
 #     --expected-cert-sha256 d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a
 # Everything is parameterised for the next rebase; see --help.
 #
@@ -15,12 +17,32 @@
 #     NEEDED entries are system libraries only;
 #   * badging: package, versionName, versionCode, minSdk, native-code;
 #   * after signing, the entry list matches the official APK and every
-#     entry except lib/arm64-v8a/libconcord.so is byte-identical (CRC);
+#     entry except lib/arm64-v8a/libconcord.so is byte-identical
+#     (per-entry SHA-256 of the decompressed contents, not just CRC);
+#   * the library being signed is the one the build produced: its
+#     SHA-256 must match the build record build-libconcord.sh wrote
+#     next to it (libconcord.build.txt), an explicit
+#     --expected-lib-sha256, or a previous release record passed with
+#     --release-record-in -- an arbitrary .so with the right exports is
+#     no longer signable as a release (--allow-unpinned downgrades
+#     this to a warning for experiments);
+#   * the Concord tree is at the pinned baseline commit with the
+#     integration patch applied exactly, and the tsnet pin recorded
+#     at build time agrees with --expected-tsnet-sha256 here (the two
+#     pins cannot silently contradict each other);
+#   * toolchain binaries (zipalign/aapt2/apksigner.jar/llvm-readelf)
+#     match the recorded linux-x86_64 hashes (observed values, see
+#     build-libconcord.sh header for what that does and does not prove);
 #   * optionally, the signer certificate SHA-256 fingerprint.
+# The output APK and release record are never overwritten unless
+# --force is given.
 #
-# The keystore password is read by apksigner from the environment or a
-# file (env:/file:), never placed on its command line. The key alias is
-# "flclash-nowhere" by default (--alias / KEY_ALIAS).
+# The keystore password reaches apksigner through its environment
+# (env:), never its command line, and is passed to that one process
+# only: it is captured, unset from this script's environment, and
+# re-supplied solely on the apksigner invocation, so zip/python3/etc.
+# do not inherit it. The key alias is "flclash-nowhere" by default
+# (--alias / KEY_ALIAS).
 #
 # Reproducibility: SOURCE_DATE_EPOCH (default: zip epoch) fixes the swapped
 # entry's timestamp, zip -X strips extra fields, and a release record with
@@ -59,6 +81,17 @@ EXPECTED_PACKAGE="${EXPECTED_PACKAGE:-com.follow.clash}"
 EXPECTED_VERSION_CODE="${EXPECTED_VERSION_CODE:-2026124018}"
 EXPECTED_MIN_SDK="${EXPECTED_MIN_SDK:-24}"
 ALLOW_UNPINNED=0
+ALLOW_TOOLCHAIN_MISMATCH=0
+FORCE=0
+EXPECTED_LIB_SHA256="${EXPECTED_LIB_SHA256:-}"
+RELEASE_RECORD_IN="${RELEASE_RECORD_IN:-}"
+EXPECTED_CONCORD_COMMIT="${EXPECTED_CONCORD_COMMIT:-75f4014f32e149732979cf167485820199263400}"
+PATCH_FILE="${PATCH_FILE:-}"
+# Observed linux-x86_64 toolchain binary hashes (see header).
+EXPECTED_ZIPALIGN_SHA256="${EXPECTED_ZIPALIGN_SHA256:-c5f559e946de5a9e7d58792181db20383b228877812136bc469d97ae00a43b0a}"
+EXPECTED_AAPT2_SHA256="${EXPECTED_AAPT2_SHA256:-1a6a396b9cd071f7040071fdd108718cb98c3c9f4960044f373b288993d19eb7}"
+EXPECTED_APKSIGNER_JAR_SHA256="${EXPECTED_APKSIGNER_JAR_SHA256:-3716d9311e55d2b0918a2fd9d54ba9e406c5f6abeea700b287f11259bc163dec}"
+EXPECTED_READELF_SHA256="${EXPECTED_READELF_SHA256:-2a28d786027488ebd0e260efe59d15c5dedb939eacbae34a6a9065a3a2f6d054}"
 RELEASE_RECORD="${RELEASE_RECORD:-}"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
 
@@ -79,33 +112,59 @@ Usage: swap-and-sign.sh [options]
   --expected-tsnet-sha256 <hex>     pinned official libconcord_tsnet.so digest
   --expected-cert-sha256 <hex>      assert signer certificate fingerprint
   --expected-version-code <n>       assert badging versionCode
-  --allow-unpinned            warn instead of failing on official/tsnet hash mismatch
+  --expected-lib-sha256 <hex> assert the libconcord.so being signed
+  --release-record-in <path>  previous release/build record whose
+                              libconcord-sha256 the library must match
+  --expected-concord-commit <sha>  Concord baseline commit (default: 75f4014...63400)
+  --patch-file <path>         integration patch that must be applied exactly
+                              (default: ../nowhere-concord-097.patch)
+  --allow-unpinned            warn instead of failing on official/tsnet/lib
+                              hash or source-identity mismatch (experiments)
+  --allow-toolchain-mismatch  warn instead of failing on toolchain binary
+                              hash mismatch
+  --force                     overwrite --out / release record if they exist
   --release-record <path>     release record file (default: <out>.release.txt)
-Password: set KEYSTORE_PASSWORD (and optionally KEY_PASSWORD if different),
-or KEYSTORE_PASSWORD_FILE / KEY_PASSWORD_FILE. Passed to apksigner as
-env:/file: so it never appears in argv. JAVA_HOME is honoured; a JDK under
+Password: prefer KEYSTORE_PASSWORD_FILE (600-permission file, first line;
+and KEY_PASSWORD_FILE if different) so the password stays out of shell
+history. KEYSTORE_PASSWORD / KEY_PASSWORD environment variables are also
+accepted. Either way the password is unset from this script's environment
+and passed only to apksigner (env:), never in argv and never inherited
+by other child processes. JAVA_HOME is honoured; a JDK under
 ./toolchain/jdk-* next to this script is used when JAVA_HOME is unset.
 EOF
 }
 
+need_arg() { # option-name remaining-argc
+  if [ "$2" -lt 2 ]; then
+    echo "error: option $1 requires a value" >&2
+    usage >&2
+    exit 2
+  fi
+}
 while [ $# -gt 0 ]; do
   case "$1" in
-    --version) VERSION="$2"; shift 2 ;;
-    --flclash-version) FLCLASH_VERSION="$2"; shift 2 ;;
-    --concord-dir) CONCORD_DIR="$2"; shift 2 ;;
-    --official-apk) OFFICIAL_APK="$2"; shift 2 ;;
-    --lib) LIB="$2"; shift 2 ;;
-    --out) OUT="$2"; shift 2 ;;
-    --keystore) KEYSTORE="$2"; shift 2 ;;
-    --alias) KEY_ALIAS="$2"; shift 2 ;;
-    --ndk) NDK="$2"; shift 2 ;;
-    --build-tools) BUILD_TOOLS="$2"; shift 2 ;;
-    --expected-official-sha256) EXPECTED_OFFICIAL_SHA256="$2"; shift 2 ;;
-    --expected-tsnet-sha256) EXPECTED_TSNET_SHA256="$2"; shift 2 ;;
-    --expected-cert-sha256) EXPECTED_CERT_SHA256="$2"; shift 2 ;;
-    --expected-version-code) EXPECTED_VERSION_CODE="$2"; shift 2 ;;
+    --version) need_arg "$1" $#; VERSION="$2"; shift 2 ;;
+    --flclash-version) need_arg "$1" $#; FLCLASH_VERSION="$2"; shift 2 ;;
+    --concord-dir) need_arg "$1" $#; CONCORD_DIR="$2"; shift 2 ;;
+    --official-apk) need_arg "$1" $#; OFFICIAL_APK="$2"; shift 2 ;;
+    --lib) need_arg "$1" $#; LIB="$2"; shift 2 ;;
+    --out) need_arg "$1" $#; OUT="$2"; shift 2 ;;
+    --keystore) need_arg "$1" $#; KEYSTORE="$2"; shift 2 ;;
+    --alias) need_arg "$1" $#; KEY_ALIAS="$2"; shift 2 ;;
+    --ndk) need_arg "$1" $#; NDK="$2"; shift 2 ;;
+    --build-tools) need_arg "$1" $#; BUILD_TOOLS="$2"; shift 2 ;;
+    --expected-official-sha256) need_arg "$1" $#; EXPECTED_OFFICIAL_SHA256="$2"; shift 2 ;;
+    --expected-tsnet-sha256) need_arg "$1" $#; EXPECTED_TSNET_SHA256="$2"; shift 2 ;;
+    --expected-cert-sha256) need_arg "$1" $#; EXPECTED_CERT_SHA256="$2"; shift 2 ;;
+    --expected-version-code) need_arg "$1" $#; EXPECTED_VERSION_CODE="$2"; shift 2 ;;
+    --expected-lib-sha256) need_arg "$1" $#; EXPECTED_LIB_SHA256="$2"; shift 2 ;;
+    --release-record-in) need_arg "$1" $#; RELEASE_RECORD_IN="$2"; shift 2 ;;
+    --expected-concord-commit) need_arg "$1" $#; EXPECTED_CONCORD_COMMIT="$2"; shift 2 ;;
+    --patch-file) need_arg "$1" $#; PATCH_FILE="$2"; shift 2 ;;
     --allow-unpinned) ALLOW_UNPINNED=1; shift ;;
-    --release-record) RELEASE_RECORD="$2"; shift 2 ;;
+    --allow-toolchain-mismatch) ALLOW_TOOLCHAIN_MISMATCH=1; shift ;;
+    --force) FORCE=1; shift ;;
+    --release-record) need_arg "$1" $#; RELEASE_RECORD="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
@@ -115,13 +174,33 @@ fail() { echo "error: $*" >&2; exit 1; }
 pin_check() { # name actual expected
   if [ "$2" != "$3" ]; then
     if [ "$ALLOW_UNPINNED" = 1 ]; then
-      echo "warning: $1 SHA-256 is $2, expected $3 (--allow-unpinned)" >&2
+      echo "warning: $1 is $2, expected $3 (--allow-unpinned)" >&2
     else
-      fail "$1 SHA-256 is $2, expected $3 (wrong baseline? see upgrade checklist in header)"
+      fail "$1 is $2, expected $3 (wrong baseline? see upgrade checklist in header)"
     fi
   fi
 }
 sha256_of() { sha256sum "$1" | awk '{print $1}'; }
+record_value() { # file key -> value of first "key: value" line, or empty
+  sed -n "s/^$2: *//p" "$1" 2>/dev/null | head -1 | tr -d '\r'
+}
+check_binary_hash() { # name path expected
+  local actual
+  actual="$(sha256_of "$2")"
+  echo "toolchain binary: $1 sha256 $actual" >&2
+  if [ "$3" = none ]; then
+    echo "warning: $1 hash check skipped (expected=none)" >&2
+  elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+    echo "note: $1 hash recorded only; pinned values are linux-x86_64" >&2
+  elif [ "$actual" != "$3" ]; then
+    if [ "$ALLOW_TOOLCHAIN_MISMATCH" = 1 ]; then
+      echo "warning: $1 binary SHA-256 is $actual, expected $3 (--allow-toolchain-mismatch)" >&2
+    else
+      fail "$1 binary SHA-256 is $actual, expected $3 (toolchain changed?)"
+    fi
+  fi
+  printf '%s' "$actual"
+}
 
 [ -n "$LIB" ] || LIB="$CONCORD_DIR/target/aarch64-linux-android/release/libconcord.so"
 [ -f "$OFFICIAL_APK" ] || fail "official APK not found: $OFFICIAL_APK"
@@ -149,27 +228,123 @@ if [ -z "${JAVA_HOME:-}" ]; then
 fi
 [ -n "${JAVA_HOME:-}" ] && export JAVA_HOME PATH="$JAVA_HOME/bin:$PATH"
 
-# Password source: env: or file:, never argv. A password file is loaded
-# into the environment first: apksigner consumes file: sources line by
-# line, so passing the same one-line file for both store and key password
-# would run out of lines, while env: can be read twice.
+# Password capture: read from file (first line) or environment, then
+# unset from this script's environment so no child process inherits it.
+# It is re-supplied only on the apksigner invocation below (env:), so
+# it never appears in argv either.
+KS_PW="${KEYSTORE_PASSWORD:-}"
+KEY_PW="${KEY_PASSWORD:-}"
 if [ -n "${KEYSTORE_PASSWORD_FILE:-}" ]; then
   [ -f "$KEYSTORE_PASSWORD_FILE" ] || fail "password file not found: $KEYSTORE_PASSWORD_FILE"
-  KEYSTORE_PASSWORD="$(cat "$KEYSTORE_PASSWORD_FILE")"
-  export KEYSTORE_PASSWORD
+  IFS= read -r KS_PW < "$KEYSTORE_PASSWORD_FILE" || true
+  KS_PW="$(printf '%s' "$KS_PW" | tr -d '\r')"
 fi
 if [ -n "${KEY_PASSWORD_FILE:-}" ]; then
   [ -f "$KEY_PASSWORD_FILE" ] || fail "password file not found: $KEY_PASSWORD_FILE"
-  KEY_PASSWORD="$(cat "$KEY_PASSWORD_FILE")"
-  export KEY_PASSWORD
+  IFS= read -r KEY_PW < "$KEY_PASSWORD_FILE" || true
+  KEY_PW="$(printf '%s' "$KEY_PW" | tr -d '\r')"
 fi
-[ -n "${KEYSTORE_PASSWORD:-}" ] || fail "set KEYSTORE_PASSWORD or KEYSTORE_PASSWORD_FILE"
-KS_PASS="env:KEYSTORE_PASSWORD"
-if [ -n "${KEY_PASSWORD:-}" ]; then
-  KEY_PASS="env:KEY_PASSWORD"
+unset KEYSTORE_PASSWORD KEY_PASSWORD KEYSTORE_PASSWORD_FILE KEY_PASSWORD_FILE
+[ -n "$KS_PW" ] || fail "set KEYSTORE_PASSWORD_FILE (preferred) or KEYSTORE_PASSWORD"
+[ -n "$KEY_PW" ] || KEY_PW="$KS_PW"
+
+# --- Output must not clobber anything -------------------------------------
+[ -n "$RELEASE_RECORD" ] || RELEASE_RECORD="${OUT%.apk}.release.txt"
+if [ "$FORCE" != 1 ]; then
+  [ ! -e "$OUT" ] || fail "output already exists: $OUT (use --force to overwrite, or bump --version)"
+  [ ! -e "$RELEASE_RECORD" ] || fail "release record already exists: $RELEASE_RECORD (use --force to overwrite)"
+fi
+for protected in "$OFFICIAL_APK" "$LIB" "$KEYSTORE"; do
+  if [ -e "$protected" ] && [ "$(readlink -f "$OUT" 2>/dev/null || echo "$OUT")" = "$(readlink -f "$protected")" ]; then
+    fail "--out must not overwrite its own input: $protected"
+  fi
+done
+
+# --- Source identity: baseline commit + patch applied ----------------------
+[ -n "$PATCH_FILE" ] || PATCH_FILE="$ROOT_DIR/nowhere-concord-097.patch"
+PATCH_SHA256=""
+CONCORD_HEAD="unknown"
+if git -C "$CONCORD_DIR" rev-parse --git-dir >/dev/null 2>&1; then
+  CONCORD_HEAD="$(git -C "$CONCORD_DIR" rev-parse HEAD)"
+  if [ "$CONCORD_HEAD" != "$EXPECTED_CONCORD_COMMIT" ]; then
+    pin_check "Concord HEAD commit" "$CONCORD_HEAD" "$EXPECTED_CONCORD_COMMIT"
+  fi
+  echo "source: Concord HEAD $CONCORD_HEAD"
 else
-  KEY_PASS="$KS_PASS"
+  if [ "$ALLOW_UNPINNED" = 1 ]; then
+    echo "warning: $CONCORD_DIR is not a git checkout; baseline commit unverified (--allow-unpinned)" >&2
+  else
+    fail "Concord tree at $CONCORD_DIR is not a git checkout; cannot verify baseline commit $EXPECTED_CONCORD_COMMIT"
+  fi
 fi
+if [ -f "$PATCH_FILE" ]; then
+  PATCH_SHA256="$(sha256_of "$PATCH_FILE")"
+  if git -C "$CONCORD_DIR" apply --reverse --check "$PATCH_FILE" 2>/dev/null; then
+    echo "source: patch $(basename "$PATCH_FILE") applied exactly (sha256 $PATCH_SHA256)"
+  elif [ "$ALLOW_UNPINNED" = 1 ]; then
+    echo "warning: patch $PATCH_FILE is not applied exactly to $CONCORD_DIR (--allow-unpinned)" >&2
+  else
+    fail "patch $PATCH_FILE is not applied exactly to $CONCORD_DIR (reverse-check failed; refusing to sign a library from an unverified tree)"
+  fi
+else
+  echo "warning: patch file not found: $PATCH_FILE; checking marker files only" >&2
+  for marker in crates/proxy/src/nowhere/mod.rs crates/config/src/ajson/mod.rs \
+                crates/config/src/proxy/parse/nowhere.rs; do
+    [ -f "$CONCORD_DIR/$marker" ] || fail "patch marker missing: $CONCORD_DIR/$marker (patch not applied?)"
+  done
+fi
+
+# --- Library identity: must match build/release record ---------------------
+lib_sha="$(sha256_of "$LIB")"
+BUILD_RECORD="${LIB%.so}.build.txt"
+lib_identity_checked=0
+if [ -n "$EXPECTED_LIB_SHA256" ]; then
+  pin_check "libconcord.so (vs --expected-lib-sha256)" "$lib_sha" "$EXPECTED_LIB_SHA256"
+  lib_identity_checked=1
+fi
+for record in "$RELEASE_RECORD_IN" "$BUILD_RECORD"; do
+  [ -n "$record" ] && [ -f "$record" ] || continue
+  rec_lib="$(record_value "$record" libconcord-sha256)"
+  if [ -n "$rec_lib" ]; then
+    pin_check "libconcord.so (vs $(basename "$record"))" "$lib_sha" "$rec_lib"
+    lib_identity_checked=1
+    echo "library identity: matches $(basename "$record")"
+  fi
+  rec_commit="$(record_value "$record" concord-commit)"
+  if [ -n "$rec_commit" ] && [ "$rec_commit" != "$EXPECTED_CONCORD_COMMIT" ]; then
+    pin_check "build record concord-commit" "$rec_commit" "$EXPECTED_CONCORD_COMMIT"
+  fi
+  rec_patch="$(record_value "$record" patch-sha256)"
+  if [ -n "$rec_patch" ] && [ "$rec_patch" != none ] && [ -n "$PATCH_SHA256" ] \
+     && [ "$rec_patch" != "$PATCH_SHA256" ]; then
+    pin_check "build record patch-sha256" "$rec_patch" "$PATCH_SHA256"
+  fi
+  # The tsnet pin recorded at build time and the pin asserted here are
+  # two parameters for the same library; they must not contradict.
+  rec_tsnet="$(record_value "$record" libconcord-tsnet-sha256)"
+  if [ -n "$rec_tsnet" ] && [ "$rec_tsnet" != "$EXPECTED_TSNET_SHA256" ]; then
+    pin_check "tsnet pin (build record vs --expected-tsnet-sha256)" \
+      "$rec_tsnet" "$EXPECTED_TSNET_SHA256"
+  fi
+done
+if [ "$lib_identity_checked" != 1 ]; then
+  if [ "$ALLOW_UNPINNED" = 1 ]; then
+    echo "warning: libconcord.so identity unchecked (no build record, --expected-lib-sha256, or --release-record-in) (--allow-unpinned)" >&2
+  else
+    fail "libconcord.so identity unchecked: no build record at $BUILD_RECORD and no --expected-lib-sha256/--release-record-in; refusing to sign an unverified library (rebuild with build-libconcord.sh)"
+  fi
+fi
+
+# --- Toolchain binary hashes ------------------------------------------------
+ZIPALIGN_SHA256="$(check_binary_hash zipalign "$BUILD_TOOLS/zipalign" "$EXPECTED_ZIPALIGN_SHA256")"
+AAPT2_SHA256="$(check_binary_hash aapt2 "$BUILD_TOOLS/aapt2" "$EXPECTED_AAPT2_SHA256")"
+if [ -f "$BUILD_TOOLS/lib/apksigner.jar" ]; then
+  APKSIGNER_JAR_SHA256="$(check_binary_hash apksigner.jar "$BUILD_TOOLS/lib/apksigner.jar" "$EXPECTED_APKSIGNER_JAR_SHA256")"
+else
+  APKSIGNER_JAR_SHA256="unrecorded"
+  echo "warning: $BUILD_TOOLS/lib/apksigner.jar not found; apksigner hash unrecorded" >&2
+fi
+READELF_SHA256="$(check_binary_hash llvm-readelf "$READELF" "$EXPECTED_READELF_SHA256")"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/flclash-nowhere-swap.XXXXXXXX")"
 trap 'rm -rf "$WORK"' EXIT
@@ -183,7 +358,6 @@ unzip -p "$OFFICIAL_APK" lib/arm64-v8a/libconcord_tsnet.so > "$WORK/official-tsn
   || fail "official APK has no lib/arm64-v8a/libconcord_tsnet.so"
 tsnet_sha="$(sha256_of "$WORK/official-tsnet.so")"
 pin_check "libconcord_tsnet.so" "$tsnet_sha" "$EXPECTED_TSNET_SHA256"
-lib_sha="$(sha256_of "$LIB")"
 echo "official APK sha256: $official_sha"
 echo "tsnet sha256 (kept): $tsnet_sha"
 echo "new libconcord.so sha256: $lib_sha"
@@ -200,13 +374,16 @@ missing="$(comm -23 "$WORK/official.exports" "$WORK/ours.exports")"
 extra="$(comm -13 "$WORK/official.exports" "$WORK/ours.exports")"
 [ -z "$extra" ] || echo "warning: new libconcord.so has extra exports: $extra" >&2
 needed="$("$READELF" -d "$LIB" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')"
-echo "NEEDED: $(echo "$needed" | tr '\n' ' ')"
-for dep in $needed; do
+echo "NEEDED: $(printf '%s' "$needed" | tr '\n' ' ')"
+while IFS= read -r dep; do
+  [ -n "$dep" ] || continue
   case "$dep" in
     liblog.so|libdl.so|libm.so|libc.so) ;;
     *) fail "unexpected NEEDED library: $dep" ;;
   esac
-done
+done <<EOF_NEEDED
+$needed
+EOF_NEEDED
 
 # --- Swap -------------------------------------------------------------------
 cp "$OFFICIAL_APK" "$WORK/unsigned.apk"
@@ -224,8 +401,9 @@ touch -d "@$SOURCE_DATE_EPOCH" "$WORK/swap/lib/arm64-v8a/libconcord.so"
 (cd "$WORK/swap" && TZ=UTC zip -q -X "$WORK/unsigned.apk" lib/arm64-v8a/libconcord.so)
 
 "$BUILD_TOOLS/zipalign" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
-"$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
-  --ks-pass "$KS_PASS" --key-pass "$KEY_PASS" \
+KEYSTORE_PASSWORD="$KS_PW" KEY_PASSWORD="$KEY_PW" \
+  "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
+  --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
   --v1-signing-enabled false --v2-signing-enabled true --v3-signing-enabled true \
   --min-sdk-version "$EXPECTED_MIN_SDK" \
   --out "$WORK/signed.apk" "$WORK/aligned.apk"
@@ -248,20 +426,33 @@ assert_badging "package/version" "package: name='$EXPECTED_PACKAGE' versionCode=
 assert_badging "minSdk" "minSdkVersion:'$EXPECTED_MIN_SDK'"
 assert_badging "native-code" "native-code: 'arm64-v8a'"
 
-# Entry list and contents: identical to official except libconcord.so.
-python3 - "$OFFICIAL_APK" "$WORK/signed.apk" <<'PYEOF'
-import sys, zipfile
-official = zipfile.ZipFile(sys.argv[1])
-signed = zipfile.ZipFile(sys.argv[2])
-o = {i.filename: i for i in official.infolist()}
-s = {i.filename: i for i in signed.infolist()}
-if set(o) != set(s):
-    sys.exit(f"entry list differs: only-official={sorted(set(o)-set(s))} "
-             f"only-signed={sorted(set(s)-set(o))}")
-changed = [n for n in o if o[n].CRC != s[n].CRC]
+# Entry list and contents: per-entry SHA-256 identical to official
+# except libconcord.so, whose hash must equal the verified library.
+python3 - "$OFFICIAL_APK" "$WORK/signed.apk" "$lib_sha" <<'PYEOF'
+import hashlib, sys, zipfile
+
+def entry_hashes(path):
+    zf = zipfile.ZipFile(path)
+    infos = zf.infolist()
+    names = [i.filename for i in infos]
+    if len(names) != len(set(names)):
+        sys.exit(f"{path}: duplicate zip entries: "
+                 f"{sorted(n for n in set(names) if names.count(n) > 1)}")
+    return {i.filename: hashlib.sha256(zf.read(i.filename)).hexdigest()
+            for i in infos}
+
+official = entry_hashes(sys.argv[1])
+signed = entry_hashes(sys.argv[2])
+if set(official) != set(signed):
+    sys.exit(f"entry list differs: only-official={sorted(set(official)-set(signed))} "
+             f"only-signed={sorted(set(signed)-set(official))}")
+changed = [n for n in official if official[n] != signed[n]]
 if changed != ["lib/arm64-v8a/libconcord.so"]:
     sys.exit(f"entries changed besides libconcord.so: {changed}")
-print(f"entry check: {len(o)} entries, only lib/arm64-v8a/libconcord.so differs")
+if signed["lib/arm64-v8a/libconcord.so"] != sys.argv[3]:
+    sys.exit("signed libconcord.so hash does not match the verified library")
+print(f"entry check: {len(official)} entries, per-entry SHA-256 identical "
+      f"except lib/arm64-v8a/libconcord.so")
 PYEOF
 
 # --- Publish outputs ----------------------------------------------------------
@@ -270,7 +461,6 @@ cp "$WORK/signed.apk" "$OUT"
 out_sha="$(sha256_of "$OUT")"
 out_size="$(stat -c %s "$OUT" 2>/dev/null || stat -f %z "$OUT")"
 lib_size="$(stat -c %s "$LIB" 2>/dev/null || stat -f %z "$LIB")"
-[ -n "$RELEASE_RECORD" ] || RELEASE_RECORD="${OUT%.apk}.release.txt"
 {
   echo "flclash-nowhere release record"
   echo "version: $VERSION"
@@ -284,6 +474,13 @@ lib_size="$(stat -c %s "$LIB" 2>/dev/null || stat -f %z "$LIB")"
   echo "official-apk-sha256: $official_sha"
   echo "libconcord-tsnet-sha256: $tsnet_sha"
   echo "signer-cert-sha256: $cert_sha"
+  echo "concord-commit: $CONCORD_HEAD"
+  echo "patch-file: $(basename "$PATCH_FILE")"
+  echo "patch-sha256: ${PATCH_SHA256:-none}"
+  echo "zipalign-sha256: $ZIPALIGN_SHA256"
+  echo "aapt2-sha256: $AAPT2_SHA256"
+  echo "apksigner-jar-sha256: $APKSIGNER_JAR_SHA256"
+  echo "llvm-readelf-sha256: $READELF_SHA256"
   echo "source-date-epoch: $SOURCE_DATE_EPOCH"
 } > "$RELEASE_RECORD"
 cat "$RELEASE_RECORD"

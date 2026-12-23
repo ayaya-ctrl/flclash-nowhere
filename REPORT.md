@@ -1,23 +1,22 @@
 # Nowhere 整合进 FlClash（Concord）— 报告
 
-## 当前状态（2026-12-23，nowhere7）
+## 当前状态（2026-12-23，nowhere8）
 
 基线 FlClash 0.9.7 / Concord `75f4014f32e149732979cf167485820199263400` /
-Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere7-arm64.apk**
-（49,931,156 字节，SHA256
-`b2745f5f27877bd9ac85daf2d65e15602cab40e9b28b774f4058a3ab051a301d`，
+Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere8-arm64.apk**
+（49,959,828 字节，SHA256
+`da27d81feed83fa84fc2c9e1130b8e487dda38b32550d36c4770443a68f7fab0`，
 libconcord.so SHA256
-`c14dac07129c59c4e3a2af48ef8c5834cd2be244155c1f4f53afe3079090e882`），
-同 keystore 签名可覆盖安装 nowhere6，签名证书 SHA256 指纹
+`0f481e07091c7ecbdf3d5abb7653be15bf779f8206cdcfc3108a357ebf616d66`），
+同 keystore 签名可覆盖安装 nowhere7，签名证书 SHA256 指纹
 `d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`。
-nowhere7 修复 2026-12-23 外部审计报告全部成立项（逐项销账见文末
-「审计修复（nowhere7）」）；QUIC 窗口 16/128MiB、ACK 每 10 包、关
-explicit pacing 冻结不变，待 A/B 中位数数据裁决。TCP 载体 loopback
-互通实测（Morph AES+core+fade 与 morph off 两轮 4/4）；QUIC 载体
-VM 禁 UDP 无法本地互通，真机已验（nowhere2 起 Speedtest，最新单次
-UDP 约 864 vs TCP 约 924 Mbps，中位数复测待做）。已知限制前置见
-公开仓库 README（用量只在节点列表、配置页不显示、无手工表单、
-grade full/chacha 与 Tailscale 未真机验证、关 app 内自动更新）。
+nowhere8 修复第二轮审计成立项并做性能优化（TCP 预连接池、BBR
+起步、MaskedStream 真直通等，逐项销账见文末「第二轮审计修复与
+性能优化（nowhere8）」）；convert 警告 Dart 不读、编辑器无表单、
+签名密钥单份无备份仍是如实披露的限制。QUIC 窗口 16/128MiB、
+ACK 每 10 包、关 explicit pacing、DATAGRAM 4MiB、keepalive 15s
+冻结不变，待真机 A/B 中位数数据裁决。QUIC 数据面 VM 禁 UDP
+无法本地互通，靠真机验证。
 以下为按时间顺序的历史记录，顶部状态与文末章节为准。
 
 ## 一句话结论
@@ -803,8 +802,10 @@ SHA256 0357aebb7a8142c468883bd48cec66175f7ac4bd2a037e1c83124d52c311f7b3，
 
 已修：
 - H1 ajson 嗅探裸 `/` 死循环（前进一字节+步数上限，回归测试）。
-- H2 ajson 警告三路径送达（provider 并入 Content.report；convert 带
-  warnings 字段，非 ajson 响应字节不变）。
+- H2 ajson 警告部分送达（provider 并入 Content.report，Dart 有消费；
+  convert 响应带 warnings/subscriptionInfo 字段、非 ajson 响应字节
+  不变，但 FlClash Dart 只读 proxies，用户仍看不到，全失败时逐节点
+  原因丢失——第二轮审计 R2-N5，app 层限制，README 已如实披露）。
 - H3 key/pin/server/port 校验前移 parse 层 quarantine，坏 key 不再
   fail-open 到 DIRECT（回归测试；ajson 路径 port=0/空 server 原已拒）。
 - H4 构建/换库脚本参数化入库（默认 nowhere7），README 三步可复现。
@@ -820,8 +821,10 @@ SHA256 0357aebb7a8142c468883bd48cec66175f7ac4bd2a037e1c83124d52c311f7b3，
 - M7 provider usage 整组替换、全 None 不写、unchanged 路径重应用。
 - M8 README 区分「core 能解析」与「app 能拿到」（宿主抓取头不在
   换核包内，Dart 层限制，文档明示为替代）。
-- M9 config-schema nowhere 字段/枚举登记；vendor/PATCHES.md 登记
-  ACK 阈值、explicit_pacing、DATAGRAM 丢弃计数三项 vendored 改动。
+- M9 config-schema nowhere 字段/枚举登记（proxy-keys）；但 FlClash
+  编辑器不消费 proxy-keys，app 里仍无 nowhere 表单（README 已披露）；
+  vendor/PATCHES.md 登记 ACK 阈值、explicit_pacing、DATAGRAM 丢弃
+  计数三项 vendored 改动。
 - M10 工具链 pin+校验（NDK r28c、Rust 1.100.0 树内断言、官方 APK
   SHA256、tsnet 打包期 pin、badging/符号断言失败退出）、密码 env:
   来源不进 argv、mktemp+trap。
@@ -833,7 +836,10 @@ SHA256 0357aebb7a8142c468883bd48cec66175f7ac4bd2a037e1c83124d52c311f7b3，
 - M13 README 明示关 app 内自动检查更新（官方版签名墙）。
 - M14 移植文件补 Copyright (C) 2026 NodePassProject + SPDX，新文件
   补 SPDX；README 许可证 effectively GPL-3.0-only、FlClash/Concord/
-  tsnet 来源指针。
+  tsnet 来源指针。（第二轮审计指出新写的 ajson 代码也挂了
+  NodePassProject 版权、归属不准，且 ajson/tests.rs 与
+  group/provider/payload.rs 两文件缺 SPDX；nowhere8 已修正文件头：
+  新写代码去 NodePassProject 版权行只留 SPDX，两文件补 SPDX。）
 - M15 REPORT 顶部当前状态（本节上方）+ README 已知限制前置。
 - M16 publish/.github/workflows/ci.yml（干净基线 apply patch +
   schema check + ajson/nowhere 定向测试）+ CONTRIBUTING.md。
@@ -906,3 +912,54 @@ WiFi↔5G 看是否不断流（CID 8）；选中 UDP 节点后静置 5 分钟以
 再用，看会话是否已过期重建、待机唤醒是否减少；同节点同
 Speedtest 服务器 TCP/UDP 交替各 3 次取中位数与 nowhere6 对比
 （预期不降速，拷贝消除可能略升）。
+
+## 第二轮审计修复与性能优化（nowhere8，2026-12-23）
+
+对象：第二轮审计报告（nowhere7/86d6832，R2-N1..N12 + 第一轮
+⚠️ 残留 + 性能清单 1-12）。逐项核实后修复成立项；宿主层做不到
+的如实披露，不假装修好。
+
+修复：N1 重名改名 O(n)（10000 同名 debug 11.47s→0.77s）、N2
+carried group 哈希解析+组/引用上限（9.45s→0.83s）、N3 near-miss
+键长预检+带状编辑距离+report 警告总量上限（50000 未知键
+7.15s→0.18s，20 万字符键 1.41s→0.007s）、N6 值/字符串上限早
+触发（65MiB 字符串 4.39s→0.012s Err）、N9 carried group 只剩
+DIRECT 发警告、N4 barred QUIC 会话 180s 过期、N7 poll_recv 先
+排空再 BrokenPipe、N8 ChaCha seek 失败 poison、N10 CI
+permissions/persist-credentials/action SHA pin/缓存 key/零匹配
+假绿防护/tag 触发、N11 脚本校验 Concord commit/补丁精确已
+应用/产物哈希对应/工具链哈希、N12 脚本杂项与文档表述修正；
+M2 x-usage-info 统一谓词防伪造、M3 未知键残留面、M7 usage
+Option 全链+304 重贴、H2 convert 全失败逐节点原因进 core API
+错误消息（Dart 不读 warnings 仍是 app 层限制）。
+
+性能：TCP Ember 式预连接池（上限 8、TTL min(27s, Portal 派生
+handshake_timeout-1s)、需求驱动 refill、barred/dialer-proxy
+排除、reset 清池、命中计数日志；新 Flow 省约 2 RTT【推测】）；
+BBR 起步对齐 Hy2（initial_window 32 包/initial_rtt 100ms，仅
+上传侧）；MaskedStream Core record 分段 vectored write 真消除
+拷贝（bench 3327→约 6900 MiB/s，loopback duplex 实测）；hub 锁
+细化+快速哈希、nonce 批量生成、seal segments/pool 命中可观测
+日志、prelude+nonce 合并 write。冻结不改：窗口 16/128MiB、
+ACK10+关 pacing、DATAGRAM 4MiB、keepalive 15s——无真机 A/B
+数据不盲改，待关闭日志+交替中位数裁决。
+
+验证：config lib 489 passed；nowhere 42 passed/9 ignored；xtask
+194 passed（schema/ratchets/tunables/vendor 门禁）；clippy
+proxy/config --all-targets -D warnings 干净；fmt 通过；patch
+13851 行/87 文件对 75f4014 apply --check 干净；TCP loopback
+五组合（morph0/core-aes/full-aes/core-chacha/full-chacha）各
+5/5 含池冷/暖/barred 绕过/reset/错 key 不毒化。QUIC 数据面
+VM 禁 UDP 靠真机。
+
+新包：FlClash-0.9.7-nowhere8-arm64.apk，49,959,828 字节，
+SHA256 da27d81feed83fa84fc2c9e1130b8e487dda38b32550d36c4770443a68f7fab0，
+libconcord.so 35,874,328 字节 SHA256
+0f481e07091c7ecbdf3d5abb7653be15bf779f8206cdcfc3108a357ebf616d66，
+同 keystore 可覆盖安装 nowhere7，701 条目逐条 SHA256 仅
+libconcord.so 与官方不同。
+
+真机复测：覆盖安装 nowhere8；冷 Flow 时延（TCP 节点新连接
+首字节）；UDP 下载切网；静置 5 分钟；Speedtest 同服务器
+TCP/UDP 交替各 3 次中位数对比 nowhere7；回收连接关闭日志
+ack/dropped/mtu/lost/seal_max_segments 供参数 A/B 裁决。

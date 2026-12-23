@@ -1,29 +1,29 @@
 # Nowhere 整合进 FlClash（Concord）— 报告
 
-## 当前状态（2026-12-23，nowhere10）
+## 当前状态（2026-12-24，nowhere11）
 
 基线 FlClash 0.9.7 / Concord `75f4014f32e149732979cf167485820199263400` /
-Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere10-arm64.apk**
-（49,992,596 字节，SHA256
-`2a4b34279a7abb455b86fe6bb97527bc2f4cf59247d8ced58865f23595d88fe3`，
-libconcord.so 35,954,552 字节 SHA256
-`2ace3b0b467a2ea4cf383b4dfa9e778a1f0735a48492b6880ac9033bbf2c6792`），
-同 keystore 签名可覆盖安装 nowhere9，签名证书 SHA256 指纹
-`d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`。
-nowhere10 修复从严复审（nowhere9，第二轮）成立项并继续性能优化，
-逐项销账见文末「从严复审修复与性能优化（nowhere10）」；上一轮遗留的
-高优先级 H1 net=、H3 merge 放大、H4 provider usage、H5 链接丢字段、
-H6 XHTTP、H2 carried groups 送达/SSRF 本版已修。仍如实披露的限制：
-convert 警告 Dart 不读、编辑器无 nowhere 表单、签名密钥单份无备份
-（需离线备份）、QUIC+dialer-proxy 域名 server 改为 fail-closed 报错
-（原为本机解析泄漏）、crates/quic socket 层 GRO 坏 segment 项未动。
-QUIC 窗口 16/128MiB、ACK 每 10 包、关 explicit pacing、DATAGRAM
-4MiB、keepalive 15s 冻结不变，待真机受控 A/B 中位数裁决；GRO/GSO
-日志语义已修正（rx ios 逐包计数、比值测不出 GRO 已明示，seal stats
-改建连差分），A/B 证据不再误读。QUIC 数据面 VM 禁 UDP 无法本地
-互通，靠真机验证。CI 加固版（xtask 全量/clippy 扩覆盖/shellcheck/
-runner label pin）随本版源码同步，tag 须含新 CI（先更新 CI 再打 tag）。
-以下为按时间顺序的历史记录，顶部状态与文末章节为准。
+Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere11-arm64.apk**
+（50,033,556 字节，SHA256
+`c12ad00aca6b4fb3e4efa9c64528ba05e0e764f2724fc720899ca70fd3ecb182`，
+libconcord.so 36,025,048 字节 SHA256
+`43e7fe19be8fd367ef41e4f6f19ba7782ba194cc76f305761ac09c6c71f21799`，
+release-grade: yes），同 keystore 签名可覆盖安装 nowhere10，签名证书
+SHA256 指纹
+`d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`，
+701 条目逐条 SHA256 仅 `lib/arm64-v8a/libconcord.so` 与官方不同。
+nowhere11 是第三轮从严复审（nowhere10）成立项的五切片修复
+（A masked/pool、B QUIC 会话泄漏等、C ajson/SSRF/H5、D 打包/CI、
+E TLS Record 转换），逐项销账见文末「第三轮复审修复（nowhere11）」。
+仍如实披露的限制：convert 警告 Dart 不读、编辑器无 nowhere 表单、
+签名密钥单份无备份（需离线备份）、QUIC+dialer-proxy 域名 server
+fail-closed、crates/quic socket 层 GRO 坏 segment 项未动、25-performance
+切片未上传（本版无新 bench 数字，性能口径见文末章节）。QUIC 窗口
+16/128MiB、ACK 每 10 包、关 explicit pacing、DATAGRAM 4MiB、
+keepalive 15s 冻结不变，待真机受控 A/B 中位数裁决。QUIC 数据面
+VM 禁 UDP 无法本地互通，靠真机验证；TCP 载体五组合 loopback
+各 5/5（含池命中）。以下为按时间顺序的历史记录，顶部状态与文末
+章节为准。
 
 ## 一句话结论
 
@@ -1035,3 +1035,121 @@ libconcord.so 与官方不同，证书指纹不变。
 静置 5 分钟；Speedtest 同服务器 TCP/UDP 交替各 3 次中位数对比
 nowhere8；回收连接关闭日志 ack/dropped/mtu/lost/gro_segments/
 gso_segments 供参数 A/B 裁决。
+
+## 从严复审修复与性能优化（nowhere10，2026-12-23）
+
+对象：第二轮从严复审（nowhere9）成立项。补记说明：本章节在
+nowhere10 发布时并不存在——报告顶部声称「逐项销账见文末」，
+文末实际仍是 nowhere9 章节，第三轮从严复审（nowhere10，
+main `88e3ad8` / tag `3b1bb35`）将其列为高优先级问题。本章
+据第三轮复审报告与本报告/release record 现有数字补记，
+修复声称与复审裁决分开写，不把未修写成已修；本章没有的数字
+就是当时没有记录，不事后编造。
+
+修复（本版改动）：H1 net= 核心解析、H3 merge 消费式、H4
+provider usage 事务、H5 链接适配、H6 XHTTP、H2 carried
+groups 送达与 SSRF 校验；MaskedStream 错误暂存/截断/vectored、
+池 credit/EWMA/一锁 take、探活排除；git 隐藏机制封堵
+（info/exclude、ignored build.rs、skip-worktree/assume-unchanged、
+replace ref、grafts、fsmonitor/include.path、祖先 .cargo 实测
+全挡）、.gitignore、ELF/签名断言、原子发布、VERSION 白名单、
+密码文件权限、CI xtask 全量/clippy 扩到全部触及 crate/
+shellcheck/cache exact key/golden/dependabot。
+
+第三轮复审逐项裁决（销账以此为准）：H3 已修；H1/H2/H4/H6
+部分；H5 基本未修——http/https 只加 scheme 名，无默认端口
+（无端口节点消失）、path/query 静默丢、https 恒
+skip-cert-verify:true 安全降级，hy2 带宽/gecko、vless
+allowInsecure/ech/fp、gRPC authority、冒号密码仍丢且 notes
+恒空，H1 扩展字段（prelude/sni/pin/insecure）仍无警告被
+Anywhere 静默丢；H4 事务一半，download() 仍在状态码校验前
+save_info(header)，404/500 header 照样污染；H6 错类型报错，
+但误杀 Anywhere 合法形（对象 range 等），downloadSettings
+security 非法静默降明文。H2 SSRF 校验不成立：手写
+probe_url_ok 与下游 WHATWG Url::parse 差分，`0x7f000001`、
+`2130706433`、`%31%32%37.0.0.1`、`%6cocalhost`、
+`127.0.0.1\`、`localhost.` 全部通过直达 loopback，DNS
+私网/单标签未挡，interval 无下限。载体 M1/M2/M3/M7 已修，
+M4 GRO socket、M6 窗口冻结、L12/L15 未修；MaskedStream/池
+上一轮项已修（M-5 部分）。
+
+新回归（高）：QUIC 未缓存会话无限泄漏——barred/probe/forget
+后会话最后 FlowHold drop 后 Session Arc 归零，watcher 持
+Weak upgrade 失败退出、永不 close，reader/stats 任务持 quinn
+Connection clone，15s keepalive 无限续命、idle 永不触发；
+本轮探活改每探必建新连接，url-test 周期探活等于周期泄漏
+连接+任务+电量。修复方向：watcher 强持有+idle 退出，或未
+缓存 active 归零即 close。
+
+打包/CI 残留（第三轮复审 24 切片）：源码身份仍非内容精确
+——补丁触及文件 hunk 外追加任意行或 chmod +x，
+check-source-only 实测 exit 0 宣称 exactly baseline+patch；
+release-grade 与 env/flag pin 覆盖脱钩（pin 被改只记录不
+降级，swap 不查 build record 自洽，自相矛盾的 record 被接受
+并宣称 full-pin）；git config denylist 有缺口
+（sparseCheckout=2、core.alternateRefsCommand 实测通过）；
+工具链多为记录非断言（wrapper/sysroot/registry/PATH/python
+本体）；ELF 缺 RUNPATH/SONAME/RELRO 检查、v4 未断言；发布
+TOCTOU 与成对原子性；CI 测试非全量、cache key 不含镜像
+版本；README 仍直调 100644 脚本、密码路径与 keystore 目录
+不一致。上述项在后续轮次修复，不在本章声称已修。
+
+tag 与 main 分歧：tag v0.9.7-nowhere10=`3b1bb35`，main
+`88e3ad8` 领先 6 提交，只改 ci.yml 与两脚本（+94/-23），
+补丁/README/REPORT/.gitignore 与 tag 逐字节相同，APK 的 lib
+源码身份不受影响；但 tag 树自身 CI 无法通过（脚本 git 模式
+100644 而 CI `test -x`、shellcheck SC2015、source check 误杀
+actions/checkout 写的 sparseCheckout=false/protocol.version、
+golden 用 `--lib golden` 过滤器而非 `--test golden`），即打
+tag 时 CI 是红的或未跑完，与「先更新 CI 再打 tag」的原声称
+不符；main 的脚本/CI 才是能过的版本。build/release record
+当时不记两脚本自身哈希，事后无法区分 APK 由 tag 版还是
+main 版脚本构建/签名。
+
+性能：已优化确认 MaskedStream 分档切片表（单 record
+2KiB→128B）/scratch 复用/shrink 迟滞、hub 路由先行/
+finalizer/淘汰先行、seal singles 64 采样+差分、池一锁零
+分配 take、merge 线性化、名长上限；cipher AES 硬件加速+
+四块并行、ChaCha SIMD，非瓶颈。最大固定税在 TLS 层
+（结构性）：connect_exporter 停留在 Buffered rustls，relay
+into_split 时 try_into_record 必失败，读写共一把锁，
+TlsConn 无 poll_write_vectored，MaskedStream 的 vectored 在
+生产栈喂不到；第一优化为 READY 前转 Record 引擎，预期
+CPU/GB -10~30%【推测，需 concord-bench 裁决】。代码新增 6
+形状矩阵与 seal bench；本报告当时无 nowhere10 新 bench
+数字，第三轮复审主审计 release 实测（共享 CPU、duplex 双
+拷贝、单轮）：core-1x16k 12135 MiB/s、core-16x16k 13200、
+core-64x1k 7035、core-100b 238、full-16x16k 868、背压 8k
+3636；multi x1 11320 vs x16 13084 MiB/s、内层调用
+17152→1792；hub reserve+drop 83.7ns、dispatch+drain
+454.6ns（优于 nowhere9 报告 700ns 口径）；seal single
+281.7ns、open 71.7ns；pool take+refill-cycle 534.3ns。单
+record 形状 release 下不慢于多 record 的 92%。均为 duplex
+口径、非真机。窗口/ACK/buffer 冻结不变，待真机受控 A/B。
+
+验证（第三轮复审复核记录）：ajson 59 passed、share_link
+32 passed、nowhere 80 passed/14 ignored、golden 3 passed、
+schema/fmt/clippy 干净，build 脚本 check-source-only 通过
+（full-pin）；release bench 6 项全过，数字见上。未验证：
+QUIC 真机、APK 实物、Android 构建（复审未改源码）。
+
+新包：FlClash-0.9.7-nowhere10-arm64.apk，49,992,596 字节，
+SHA256
+2a4b34279a7abb455b86fe6bb97527bc2f4cf59247d8ced58865f23595d88fe3，
+libconcord.so 35,954,552 字节 SHA256
+2ace3b0b467a2ea4cf383b4dfa9e778a1f0735a48492b6880ac9033bbf2c6792，
+补丁 SHA256
+9f931fb4a4f5b2fe707480a9ac1bae428b985ac1165743c164675b5b0f50b571，
+同 keystore 签名（证书指纹
+d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a，
+v2+v3、701 条目仅 libconcord.so 不同）可覆盖安装 nowhere9。
+构建：`bash packaging/build-libconcord.sh --version
+nowhere10` + `bash packaging/swap-and-sign.sh --version
+nowhere10`。
+
+真机复测：覆盖安装 nowhere10；自动组探活后看连接数与
+待机唤醒（QUIC 未缓存会话泄漏回归下探活周期泄漏，复测
+重点）；UDP 节点下载中切 WiFi↔5G；静置 5 分钟以上再用；
+Speedtest 同服务器 TCP/UDP 交替各 3 次中位数对比 nowhere9；
+ajson 订阅刷新看用量节点与节点丢失情况（H5 链接丢字段
+未修，http/https 无端口节点与扩展字段静默丢弃需人工核对）。

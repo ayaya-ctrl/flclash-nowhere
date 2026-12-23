@@ -676,7 +676,9 @@ esac
 case "$JOBS" in
   *[!0-9]*|'') fail "--jobs must be a positive integer: '$JOBS'" ;;
 esac
-[ "$JOBS" -ge 1 ] && [ "$JOBS" -le 256 ] || fail "--jobs out of range: $JOBS"
+if [ "$JOBS" -lt 1 ] || [ "$JOBS" -gt 256 ]; then
+  fail "--jobs out of range: $JOBS"
+fi
 case "$SOURCE_DATE_EPOCH" in
   *[!0-9]*|'') fail "SOURCE_DATE_EPOCH must be a non-negative integer: '$SOURCE_DATE_EPOCH'" ;;
 esac

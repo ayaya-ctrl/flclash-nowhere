@@ -988,7 +988,9 @@ if [ -n "$EXPECTED_LIB_SHA256" ]; then
   lib_identity_checked=1
 fi
 for record in "$RELEASE_RECORD_IN" "$BUILD_RECORD"; do
-  [ -n "$record" ] && [ -f "$record" ] || continue
+  if [ -z "$record" ] || [ ! -f "$record" ]; then
+    continue
+  fi
   # Duplicate keys make "first line wins" ambiguous; refuse them.
   for key in version libconcord-sha256 concord-commit patch-sha256 \
              libconcord-tsnet-sha256 release-grade allow-flags; do

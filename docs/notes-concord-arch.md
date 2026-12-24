@@ -1,5 +1,11 @@
 # Concord 新增 Nowhere outbound 接入点笔记
 
+> **历史快照（2026-12-21，整合实施前）**：本文是动手前的只读
+> 接入点分析，路径相对当时的 `concord/` 副本，部分结论（接入点
+> 数量、模板选择、未验证项）已被实际实现与后续审计取代。当前
+> 状态以仓库根目录的 README.md 与 REPORT.md 为准；本文只保留作
+> 设计过程记录，不要按本文的「未验证/推荐」表述理解现状。
+
 只读分析，未运行/构建/测试任何仓库代码。路径除注明外均相对 `concord/`。
 已读 `AGENTS.md`、`.agents/{project,commands,rules,architecture}.md` 并深入代码。
 Nowhere 的线协议细节不在本次任务材料内，涉及处按「若为 QUIC 系 / 若为自有 UDP+TCP 系」分支标注，未验证。

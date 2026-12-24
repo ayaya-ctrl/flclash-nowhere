@@ -50,9 +50,10 @@ auto-update warning below before installing.
 - **pin 只认叶子**：`pin` 是 Portal 叶证书的 SHA-256，与上游一致；
   中间证书指纹不会命中。`sni: none` / `pin: none` 表示缺省（上游语义）。
   `pin` 与 `skip-cert-verify` 同设时 pin 优先。
-- **QUIC 载体 + `dialer-proxy` 时 Portal 域名本机解析**：TCP 载体把域名交
-  egress 拨号可远程解析；QUIC 载体先在本机解析再经 egress 拨 IP，
-  Portal 主机名对本机解析器可见（与 Concord 其他 QUIC 出站一致）。
+- **QUIC 载体 + `dialer-proxy` + 域名 `server` 直接失败（fail-closed）**：
+  QUIC 载体经 dialer 拨号时不会在本机解析 Portal 域名（不泄漏给本机
+  解析器），而是拒绝该连接；这种组合必须把 `server` 写成 IP（需要时
+  另配 `sni`/`pin`）。TCP 载体把域名交 egress 拨号可远程解析；
   Flow 内的目标域名两载体都由 Portal 解析。
 
 ## ⚠ 关掉 app 内自动检查更新
@@ -77,11 +78,11 @@ auto-update warning below before installing.
 
 ```sh
 # Android SDK build-tools
-apksigner verify --print-certs FlClash-0.9.7-nowhere11-arm64.apk
+apksigner verify --print-certs FlClash-0.9.7-nowhere12-arm64.apk
 # 输出中的 "Signer #1 certificate SHA-256 digest" 须与上面一致
 
 # 或用 keytool 看 APK 内证书（v2/v3 签名时 keytool 可能读不到，优先 apksigner）
-keytool -printcert -jarfile FlClash-0.9.7-nowhere11-arm64.apk
+keytool -printcert -jarfile FlClash-0.9.7-nowhere12-arm64.apk
 ```
 
 APK 本身的 SHA-256 写在每个 Release 的说明与发布记录里；但 APK 哈希与
@@ -114,6 +115,11 @@ Release 同属一个 GitHub 账号信任根，**证书指纹才是独立信任�
 ## 内容 / Contents
 
 - `nowhere-concord-097.patch` — 对 Concord 上述 commit 的完整整合补丁
+  （112 个文件：`crates/config` 43、`crates/proxy` 21、`crates/group` 8、
+  `crates/tls` 6、`vendor/quinn-proto` 6、`.agents` 5、`crates/engine` 5、
+  `crates/quic` 4、`crates/api`/`crates/common`/`schema`/`xtask` 各 2、
+  `Cargo.lock`/`crates/controller`/`crates/proto`/`docs`/`fuzz`/
+  `vendor/PATCHES.md` 各 1）
 - `REPORT.md` — 整合、互通测试与性能审计报告
 - `docs/` — Nowhere 协议与 Concord 架构源码笔记
 - `packaging/` — libconcord.so 交叉编译与换库重签脚本（参数化，见下）
@@ -203,7 +209,12 @@ allowlist 校验——只接受普通 clone 与 actions/checkout 写入的键
 布尔值按 git 语义解析，`sparseCheckout=2` 或 `"true"` 都算真而
 拒绝），fsmonitor/hooks/filter 驱动/include.path/
 `core.alternateRefsCommand`/`core.autocrlf` 等 allowlist 外的键
-一律拒绝，祖先目录的 `.cargo/config`（cargo 会向上发现）也拒绝；
+一律拒绝（partial clone 的 `extensions.partialclone`、
+`remote.*.promisor`/`partialclonefilter` 同样不在 allowlist：
+**不支持 partial/sparse clone，Concord 树必须是全量 clone**；
+remote url 用传输助手语法 `scheme::address`（如 `ext::`、`fd::`，
+会让 git 执行 `git-remote-<scheme>`）也拒绝，config 段头行尾有
+杂质同样拒绝），祖先目录的 `.cargo/config`（cargo 会向上发现）也拒绝；
 补丁文件缺失直接失败，不降级为标记文件检查。构建前会 unset 能重定向
 构建/签名的继承环境（`RUSTC_WRAPPER`、`JAVA_TOOL_OPTIONS`、
 `PYTHONPATH`、`GIT_DIR`、`LD_PRELOAD` 等，名字记入记录），构建用全新
@@ -212,7 +223,8 @@ allowlist 校验——只接受普通 clone 与 actions/checkout 写入的键
 放行并记入记录）。两个脚本都有 `--check-source-only` 只跑源码（及
 库记录）校验、不构建不签名，且不能与任何 `--allow-*` 组合（退出码
 2）；带 pin 覆盖时它会明说 NOT full-pin，不冒充全 pin 通过，swap 的
-check-only 连密码文件都不读。工具链版本与二进制 SHA-256
+check-only 连密码文件都不读；check-only 报告的「full-pin」只指
+源码/记录 pin，不等于 release-grade 判定。工具链版本与二进制 SHA-256
 （clang/ld.lld/llvm-ar/llvm-ranlib/clang wrapper/libc++ 静态库/
 compiler-rt/rustc/cargo/libstd、zipalign/aapt2/apksigner wrapper 与
 jar/llvm-readelf 断言比对，apksigner.jar 缺失直接失败；
@@ -220,10 +232,13 @@ cmake/ninja/java/zip/unzip/python3/git 记录哈希，与记录观测值不同
 则降级不失败；linux-x86_64 上与发布构建所用工具链的记录值比对——
 这是「记录观测值」而非厂商公布的逐二进制哈希，能发现工具链被换，
 不能证明工具链原始纯净；CARGO_HOME registry 缓存内容与 PATH 本身
-不断言，工具在 PATH 解析后哈希）；官方 APK SHA-256、tsnet SHA-256
+不断言，工具在 PATH 解析后哈希——**release-grade 以 PATH 可信为
+前提**，PATH 被污染时只能靠与记录观测值的哈希差异降级发现）；
+官方 APK SHA-256、tsnet SHA-256
 （且与构建时记录的 pin 一致，两处 pin 不得矛盾）、ELF 架构/对齐/
-GNU_RELRO/TEXTREL/BIND_NOW、无 RUNPATH/RPATH、SONAME 与官方一致、
-全类型导出符号、NEEDED、badging 精确匹配（native-code 须恰为
+GNU_RELRO、GNU_STACK 非可执行、TEXTREL/BIND_NOW、无
+RUNPATH/RPATH、SONAME 与官方一致、全类型导出符号（Bind 须
+GLOBAL/WEAK、Vis 非 HIDDEN）、NEEDED、badging 精确匹配（native-code 须恰为
 `'arm64-v8a'`）、签名方案 v2+v3 且单签名者、无 v1/v3.1/v4 与
 `.idsig`、证书指纹（默认断言上面公布的值，传空值是错误；换自己的
 key 须显式传 `--expected-cert-sha256` 并记入记录）、条目顺序与逐个
@@ -233,18 +248,30 @@ libconcord.so 必须与构建记录（`libconcord.build.txt`，构建脚本写�
 库旁边，含构建时的 version 标签、须与签名 `--version` 一致，缺
 version 或 `release-grade: no` 的记录默认拒绝签名）一致，单独
 `--expected-lib-sha256` 而无任何记录也会失败（无从核 version）。
-记录还须自洽才按 `release-grade: yes` 接受：任何键不得重复，
-`allow-flags`/`pin-overrides` 须为 none，`env-overrides` 里的 pin
-值须等于内置默认值，记录的工具链哈希须等于 pin；自相矛盾的记录
-按 `release-grade: no` 处理。构建/发布记录都会写明
+记录还须自洽才按 `release-grade: yes` 接受：任何键不得重复
+（读取与查重共用同一 `^[^:[:space:]]+:` 语法，`libc++-static-sha256`
+这类带 `+` 的键也算、冒号后无空格也算），`allow-flags`/
+`pin-overrides` 须为 none，`env-overrides` 里只能出现已知
+pin/参数名且 pin 值须等于内置默认值（路径 pin 按 canonical
+路径比较、空值等于默认、等价绝对路径不误杀，`KEY_ALIAS` 等非
+pin 参数放行，但出现非空 `CARGO_HOME`/`RUSTUP_HOME` 即矛盾），
+且 grade-yes 字段须齐全（concord commit、patch/tsnet 哈希、
+`source-date-epoch`，构建记录另含 cmake/ninja/android toolchain
+cmake 哈希与 `build-host: Linux-x86_64` 等）；自相矛盾的记录按
+`release-grade: no` 处理。`--release-record-in` 传入的旧记录同
+标准：grade 为 no/缺失/自相矛盾默认拒绝签名，除非
+`--allow-unpinned`。env 值含 `;`（记录分隔符）会在写入记录前
+被拒绝，防一条变量伪造多条 env-overrides。构建/发布记录都会写明
 `allow-flags`、`pin-overrides`、`env-overrides`、
 `neutralized-env`、两个打包脚本与 ci.yml 的 SHA-256 与
 `release-grade`：任一 pin 类 env/flag 值偏离内置默认值（基线
 commit、补丁文件、tsnet/官方/证书 pin、树与工具链路径、工具链
 哈希 pin 含 `none`、`SOURCE_DATE_EPOCH`、设置了
 `CARGO_HOME`/`RUSTUP_HOME`/`JAVA_HOME` 等）都会记入
-`pin-overrides` 并强制 `release-grade: no`，`--force` 覆盖发布、
-密码经 env 传入、非 linux-x86_64 主机、宿主工具哈希偏离观测值、
+`pin-overrides` 并强制 `release-grade: no`，`--force` 覆盖发布（`--out`/`--release-record` 指向目录则即使
+`--force` 也拒绝）、任一密码（keystore/key 分别记录来源）经 env
+传入、keystore 位于 legacy 仓库内路径、非 linux-x86_64 主机、
+宿主工具哈希偏离观测值、
 构建与签名两次的脚本/python3/git 哈希不一致同样降级；version
 标签与 `--jobs` 不是 pin，不影响 grade。事后能区分全 pin 构建与
 放行构建、以及 APK 究竟由哪一版脚本构建/签名。这些校验的定位要
@@ -259,23 +286,29 @@ release——脚本无法证明某个 .so 确实由补丁源码构建。真正�
 发布记录、后发布 APK（无 `--force` 时用 hard link 发布，目标在
 检查后出现会原子失败而不是被覆盖，APK 发布失败会回滚刚发布的
 记录），崩溃至多留下无 APK 的记录，不会留下无记录的 APK，产物
-mode 为 644。密码文件 group/other 可读会被拒绝，keystore 本身
-group/other 可访问也会被拒绝（先 `chmod 600`）；keystore 与密码
-文件默认都放在 `~/.config/flclash-nowhere/`（仓库内旧 keystore
-路径仅作带警告的回退，`.gitignore` 兜底防误提交）。实验性绕过
+mode 为 644。密码文件 group/other 可读或属主不是当前用户会被
+拒绝，keystore 本身 group/other 可访问或属主不是当前用户也会被
+拒绝（先 `chmod 600` 并确认属主）；keystore 与密码文件默认都
+放在 `~/.config/flclash-nowhere/`（仓库内旧 keystore 路径仅作
+带警告的回退且**不是 release-grade**，`.gitignore` 兜底防误提交；
+要产出 grade-yes 包须先把 keystore 移到 `~/.config/flclash-nowhere/`
+或用 `--keystore`/`KEYSTORE_PATH` 显式指定）。实验性绕过
 开关（`--allow-unpinned` 等）只供本地调试，不要用它们产出对外
 包，记录里会写 `release-grade: no`。脚本以 `bash packaging/...`
 方式调用（发布渠道不保留 git 文件 mode，脚本落盘为 100644，
 直接执行会 Permission denied）。
 
 ```sh
-# 1. 取 Concord 基线并打补丁（目录名与脚本默认值一致）
+# 1. 取 Concord 基线并打补丁（目录名与脚本默认值一致）。
+#    必须全量 clone：不支持 partial/sparse clone（--filter /
+#    --depth / sparse-checkout 的树会被源码校验拒绝）。
 git clone https://github.com/concord-net/concord concord-097
 git -C concord-097 checkout 75f4014f32e149732979cf167485820199263400
 git -C concord-097 apply ../nowhere-concord-097.patch
 
-# 2. 交叉编译 libconcord.so（默认 nowhere11 / concord-097 / NDK r28c）
-bash packaging/build-libconcord.sh --version nowhere11
+# 2. 交叉编译 libconcord.so（concord-097 / NDK r28c；脚本默认标签
+#    仍为 nowhere11，构建当前版须显式 --version nowhere12）
+bash packaging/build-libconcord.sh --version nowhere12
 
 # 3. 把官方 FlClash-0.9.7-android-arm64.apk 放到 packaging/ 后换库重签。
 #    密码放 600 权限文件（首次用 read -s 写入，避免进 shell history），
@@ -286,13 +319,13 @@ install -m 600 /dev/null ~/.config/flclash-nowhere/keystore-password
 read -rsp 'keystore password: ' pw; printf '%s\n' "$pw" > ~/.config/flclash-nowhere/keystore-password; unset pw; echo
 KEYSTORE_PATH=/path/to/your.keystore \
 KEYSTORE_PASSWORD_FILE=~/.config/flclash-nowhere/keystore-password \
-bash packaging/swap-and-sign.sh --version nowhere11 \
+bash packaging/swap-and-sign.sh --version nowhere12 \
   --expected-cert-sha256 <你的证书指纹>
 ```
 
 两个脚本都可参数化（`--concord-dir`、`--official-apk`、`--out`、
 `--ndk`、`--build-tools`、`--alias` 等，见各自 `--help`），默认值对应
-当前 nowhere11 构建。自己生成的 keystore 与本仓库 Release 签名不同，
+nowhere11 构建，nowhere12 须显式传 --version nowhere12。自己生成的 keystore 与本仓库 Release 签名不同，
 装机前同样要先卸载已有版本。
 
 **tsnet 匹配**：`libconcord_tsnet.so` 不重编、保留官方库，脚本以

@@ -4,9 +4,11 @@
 # Defaults reproduce the nowhere11 release package in this repository's
 # layout. Keep the keystore and its password outside the repository
 # (the default keystore path is ~/.config/flclash-nowhere/, with the
-# legacy in-tree packaging/flclash-nowhere.keystore only as a warned
-# fallback) and the password in a 600-permission file -- the script
-# refuses a group/other-readable password file -- never on the
+# legacy in-tree packaging/flclash-nowhere.keystore only as a warned,
+# not-release-grade fallback; the keystore must be owner-only and
+# owned by the invoking user) and the password in a
+# 600-permission file -- the script refuses a group/other-readable
+# or foreign-owned password file -- never on the
 # command line or in shell history:
 #   KEYSTORE_PASSWORD_FILE=$HOME/.config/flclash-nowhere/keystore-password \
 #     bash packaging/swap-and-sign.sh
@@ -25,11 +27,13 @@
 #     (the tsnet library is kept byte-for-byte; upgrade checklist below);
 #   * the new libconcord.so is ELF64 little-endian AArch64 DYN with
 #     LOAD alignment >= 0x4000 (16 KiB pages), a GNU_RELRO segment,
-#     no TEXTREL, BIND_NOW, no DT_RUNPATH/DT_RPATH (they would
+#     a non-executable GNU_STACK, no TEXTREL, BIND_NOW, no
+#     DT_RUNPATH/DT_RPATH (they would
 #     redirect NEEDED resolution), a SONAME identical to the
 #     official library's (both absent for 0.9.7), defined dynamic
-#     exports of every symbol type (FUNC/OBJECT/IFUNC/COMMON)
-#     covering the official export set (extra exports are warned
+#     exports of every symbol type (FUNC/OBJECT/IFUNC/COMMON,
+#     Bind GLOBAL/WEAK and Vis not HIDDEN) covering the official
+#     export set (extra exports are warned
 #     about and counted in the release record), and NEEDED entries
 #     that are system libraries only;
 #   * badging: package, versionName, versionCode, minSdk and
@@ -61,19 +65,34 @@
 #     make that a deliberate act, not an accident, and
 #     --allow-unpinned downgrades them to warnings for experiments.
 #     The record must also be internally consistent to be taken at
-#     release-grade: yes: no duplicated keys anywhere in it,
-#     allow-flags and pin-overrides both none, no cargo-home
-#     config, env-overrides pin values equal to the built-in
-#     defaults, and recorded toolchain hashes equal to the pins;
-#     an inconsistent record is treated as release-grade: no. The
+#     release-grade: yes: no duplicated keys anywhere in it (one
+#     ^[^:[:space:]]+: grammar for reader and duplicate check
+#     alike), allow-flags and pin-overrides both none, no
+#     cargo-home config, env-overrides entries all known names
+#     with pin values equal to the built-in defaults (path pins
+#     compared canonically, empty meaning the default, a set
+#     CARGO_HOME/RUSTUP_HOME contradicting grade yes), and every
+#     grade-yes field present with its pinned value (concord
+#     commit, patch and tsnet hashes, source-date-epoch, and for
+#     a build record the toolchain hashes incl. cmake/ninja and
+#     the android toolchain cmake file, build-host Linux-x86_64;
+#     for a release record build-release-grade, force,
+#     password sources, official/cert hashes and a non-legacy
+#     keystore location); an inconsistent record is treated as
+#     release-grade: no. A --release-record-in record is held to
+#     the same standard: grade no is refused unless
+#     --allow-unpinned, exactly like the build record. The
 #     release record states allow-flags, pin-overrides,
 #     env-overrides, neutralized-env, force, password-source, both
 #     packaging scripts' SHA-256 and release-grade for the signing
 #     run itself; release-grade is yes only when no pin was
 #     overridden past its default (official/tsnet/cert/commit/
 #     patch/toolchain/badging pins, input paths, a set
-#     CARGO_HOME/JAVA_HOME), --force was not used, the password
-#     came from a file, the host is linux-x86_64, host-tool hashes
+#     CARGO_HOME/JAVA_HOME), --force was not used, both passwords
+#     came from files (ks/key sources recorded separately; either
+#     one from the environment downgrades), the keystore is not
+#     at the legacy in-tree location, the host is linux-x86_64,
+#     host-tool hashes
 #     match the recorded observations, and the build record's
 #     script/python3/git hashes match this run's;
 #   * the Concord tree is at the pinned baseline commit whose
@@ -96,15 +115,17 @@
 #     fails rather than merely warning. java is asserted to major
 #     21 and java/zip/unzip/python3/git hashes are recorded, a
 #     mismatch downgrading the grade. PATH itself is recorded by
-#     hash, not asserted; tools are hashed after resolution, and
-#     python3/git are resolved and hashed before the source check
-#     they execute;
+#     hash, not asserted: release-grade presumes a trusted PATH,
+#     tools are hashed after resolution, and python3/git are
+#     resolved and hashed before the source check they execute;
 # Inherited environment that could inject code into java/python3/
 # zip/git (JAVA_TOOL_OPTIONS, PYTHONPATH, ZIPOPT, GIT_DIR,
 # LD_PRELOAD, ...) is unset before anything runs and the names
 # present are recorded. The output APK and release record are never
 # overwritten unless --force is given (a dangling symlink counts as
-# existing; --force is recorded and is not release-grade).
+# existing; --force is recorded and is not release-grade; a
+# directory as --out/--release-record is refused even with
+# --force).
 # Publishing stages both files as fsynced temp files in their
 # target directories, then publishes the release record first and
 # the APK second by hard link (which fails atomically if the
@@ -193,6 +214,15 @@ set -euo pipefail
 #     core.alternateRefsCommand, core.autocrlf/eol, credential
 #     helpers, aliases, maintenance/trace2, ... -- fails, so a
 #     future git config key cannot slip past a stale denylist.
+#     Partial-clone keys (extensions.partialclone,
+#     remote.*.promisor/partialclonefilter) are not allowlisted
+#     either: a partial or sparse clone is not a supported input,
+#     the Concord tree must be a full clone. A remote url using a
+#     transport helper (any scheme::address, e.g. ext:: or fd::,
+#     which makes git run git-remote-<scheme>) is rejected, and a
+#     config section header must end the line (trailing comment
+#     aside) -- trailing junk makes the line unparseable, hence
+#     rejected, instead of being silently ignored.
 #     Boolean values are parsed with git semantics (bare key =
 #     true, empty = false, any non-zero integer = true, comments
 #     and quoting honoured), so sparseCheckout=2 or "true" fails.
@@ -289,13 +319,19 @@ require_single_line() { # description value: records are line-based
   esac
 }
 # Print "name=value" for each named variable that is set, joined by
-# "; ". Values are single-line checked; callers must only pass
-# non-secret pin/parameter variables, never passwords.
+# "; ". Values are single-line checked and must not contain ';'
+# (the entry separator: a ';' inside a value would let one
+# variable forge further env-overrides entries in the record);
+# callers must only pass non-secret pin/parameter variables, never
+# passwords.
 env_overrides_record() {
   local name out=""
   for name in "$@"; do
     if [ -n "${!name+x}" ]; then
       require_single_line "environment variable $name" "${!name}"
+      case "${!name}" in
+        *';'*) fail "environment variable $name must not contain ';' (the env-overrides record separator)" ;;
+      esac
       out="${out:+$out; }$name=${!name}"
     fi
   done
@@ -318,6 +354,12 @@ fsync_path() {
 # overwritten). The staged file is consumed either way.
 publish_staged() { # tmp dst force
   local dir
+  if [ -d "$2" ]; then
+    # Renaming onto a directory would move the staged file inside
+    # it instead of publishing it as dst; refuse even with force.
+    rm -f "$1"
+    return 1
+  fi
   dir="$(dirname "$2")"
   if [ "$3" = 1 ]; then
     mv -f "$1" "$2"
@@ -343,8 +385,14 @@ atomic_copy() { # src dst
 }
 # Duplicated "key:" lines in a record file (records are
 # first-line-wins when read, so any duplicate key is ambiguous).
+# One record grammar everywhere: a key line is ^[^:[:space:]]+:
+# (no space required after the colon; keys such as
+# libc++-static-sha256 count), and record_value in
+# swap-and-sign.sh matches the same "key:" prefix as a fixed
+# string, so the duplicate check and the reader can never
+# disagree about what a key line is.
 record_duplicate_keys() { # file
-  awk '/^[A-Za-z0-9._-]+: / { sub(/:.*/, ""); print }' "$1" \
+  awk '/^[^:[:space:]]+:/ { sub(/:.*/, ""); print }' "$1" \
     | LC_ALL=C sort | uniq -d
 }
 
@@ -500,8 +548,8 @@ def parse_config(path):
         if not line or line[0] in "#;":
             continue
         if line.startswith("["):
-            m = re.match(r'\[([A-Za-z0-9.-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?\]',
-                         line)
+            m = re.match(r'\[([A-Za-z0-9.-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?\]'
+                         r'[ \t]*([#;].*)?$', line)
             if not m:
                 entries.append(("<unparseable>", line))
                 continue
@@ -574,9 +622,11 @@ def config_key_allowed(key, value):
         # a plain clone; the name itself may contain dots.
         if re.fullmatch(r"remote\..+\.(url|fetch)", key):
             rule = "any"
-            if key.endswith(".url") and value and \
-                    value.strip().lower().startswith("ext::"):
-                return False  # ext:: transport runs a command
+            if key.endswith(".url") and value and re.match(
+                    r"[A-Za-z][A-Za-z0-9+.-]*::", value.strip()):
+                # scheme::address is git's transport-helper syntax
+                # (ext::, fd::, ...): git runs git-remote-<scheme>.
+                return False
         elif re.fullmatch(r"branch\..+\.(remote|merge)", key):
             rule = "any"
         elif key.startswith("core.untrackedcache."):
@@ -984,6 +1034,9 @@ BUILD_PIN_LIBSTD_SHA256="6859274834401c7d2e2c866a2deeb60bfd9c48d78175b4909f3f811
 BUILD_PIN_NDK_RELEASE="r28c"
 BUILD_PIN_NDK_REVISION="28.2.13676358"
 BUILD_PIN_RUSTC_VERSION="1.100.0"
+BUILD_PIN_CMAKE_SHA256="1c5227af4edd22d8d689def545e18ee458260c0fd579eba2187967f38817e638"
+BUILD_PIN_NINJA_SHA256="none"
+BUILD_PIN_ANDROID_TOOLCHAIN_CMAKE_SHA256="b3823c456de9b478e776ace475d275cc30cdc974c065b0a3574c3d64a37fe659"
 RELEASE_RECORD="${RELEASE_RECORD:-}"
 export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
 
@@ -1033,7 +1086,10 @@ Usage: swap-and-sign.sh [options]
                               even read). Cannot be combined with any
                               --allow-* (exit 2). With a pin override
                               it reports NOT full-pin instead of
-                              claiming a full-pin pass. If the library
+                              claiming a full-pin pass ("full-pin"
+                              there is only about the source/record
+                              pins; a check-only run does not
+                              determine release-grade). If the library
                               is missing, the source result is
                               reported and the exit code is 1.
   --release-record <path>     release record file (default: <out>.release.txt)
@@ -1041,9 +1097,13 @@ Password: prefer KEYSTORE_PASSWORD_FILE (600-permission file -- a
 group/other-readable or foreign-owned password file is refused --
 first line; and KEY_PASSWORD_FILE if different) so the password stays
 out of shell history. KEYSTORE_PASSWORD / KEY_PASSWORD environment
-variables are also accepted, recorded as password-source: env, and
-are not release-grade. The keystore itself must be owner-only
-(chmod 600) unless --allow-unpinned. Either way the password is
+variables are also accepted; the two sources are recorded
+separately (ks-password-source / key-password-source, plus the
+combined password-source), and if either password came from the
+environment the run is not release-grade. The keystore itself
+must be owner-only (chmod 600) and owned by the invoking user
+unless --allow-unpinned; the legacy in-tree keystore location
+is likewise not release-grade. Either way the password is
 unset from this script's environment
 and passed only to apksigner (env:), never in argv and never inherited
 by other child processes. JAVA_HOME is honoured; a JDK under
@@ -1098,29 +1158,59 @@ pin_check() { # name actual expected
     fi
   fi
 }
-record_value() { # file key -> value of first "key: value" line, or empty
-  sed -n "s/^$2: *//p" "$1" 2>/dev/null | head -1 | tr -d '\r'
+record_value() { # file key -> value of first "key:" line, or empty
+  # Fixed-string "key:" prefix (the key is never a regex, so
+  # ld.lld cannot match ldXlld and libc++ needs no escaping),
+  # matching record_duplicate_keys' ^[^:[:space:]]+: grammar: no
+  # space after the colon is required, and at most one separator
+  # space is stripped, so "key:  yes" reads as " yes", not "yes".
+  RECORD_VALUE_KEY="$2" awk '
+    index($0, ENVIRON["RECORD_VALUE_KEY"] ":") == 1 {
+      value = substr($0, length(ENVIRON["RECORD_VALUE_KEY"]) + 2)
+      sub(/^ /, "", value)
+      sub(/\r$/, "", value)
+      print value
+      exit
+    }' "$1" 2>/dev/null
 }
 GRADE_OK=1
-check_binary_hash() { # name path expected
-  local actual
-  actual="$(sha256_of "$2")"
-  echo "toolchain binary: $1 sha256 $actual" >&2
+# Host tag is decided once, in the parent shell, before any
+# check-only exit: hash pins are linux-x86_64 values, so any other
+# host is never release-grade. Deciding it here (not inside a
+# command substitution, where GRADE_OK=0 would be lost with the
+# subshell) is what makes the downgrade stick.
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64)  HOST_TAG="linux-x86_64" ;;
+  Darwin-x86_64) HOST_TAG="darwin-x86_64" ;;
+  Darwin-arm64)  HOST_TAG="darwin-arm64" ;;
+  *)             HOST_TAG="unsupported" ;;
+esac
+if [ "$HOST_TAG" != linux-x86_64 ]; then
+  GRADE_OK=0
+  echo "note: host $(uname -s)-$(uname -m) is not linux-x86_64; toolchain hash pins are linux-x86_64 values, so this run is not release-grade" >&2
+fi
+# Result is returned in the global CHECKED_SHA256, never on
+# stdout: callers must not use $(check_binary_hash ...), because
+# the command substitution would run the GRADE_OK=0 downgrades
+# above in a subshell and silently lose them.
+CHECKED_SHA256=""
+check_binary_hash() { # name path expected -> CHECKED_SHA256
+  CHECKED_SHA256="$(sha256_of "$2")"
+  echo "toolchain binary: $1 sha256 $CHECKED_SHA256" >&2
   if [ "$3" = none ]; then
     echo "warning: $1 hash check skipped (expected=none); not release-grade" >&2
     GRADE_OK=0
-  elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+  elif [ "$HOST_TAG" != linux-x86_64 ]; then
     echo "note: $1 hash recorded only; pinned values are linux-x86_64" >&2
     GRADE_OK=0
-  elif [ "$actual" != "$3" ]; then
+  elif [ "$CHECKED_SHA256" != "$3" ]; then
     GRADE_OK=0
     if [ "$ALLOW_TOOLCHAIN_MISMATCH" = 1 ]; then
-      echo "warning: $1 binary SHA-256 is $actual, expected $3 (--allow-toolchain-mismatch)" >&2
+      echo "warning: $1 binary SHA-256 is $CHECKED_SHA256, expected $3 (--allow-toolchain-mismatch)" >&2
     else
-      fail "$1 binary SHA-256 is $actual, expected $3 (toolchain changed?)"
+      fail "$1 binary SHA-256 is $CHECKED_SHA256, expected $3 (toolchain changed?)"
     fi
   fi
-  printf '%s' "$actual"
 }
 # Host tools: hashed and recorded; a mismatch with the recorded
 # observation downgrades the grade instead of failing signing.
@@ -1156,6 +1246,8 @@ esac
 case "$SOURCE_DATE_EPOCH" in
   *[!0-9]*|'') fail "SOURCE_DATE_EPOCH must be a non-negative integer: '$SOURCE_DATE_EPOCH'" ;;
 esac
+[ "${#SOURCE_DATE_EPOCH}" -le 10 ] \
+  || fail "SOURCE_DATE_EPOCH out of zip timestamp range (315532800..4354819198): '$SOURCE_DATE_EPOCH'"
 if [ "$SOURCE_DATE_EPOCH" -lt 315532800 ] || [ "$SOURCE_DATE_EPOCH" -gt 4354819198 ]; then
   fail "SOURCE_DATE_EPOCH out of zip timestamp range (315532800..4354819198): '$SOURCE_DATE_EPOCH'"
 fi
@@ -1258,7 +1350,7 @@ if [ "$CHECK_SOURCE_ONLY" != 1 ]; then
   [ -f "$OFFICIAL_APK" ] || fail "official APK not found: $OFFICIAL_APK"
   [ -f "$KEYSTORE" ] || fail "keystore not found: $KEYSTORE (default: ~/.config/flclash-nowhere/flclash-nowhere.keystore; use --keystore or KEYSTORE_PATH)"
   if [ "$KEYSTORE_LOCATION" = in-tree-legacy ]; then
-    echo "warning: using legacy in-tree keystore $KEYSTORE; move it to ~/.config/flclash-nowhere/ so it cannot be committed by accident" >&2
+    echo "warning: using legacy in-tree keystore $KEYSTORE; move it to ~/.config/flclash-nowhere/ so it cannot be committed by accident (the legacy location is not release-grade)" >&2
   fi
   ks_mode="$(stat_mode "$KEYSTORE")"
   if [ $((8#$ks_mode & 8#077)) -ne 0 ]; then
@@ -1268,18 +1360,23 @@ if [ "$CHECK_SOURCE_ONLY" != 1 ]; then
       fail "keystore $KEYSTORE is group/other-accessible (mode $ks_mode); chmod 600 it first"
     fi
   fi
+  ks_owner="$(stat_owner "$KEYSTORE")"
+  if [ "$ks_owner" != "$(id -u)" ]; then
+    if [ "$ALLOW_UNPINNED" = 1 ]; then
+      echo "warning: keystore $KEYSTORE is owned by uid $ks_owner, not $(id -u) (--allow-unpinned)" >&2
+    else
+      fail "keystore $KEYSTORE is owned by uid $ks_owner, not $(id -u); refusing to sign with a foreign-owned keystore"
+    fi
+  fi
   [ -n "$(tool_path zip)" ] || fail "zip not on PATH"
   [ -n "$(tool_path unzip)" ] || fail "unzip not on PATH"
   for tool in zipalign apksigner aapt2; do
     [ -x "$BUILD_TOOLS/$tool" ] || fail "$tool not found in build-tools dir: $BUILD_TOOLS"
   done
 fi
-case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64)  HOST_TAG="linux-x86_64" ;;
-  Darwin-x86_64) HOST_TAG="darwin-x86_64" ;;
-  Darwin-arm64)  HOST_TAG="darwin-arm64" ;;
-  *) fail "unsupported build host: $(uname -s)-$(uname -m)" ;;
-esac
+if [ "$CHECK_SOURCE_ONLY" != 1 ] && [ "$HOST_TAG" = unsupported ]; then
+  fail "unsupported build host: $(uname -s)-$(uname -m)"
+fi
 READELF="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin/llvm-readelf"
 [ "$CHECK_SOURCE_ONLY" = 1 ] || [ -x "$READELF" ] || fail "llvm-readelf not found: $READELF"
 
@@ -1298,12 +1395,13 @@ fi
 KS_PW=""
 KEY_PW=""
 PASSWORD_SOURCE="none"
+KS_PASSWORD_SOURCE="none"
+KEY_PASSWORD_SOURCE="none"
 if [ "$CHECK_SOURCE_ONLY" != 1 ]; then
   KS_PW="${KEYSTORE_PASSWORD:-}"
   KEY_PW="${KEY_PASSWORD:-}"
-  if [ -n "$KS_PW" ]; then
-    PASSWORD_SOURCE="env"
-  fi
+  [ -n "$KS_PW" ] && KS_PASSWORD_SOURCE="env"
+  [ -n "$KEY_PW" ] && KEY_PASSWORD_SOURCE="env"
 fi
 check_password_file() { # path: regular, owner-only, own uid
   [ -f "$1" ] || fail "password file not found: $1"
@@ -1319,24 +1417,48 @@ check_password_file() { # path: regular, owner-only, own uid
 if [ "$CHECK_SOURCE_ONLY" != 1 ] && [ -n "${KEYSTORE_PASSWORD_FILE:-}" ]; then
   check_password_file "$KEYSTORE_PASSWORD_FILE"
   IFS= read -r KS_PW < "$KEYSTORE_PASSWORD_FILE" || true
+  KS_PASSWORD_SOURCE="file"
   KS_PW="$(printf '%s' "$KS_PW" | tr -d '\r')"
-  PASSWORD_SOURCE="file"
 fi
 if [ "$CHECK_SOURCE_ONLY" != 1 ] && [ -n "${KEY_PASSWORD_FILE:-}" ]; then
   check_password_file "$KEY_PASSWORD_FILE"
   IFS= read -r KEY_PW < "$KEY_PASSWORD_FILE" || true
   KEY_PW="$(printf '%s' "$KEY_PW" | tr -d '\r')"
-  if [ "$PASSWORD_SOURCE" = env ]; then
-    PASSWORD_SOURCE="env+file"
-  fi
+  KEY_PASSWORD_SOURCE="file"
 fi
 unset KEYSTORE_PASSWORD KEY_PASSWORD KEYSTORE_PASSWORD_FILE KEY_PASSWORD_FILE
 [ "$CHECK_SOURCE_ONLY" = 1 ] || [ -n "$KS_PW" ] || fail "set KEYSTORE_PASSWORD_FILE (preferred) or KEYSTORE_PASSWORD"
-[ -n "$KEY_PW" ] || KEY_PW="$KS_PW"
+if [ -z "$KEY_PW" ]; then
+  KEY_PW="$KS_PW"
+  KEY_PASSWORD_SOURCE="$KS_PASSWORD_SOURCE"
+fi
+# Combined source for the record/grade: "file" only when both
+# passwords came from files (or the key password was derived
+# from a file-sourced keystore password); any env involvement
+# is recorded and is not release-grade.
+if [ "$KS_PASSWORD_SOURCE" = file ] && [ "$KEY_PASSWORD_SOURCE" = file ]; then
+  PASSWORD_SOURCE="file"
+elif [ "$KS_PASSWORD_SOURCE" = env ] && [ "$KEY_PASSWORD_SOURCE" = env ]; then
+  PASSWORD_SOURCE="env"
+elif [ "$KS_PASSWORD_SOURCE" = none ] && [ "$KEY_PASSWORD_SOURCE" = none ]; then
+  PASSWORD_SOURCE="none"
+else
+  PASSWORD_SOURCE="env+file"
+fi
 
 # --- Output must not clobber anything -------------------------------------
 [ -n "$RELEASE_RECORD" ] || RELEASE_RECORD="${OUT%.apk}.release.txt"
 require_single_line "--release-record" "$RELEASE_RECORD"
+# A directory as --out/--release-record is refused even with
+# --force (publishing would otherwise move the staged file inside
+# the directory) and even in check-only mode, so the parameter
+# error surfaces before any source/signing work.
+if [ -d "$OUT" ]; then
+  fail "--out is a directory: $OUT (refusing even with --force)"
+fi
+if [ -d "$RELEASE_RECORD" ]; then
+  fail "--release-record is a directory: $RELEASE_RECORD (refusing even with --force)"
+fi
 if [ "$FORCE" != 1 ] && [ "$CHECK_SOURCE_ONLY" != 1 ]; then
   # -L as well as -e: a dangling symlink at the output path is an
   # existing output (and publishing must never write through it).
@@ -1498,8 +1620,10 @@ if [ "$LIB_PRESENT" != 1 ]; then
   if [ "$CHECK_SOURCE_ONLY" = 1 ]; then
     if [ -n "$PIN_OVERRIDES" ]; then
       echo "source checks passed for $VERSION (NOT full-pin: pin-overrides: $PIN_OVERRIDES; signing would be release-grade: no)"
+    elif [ "$GRADE_OK" != 1 ]; then
+      echo "source checks passed for $VERSION (source pins at built-in defaults, no --allow-*; but NOT release-grade: a host/tool downgrade already applies, see above)"
     else
-      echo "source checks passed for $VERSION (full-pin; no --allow-* was used)"
+      echo "source checks passed for $VERSION (source pins at built-in defaults, no --allow-*; release-grade itself is not determined by a check-only run)"
     fi
     echo "library-record checks NOT run: libconcord.so not found: $LIB" >&2
     echo "not checked by --check-source-only: official APK, tsnet, toolchain, certificate, signing"
@@ -1536,88 +1660,166 @@ check_record_value() { # record key expected
     note_inconsistent "$2 is '${value:-(missing)}', expected '$3'"
   fi
 }
-check_record_env_pins() { # record: env-overrides pin values vs defaults
-  local rec_env entry name value
-  rec_env="$(record_value "$1" env-overrides)"
-  if [ -z "$rec_env" ] || [ "$rec_env" = none ]; then
+check_record_value_if_present() { # record key expected
+  local value
+  value="$(record_value "$1" "$2")"
+  if [ -n "$value" ] && [ "$value" != "$3" ]; then
+    note_inconsistent "$2 is '$value', expected '$3'"
+  fi
+}
+# Path-valued pin in env-overrides: empty means the default was
+# used; otherwise the canonical path must equal the default's
+# (an equivalent absolute path, e.g. with a symlinked component
+# or a trailing slash, is the same pin; a relative value is also
+# tried against the repository/script roots, where the defaults
+# live). Anything else is a pin override the record failed to
+# declare in pin-overrides.
+check_env_path_pin() { # name value default
+  [ -z "$2" ] && return 0
+  local want
+  want="$(canonical_path "$3")"
+  if [ "$(canonical_path "$2")" = "$want" ] \
+     || [ "$(canonical_path "$ROOT_DIR/$2")" = "$want" ] \
+     || [ "$(canonical_path "$SCRIPT_DIR/$2")" = "$want" ]; then
     return 0
   fi
+  note_inconsistent "env-overrides $1=$2 is not the default $3"
+}
+check_record_env_pins() { # record: env-overrides vs defaults (allowlist)
+  local rec_env entry name value seen=" "
+  rec_env="$(record_value "$1" env-overrides)"
+  if [ -z "$rec_env" ]; then
+    note_inconsistent "env-overrides is (missing)"
+    return 0
+  fi
+  [ "$rec_env" = none ] && return 0
   while IFS= read -r -d ';' entry || [ -n "$entry" ]; do
     entry="${entry# }"
+    # The heredoc's trailing newline arrives as a final
+    # whitespace-only entry; it is not a name=value pair.
+    case "$entry" in
+      ''|*[![:space:]]*) ;;
+      *) continue ;;
+    esac
+    case "$entry" in
+      *=*) ;;
+      *) note_inconsistent "env-overrides entry '$entry' is not name=value"
+         continue ;;
+    esac
     name="${entry%%=*}"
     value="${entry#*=}"
+    case "$seen" in
+      *" $name "*)
+        note_inconsistent "env-overrides $name appears twice"
+        continue ;;
+    esac
+    seen="$seen$name "
     case "$name" in
+      # Scalar pins: value must equal the built-in default
+      # (empty also means the default was used).
       EXPECTED_CONCORD_COMMIT)
-        [ "$value" = "$DEFAULT_CONCORD_COMMIT" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_CONCORD_COMMIT" ] || note_inconsistent "env-overrides $name=$value" ;;
       TSNET_SHA256|EXPECTED_TSNET_SHA256)
-        [ "$value" = "$DEFAULT_TSNET_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_TSNET_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_OFFICIAL_SHA256)
-        [ "$value" = "$DEFAULT_OFFICIAL_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_OFFICIAL_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_CERT_SHA256)
-        [ "$value" = "$PUBLISHED_CERT_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$PUBLISHED_CERT_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_NDK_RELEASE)
-        [ "$value" = "$BUILD_PIN_NDK_RELEASE" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_NDK_RELEASE" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_NDK_REVISION)
-        [ "$value" = "$BUILD_PIN_NDK_REVISION" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_NDK_REVISION" ] || note_inconsistent "env-overrides $name=$value" ;;
       SOURCE_DATE_EPOCH)
-        [ "$value" = "$DEFAULT_SOURCE_DATE_EPOCH" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_SOURCE_DATE_EPOCH" ] || note_inconsistent "env-overrides $name=$value" ;;
       FLCLASH_VERSION)
-        [ "$value" = "$DEFAULT_FLCLASH_VERSION" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_FLCLASH_VERSION" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_PACKAGE)
-        [ "$value" = "$DEFAULT_PACKAGE" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_PACKAGE" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_VERSION_CODE)
-        [ "$value" = "$DEFAULT_VERSION_CODE" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_VERSION_CODE" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_MIN_SDK)
-        [ "$value" = "$DEFAULT_MIN_SDK" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_MIN_SDK" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_CLANG_SHA256)
-        [ "$value" = "$BUILD_PIN_CLANG_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_CLANG_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_LLD_SHA256)
-        [ "$value" = "$BUILD_PIN_LLD_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_LLD_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_RUSTC_SHA256)
-        [ "$value" = "$BUILD_PIN_RUSTC_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_RUSTC_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_CARGO_SHA256)
-        [ "$value" = "$BUILD_PIN_CARGO_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_CARGO_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_LLVM_AR_SHA256)
-        [ "$value" = "$BUILD_PIN_LLVM_AR_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_LLVM_AR_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_LLVM_RANLIB_SHA256)
-        [ "$value" = "$BUILD_PIN_LLVM_RANLIB_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_LLVM_RANLIB_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_CLANG_WRAPPER_SHA256)
-        [ "$value" = "$BUILD_PIN_CLANG_WRAPPER_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_CLANG_WRAPPER_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_CLANGXX_WRAPPER_SHA256)
-        [ "$value" = "$BUILD_PIN_CLANGXX_WRAPPER_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_CLANGXX_WRAPPER_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_LIBCXX_STATIC_SHA256)
-        [ "$value" = "$BUILD_PIN_LIBCXX_STATIC_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_LIBCXX_STATIC_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_LIBCXXABI_SHA256)
-        [ "$value" = "$BUILD_PIN_LIBCXXABI_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_LIBCXXABI_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_COMPILER_RT_SHA256)
-        [ "$value" = "$BUILD_PIN_COMPILER_RT_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_COMPILER_RT_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_LIBSTD_SHA256)
-        [ "$value" = "$BUILD_PIN_LIBSTD_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_LIBSTD_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+      EXPECTED_CMAKE_SHA256)
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_CMAKE_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+      EXPECTED_NINJA_SHA256)
+        [ -z "$value" ] || [ "$value" = "$BUILD_PIN_NINJA_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_ZIPALIGN_SHA256)
-        [ "$value" = "$DEFAULT_ZIPALIGN_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_ZIPALIGN_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_AAPT2_SHA256)
-        [ "$value" = "$DEFAULT_AAPT2_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_AAPT2_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_APKSIGNER_JAR_SHA256)
-        [ "$value" = "$DEFAULT_APKSIGNER_JAR_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_APKSIGNER_JAR_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_APKSIGNER_WRAPPER_SHA256)
-        [ "$value" = "$DEFAULT_APKSIGNER_WRAPPER_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_APKSIGNER_WRAPPER_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_READELF_SHA256)
-        [ "$value" = "$DEFAULT_READELF_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_READELF_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_JAVA_SHA256)
-        [ "$value" = "$DEFAULT_JAVA_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_JAVA_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_ZIP_SHA256)
-        [ "$value" = "$DEFAULT_ZIP_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_ZIP_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_UNZIP_SHA256)
-        [ "$value" = "$DEFAULT_UNZIP_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_UNZIP_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_PYTHON3_SHA256)
-        [ "$value" = "$DEFAULT_PYTHON3_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_PYTHON3_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
       EXPECTED_GIT_SHA256)
-        [ "$value" = "$DEFAULT_GIT_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+        [ -z "$value" ] || [ "$value" = "$DEFAULT_GIT_SHA256" ] || note_inconsistent "env-overrides $name=$value" ;;
+      # Path pins: canonical path must equal the default's.
+      CONCORD_DIR)
+        check_env_path_pin "$name" "$value" "$ROOT_DIR/concord-097" ;;
+      PATCH_FILE)
+        check_env_path_pin "$name" "$value" "$ROOT_DIR/nowhere-concord-097.patch" ;;
+      OFFICIAL_APK)
+        check_env_path_pin "$name" "$value" "$SCRIPT_DIR/FlClash-$DEFAULT_FLCLASH_VERSION-android-arm64.apk" ;;
+      LIBCONCORD)
+        check_env_path_pin "$name" "$value" "$ROOT_DIR/concord-097/target/aarch64-linux-android/release/libconcord.so" ;;
+      ANDROID_NDK_HOME)
+        check_env_path_pin "$name" "$value" "$SCRIPT_DIR/toolchain/android-ndk-r28c" ;;
+      ANDROID_BUILD_TOOLS)
+        check_env_path_pin "$name" "$value" "$SCRIPT_DIR/toolchain/android-16" ;;
+      JAVA_HOME)
+        check_env_path_pin "$name" "$value" "$SCRIPT_DIR/toolchain/jdk-21.0.13.1+2" ;;
+      # A set CARGO_HOME/RUSTUP_HOME is itself a pin override in
+      # both scripts, so its presence contradicts grade yes.
+      CARGO_HOME|RUSTUP_HOME)
+        [ -z "$value" ] || note_inconsistent "env-overrides $name is set (a pin override)" ;;
+      # Known non-pin parameters: recorded, grade-neutral.
+      NOWHERE_VERSION|JOBS|KEY_ALIAS|KEYSTORE_PATH|OUT_APK|\
+      RELEASE_RECORD|EXPECTED_LIB_SHA256|RELEASE_RECORD_IN)
+        ;;
+      *)
+        note_inconsistent "env-overrides $name is not a known pin/parameter name" ;;
     esac
   done <<EOF_ENV_PINS
 $rec_env;
 EOF_ENV_PINS
 }
+if [ -n "$RELEASE_RECORD_IN" ] && [ ! -f "$RELEASE_RECORD_IN" ]; then
+  pin_check "release-record-in file" "(missing: $RELEASE_RECORD_IN)" "an existing record"
+fi
 if [ -n "$EXPECTED_LIB_SHA256" ]; then
   pin_check "libconcord.so (vs --expected-lib-sha256)" "$lib_sha" "$EXPECTED_LIB_SHA256"
   lib_identity_checked=1
@@ -1674,40 +1876,65 @@ for record in "$RELEASE_RECORD_IN" "$BUILD_RECORD"; do
     fi
   fi
   rec_grade="$(record_value "$record" release-grade)"
+  # Record kind from its header line, so a build record passed
+  # via --release-record-in is held to the build fields and a
+  # release record to the release fields, wherever it sits.
+  rec_kind="$(head -1 "$record" | tr -d '\r')"
   if [ "$rec_grade" = yes ]; then
     RECORD_INCONSISTENCIES=""
     check_record_value "$record" allow-flags none
     check_record_value "$record" pin-overrides none
     check_record_env_pins "$record"
-    if [ "$record" = "$BUILD_RECORD" ]; then
-      check_record_value "$record" cargo-home-config-sha256 none
-      check_record_value "$record" ndk-release "$BUILD_PIN_NDK_RELEASE"
-      check_record_value "$record" ndk-revision "$BUILD_PIN_NDK_REVISION"
-      check_record_value "$record" rustc-version "$BUILD_PIN_RUSTC_VERSION"
-      check_record_value "$record" clang-sha256 "$BUILD_PIN_CLANG_SHA256"
-      check_record_value "$record" ld.lld-sha256 "$BUILD_PIN_LLD_SHA256"
-      check_record_value "$record" rustc-sha256 "$BUILD_PIN_RUSTC_SHA256"
-      check_record_value "$record" cargo-sha256 "$BUILD_PIN_CARGO_SHA256"
-      check_record_value "$record" llvm-ar-sha256 "$BUILD_PIN_LLVM_AR_SHA256"
-      check_record_value "$record" llvm-ranlib-sha256 "$BUILD_PIN_LLVM_RANLIB_SHA256"
-      check_record_value "$record" clang-wrapper-sha256 "$BUILD_PIN_CLANG_WRAPPER_SHA256"
-      check_record_value "$record" clangxx-wrapper-sha256 "$BUILD_PIN_CLANGXX_WRAPPER_SHA256"
-      check_record_value "$record" "libc++-static-sha256" "$BUILD_PIN_LIBCXX_STATIC_SHA256"
-      check_record_value "$record" "libc++abi-sha256" "$BUILD_PIN_LIBCXXABI_SHA256"
-      check_record_value "$record" compiler-rt-sha256 "$BUILD_PIN_COMPILER_RT_SHA256"
-      check_record_value "$record" libstd-sha256 "$BUILD_PIN_LIBSTD_SHA256"
-      rec_host="$(record_value "$record" build-host)"
-      if [ -n "$rec_host" ] && [ "$rec_host" != Linux-x86_64 ]; then
-        note_inconsistent "build-host is $rec_host"
-      fi
-    else
-      rec_build_grade="$(record_value "$record" build-release-grade)"
-      if [ -n "$rec_build_grade" ] && [ "$rec_build_grade" != yes ]; then
-        note_inconsistent "build-release-grade is $rec_build_grade"
-      fi
-      check_record_value "$record" force no
-      check_record_value "$record" password-source file
-    fi
+    # Fields every grade-yes record must carry with the pinned
+    # values (a missing line is an inconsistency, not a skip):
+    check_record_value "$record" libconcord-sha256 "$lib_sha"
+    check_record_value "$record" concord-commit "$EXPECTED_CONCORD_COMMIT"
+    check_record_value "$record" patch-sha256 "${PATCH_SHA256:-(patch file present)}"
+    check_record_value "$record" libconcord-tsnet-sha256 "$EXPECTED_TSNET_SHA256"
+    check_record_value "$record" source-date-epoch "$DEFAULT_SOURCE_DATE_EPOCH"
+    case "$rec_kind" in
+      "flclash-nowhere build record")
+        check_record_value "$record" cargo-home-config-sha256 none
+        check_record_value "$record" ndk-release "$BUILD_PIN_NDK_RELEASE"
+        check_record_value "$record" ndk-revision "$BUILD_PIN_NDK_REVISION"
+        check_record_value "$record" rustc-version "$BUILD_PIN_RUSTC_VERSION"
+        check_record_value "$record" clang-sha256 "$BUILD_PIN_CLANG_SHA256"
+        check_record_value "$record" ld.lld-sha256 "$BUILD_PIN_LLD_SHA256"
+        check_record_value "$record" rustc-sha256 "$BUILD_PIN_RUSTC_SHA256"
+        check_record_value "$record" cargo-sha256 "$BUILD_PIN_CARGO_SHA256"
+        check_record_value "$record" llvm-ar-sha256 "$BUILD_PIN_LLVM_AR_SHA256"
+        check_record_value "$record" llvm-ranlib-sha256 "$BUILD_PIN_LLVM_RANLIB_SHA256"
+        check_record_value "$record" clang-wrapper-sha256 "$BUILD_PIN_CLANG_WRAPPER_SHA256"
+        check_record_value "$record" clangxx-wrapper-sha256 "$BUILD_PIN_CLANGXX_WRAPPER_SHA256"
+        check_record_value "$record" "libc++-static-sha256" "$BUILD_PIN_LIBCXX_STATIC_SHA256"
+        check_record_value "$record" "libc++abi-sha256" "$BUILD_PIN_LIBCXXABI_SHA256"
+        check_record_value "$record" compiler-rt-sha256 "$BUILD_PIN_COMPILER_RT_SHA256"
+        check_record_value "$record" libstd-sha256 "$BUILD_PIN_LIBSTD_SHA256"
+        check_record_value "$record" cmake-sha256 "$BUILD_PIN_CMAKE_SHA256"
+        check_record_value "$record" ninja-sha256 "$BUILD_PIN_NINJA_SHA256"
+        check_record_value "$record" python3-sha256 "$DEFAULT_PYTHON3_SHA256"
+        check_record_value "$record" git-sha256 "$DEFAULT_GIT_SHA256"
+        check_record_value "$record" android-toolchain-cmake-sha256 "$BUILD_PIN_ANDROID_TOOLCHAIN_CMAKE_SHA256"
+        check_record_value "$record" build-host Linux-x86_64
+        ;;
+      "flclash-nowhere release record")
+        check_record_value "$record" build-release-grade yes
+        check_record_value "$record" force no
+        check_record_value "$record" password-source file
+        check_record_value_if_present "$record" ks-password-source file
+        check_record_value_if_present "$record" key-password-source file
+        check_record_value "$record" official-apk-sha256 "$EXPECTED_OFFICIAL_SHA256"
+        check_record_value "$record" signer-cert-sha256 "$EXPECTED_CERT_SHA256"
+        rec_ks_location="$(record_value "$record" keystore-location)"
+        case "$rec_ks_location" in
+          home-config|env|flag) ;;
+          *) note_inconsistent "keystore-location is '${rec_ks_location:-(missing)}' (the legacy in-tree location is not release-grade)" ;;
+        esac
+        ;;
+      *)
+        note_inconsistent "unknown record header '${rec_kind:-(missing)}'"
+        ;;
+    esac
     if [ -n "$RECORD_INCONSISTENCIES" ]; then
       echo "warning: $(basename "$record") claims release-grade: yes but is inconsistent ($RECORD_INCONSISTENCIES); treating it as release-grade: no" >&2
       rec_grade="no (inconsistent record)"
@@ -1740,6 +1967,14 @@ for record in "$RELEASE_RECORD_IN" "$BUILD_RECORD"; do
       pin_check "build record release-grade" \
         "${BUILD_RELEASE_GRADE:-(missing)}" "yes"
     fi
+  elif [ -n "$RELEASE_RECORD_IN" ] && [ "$record" = "$RELEASE_RECORD_IN" ]; then
+    # A previous record handed in explicitly is held to the same
+    # standard: grade no (or missing/inconsistent) is refused
+    # unless --allow-unpinned, exactly like the build record.
+    if [ "$rec_grade" != yes ]; then
+      pin_check "release-record-in release-grade" \
+        "${rec_grade:-(missing)}" "yes"
+    fi
   fi
 done
 if [ -n "$EXPECTED_LIB_SHA256" ] && [ ! -f "$BUILD_RECORD" ] \
@@ -1759,19 +1994,21 @@ fi
 if [ "$CHECK_SOURCE_ONLY" = 1 ]; then
   if [ -n "$PIN_OVERRIDES" ]; then
     echo "source and library-record checks passed for $VERSION (NOT full-pin: pin-overrides: $PIN_OVERRIDES; signing would be release-grade: no; nothing signed)"
+  elif [ "$GRADE_OK" != 1 ]; then
+    echo "source and library-record checks passed for $VERSION (source/record pins at built-in defaults, no --allow-*; but NOT release-grade: a host/tool downgrade already applies, see above; nothing signed)"
   else
-    echo "source and library-record checks passed for $VERSION (full-pin; no --allow-* was used; nothing signed)"
+    echo "source and library-record checks passed for $VERSION (source/record pins at built-in defaults, no --allow-*; release-grade itself is not determined by a check-only run; nothing signed)"
   fi
   echo "not checked by --check-source-only: official APK, tsnet, toolchain, certificate, signing"
   exit 0
 fi
 
 # --- Toolchain binary hashes ------------------------------------------------
-ZIPALIGN_SHA256="$(check_binary_hash zipalign "$BUILD_TOOLS/zipalign" "$EXPECTED_ZIPALIGN_SHA256")"
-AAPT2_SHA256="$(check_binary_hash aapt2 "$BUILD_TOOLS/aapt2" "$EXPECTED_AAPT2_SHA256")"
-APKSIGNER_WRAPPER_SHA256="$(check_binary_hash apksigner "$BUILD_TOOLS/apksigner" "$EXPECTED_APKSIGNER_WRAPPER_SHA256")"
+check_binary_hash zipalign "$BUILD_TOOLS/zipalign" "$EXPECTED_ZIPALIGN_SHA256"; ZIPALIGN_SHA256="$CHECKED_SHA256"
+check_binary_hash aapt2 "$BUILD_TOOLS/aapt2" "$EXPECTED_AAPT2_SHA256"; AAPT2_SHA256="$CHECKED_SHA256"
+check_binary_hash apksigner "$BUILD_TOOLS/apksigner" "$EXPECTED_APKSIGNER_WRAPPER_SHA256"; APKSIGNER_WRAPPER_SHA256="$CHECKED_SHA256"
 if [ -f "$BUILD_TOOLS/lib/apksigner.jar" ]; then
-  APKSIGNER_JAR_SHA256="$(check_binary_hash apksigner.jar "$BUILD_TOOLS/lib/apksigner.jar" "$EXPECTED_APKSIGNER_JAR_SHA256")"
+  check_binary_hash apksigner.jar "$BUILD_TOOLS/lib/apksigner.jar" "$EXPECTED_APKSIGNER_JAR_SHA256"; APKSIGNER_JAR_SHA256="$CHECKED_SHA256"
 elif [ "$ALLOW_TOOLCHAIN_MISMATCH" = 1 ]; then
   APKSIGNER_JAR_SHA256="unrecorded"
   GRADE_OK=0
@@ -1779,7 +2016,7 @@ elif [ "$ALLOW_TOOLCHAIN_MISMATCH" = 1 ]; then
 else
   fail "$BUILD_TOOLS/lib/apksigner.jar not found; cannot assert the apksigner jar hash (wrong build-tools layout?)"
 fi
-READELF_SHA256="$(check_binary_hash llvm-readelf "$READELF" "$EXPECTED_READELF_SHA256")"
+check_binary_hash llvm-readelf "$READELF" "$EXPECTED_READELF_SHA256"; READELF_SHA256="$CHECKED_SHA256"
 # Java/zip/unzip: version-asserted where a pin exists (JDK 21),
 # hashes recorded and grade-checked against the observations
 # (python3/git were resolved, hashed and grade-checked before
@@ -1846,6 +2083,11 @@ echo "ELF: ELF64 LE AArch64 DYN, LOAD alignments: $(printf '%s' "$load_aligns" |
 # GNU_RELRO segment: with BIND_NOW this is full RELRO.
 "$READELF" -lW "$LIB" | awk '$1=="GNU_RELRO" {found=1} END {exit !found}' \
   || fail "libconcord.so has no GNU_RELRO segment"
+# GNU_STACK must exist and be non-executable (official: RW).
+"$READELF" -lW "$LIB" | awk '
+  $1 == "GNU_STACK" { found = 1; if ($(NF - 1) ~ /E/) exec = 1 }
+  END { exit !(found && !exec) }' \
+  || fail "libconcord.so GNU_STACK is missing or executable"
 dynamic="$("$READELF" -d "$LIB")"
 official_dynamic="$("$READELF" -d "$WORK/official-libconcord.so")"
 # Parse dynamic tags, not substrings: a library name or path
@@ -1869,16 +2111,20 @@ soname="$(dynamic_tag_values "$dynamic" SONAME)"
 official_soname="$(dynamic_tag_values "$official_dynamic" SONAME)"
 [ "$soname" = "$official_soname" ] \
   || fail "libconcord.so SONAME is '${soname:-(none)}', official is '${official_soname:-(none)}'"
-echo "ELF: GNU_RELRO present, BIND_NOW, no TEXTREL/RUNPATH/RPATH, SONAME '${soname:-(none)}' matches official"
+echo "ELF: GNU_RELRO present, GNU_STACK non-executable, BIND_NOW, no TEXTREL/RUNPATH/RPATH, SONAME '${soname:-(none)}' matches official"
 
 # --- ABI check --------------------------------------------------------------
 exports_of() {
   # Every defined dynamic symbol type, not just FUNC: an OBJECT
-  # or IFUNC export is part of the ABI surface too. Symbol names
-  # may carry a version suffix (name@@VER); strip it so the sets
-  # compare by name.
+  # or IFUNC export is part of the ABI surface too. Only symbols
+  # other code can actually bind to count as exports: Bind must
+  # be GLOBAL or WEAK (a LOCAL defined symbol is not an export)
+  # and Vis must not be HIDDEN. The official library's defined
+  # exports are 9 FUNC GLOBAL DEFAULT, so this loses nothing.
+  # Symbol names may carry a version suffix (name@@VER); strip
+  # it so the sets compare by name.
   "$READELF" --dyn-symbols -W "$1" \
-    | awk '$7!="UND" && $8!="" && ($4=="FUNC" || $4=="OBJECT" || $4=="IFUNC" || $4=="GNU_IFUNC" || $4=="COMMON" || $4=="TLS") {sub(/@.*/, "", $8); print $4, $8}' \
+    | awk '$7!="UND" && $8!="" && ($5=="GLOBAL" || $5=="WEAK") && $6!="HIDDEN" && ($4=="FUNC" || $4=="OBJECT" || $4=="IFUNC" || $4=="GNU_IFUNC" || $4=="COMMON" || $4=="TLS") {sub(/@.*/, "", $8); print $4, $8}' \
     | LC_ALL=C sort -u
 }
 exports_of "$LIB" > "$WORK/ours.exports"
@@ -2051,6 +2297,7 @@ RELEASE_GRADE=yes
 [ "$EXPECTED_CERT_SHA256" = "$PUBLISHED_CERT_SHA256" ] || RELEASE_GRADE=no
 [ "$FORCE" = 1 ] && RELEASE_GRADE=no
 [ "$PASSWORD_SOURCE" = file ] || RELEASE_GRADE=no
+[ "$KEYSTORE_LOCATION" = in-tree-legacy ] && RELEASE_GRADE=no
 APK_TMP="$(mktemp "$(dirname "$OUT")/.publish-apk.XXXXXXXX")"
 cp "$WORK/signed.apk" "$APK_TMP"
 chmod 644 "$APK_TMP"
@@ -2086,6 +2333,8 @@ RELEASE_RECORD_TMP="$(mktemp "$(dirname "$RELEASE_RECORD")/.release-record.XXXXX
   echo "git-sha256: $GIT_SHA256"
   echo "keystore-location: $KEYSTORE_LOCATION"
   echo "password-source: $PASSWORD_SOURCE"
+  echo "ks-password-source: $KS_PASSWORD_SOURCE"
+  echo "key-password-source: $KEY_PASSWORD_SOURCE"
   if [ "$FORCE" = 1 ]; then echo "force: yes"; else echo "force: no"; fi
   echo "expected-cert-sha256: $EXPECTED_CERT_SHA256"
   echo "build-release-grade: $BUILD_RELEASE_GRADE"

@@ -1,29 +1,45 @@
 # Nowhere 整合进 FlClash（Concord）— 报告
 
-## 当前状态（2026-12-24，nowhere11）
+## 当前状态（2026-12-24，nowhere12）
 
 基线 FlClash 0.9.7 / Concord `75f4014f32e149732979cf167485820199263400` /
-Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere11-arm64.apk**
-（50,033,556 字节，SHA256
-`c12ad00aca6b4fb3e4efa9c64528ba05e0e764f2724fc720899ca70fd3ecb182`，
-libconcord.so 36,025,048 字节 SHA256
-`43e7fe19be8fd367ef41e4f6f19ba7782ba194cc76f305761ac09c6c71f21799`，
-release-grade: yes），同 keystore 签名可覆盖安装 nowhere10，签名证书
+Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere12-arm64.apk**
+（50,049,940 字节，SHA256
+`92ff88388f993f9dde0670438656890c1db254a1e84c994e5a15b834f0e8d271`，
+libconcord.so 36,053,144 字节 SHA256
+`953386567b7f4c4a980129f2e95445967d6c5ceb7018c1fd3d042775310a52e5`，
+补丁 nowhere-concord-097.patch 1,160,529 字节 SHA256
+`773b87f6bbbc443df8c3736e10e77933ab79e1b8f206c10a79e6b1c53fd6dca4`，
+build 脚本 SHA256
+`a69cd1329c1d9f1f2920f744a5c2efe9b93b123f405959f98843ecdbcfbe1bda`，
+swap 脚本 SHA256
+`32cb515ab7cf1a7e00a6ccde5079ce3db12f8f4e09a7f68e3d64c7701889cb4d`，
+本地 ci.yml（571 行，未随 snapshot 推送）SHA256
+`a0fe855948435625615f708ba82a4443f3ec394ab0d3289f8fa593711dab38b1`，
+release-grade: yes，keystore 在 ~/.config/flclash-nowhere/
+新路径），同 keystore 签名可覆盖安装 nowhere11，签名证书
 SHA256 指纹
 `d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`，
-701 条目逐条 SHA256 仅 `lib/arm64-v8a/libconcord.so` 与官方不同。
-nowhere11 是第三轮从严复审（nowhere10）成立项的五切片修复
-（A masked/pool、B QUIC 会话泄漏等、C ajson/SSRF/H5、D 打包/CI、
-E TLS Record 转换），逐项销账见文末「第三轮复审修复（nowhere11）」。
-仍如实披露的限制：convert 警告 Dart 不读、编辑器无 nowhere 表单、
-签名密钥单份无备份（需离线备份）、QUIC+dialer-proxy 域名 server
-fail-closed、crates/quic socket 层 GRO 坏 segment 项未动、25-performance
-切片未上传（本版无新 bench 数字，性能口径见文末章节）。QUIC 窗口
-16/128MiB、ACK 每 10 包、关 explicit pacing、DATAGRAM 4MiB、
-keepalive 15s 冻结不变，待真机受控 A/B 中位数裁决。QUIC 数据面
-VM 禁 UDP 无法本地互通，靠真机验证；TCP 载体五组合 loopback
-各 5/5（含池命中）。以下为按时间顺序的历史记录，顶部状态与文末
-章节为准。
+701 条目逐条 SHA256 仅 `lib/arm64-v8a/libconcord.so` 与官方不同，
+apksigner v2+v3、zipalign 通过。nowhere12 是第六轮审计
+成立项的三批次修复（A nowhere/tls、B config/api 等 12 项、
+C 脚本/CI/文档）加整合补项，逐项销账见文末
+「第六轮审计修复与性能优化（nowhere12，2026-12-24）」；
+nowhere11 的补记章节见文末
+「第三轮复审修复（nowhere11，2026-12-24）」。
+行为变化：重复键 first-wins、controller 空 secret 与
+inbound 空 users fail-closed、legacy keystore 路径降级。
+仍如实披露的限制：convert 警告 Dart 不读、编辑器无
+nowhere 表单、签名密钥单份无备份（需离线备份）、
+QUIC+dialer-proxy 域名 server fail-closed、crates/quic
+socket 层 GRO 坏 segment 项未动、CI 新 floor 为估算待
+绿跑校准、workflows 未随 snapshot 同步。QUIC 窗口
+16/128MiB、ACK 每 10 包、关 explicit pacing、DATAGRAM
+4MiB、keepalive 15s 冻结不变，待真机受控 A/B 中位数
+裁决。QUIC 数据面 VM 禁 UDP 无法本地互通，靠真机验证；
+TCP 载体五组合 loopback 各 5/5（含池命中）。本版不打
+tag、不上传 Release。以下为按时间顺序的历史记录，顶部
+状态与文末章节为准。
 
 ## 一句话结论
 
@@ -1153,3 +1169,165 @@ nowhere10`。
 Speedtest 同服务器 TCP/UDP 交替各 3 次中位数对比 nowhere9；
 ajson 订阅刷新看用量节点与节点丢失情况（H5 链接丢字段
 未修，http/https 无端口节点与扩展字段静默丢弃需人工核对）。
+
+## 第三轮复审修复（nowhere11，2026-12-24）
+
+对象：第三轮从严复审（nowhere10）成立项，五切片修复。
+补记说明：本章在 nowhere11 发布时同样缺失——报告顶部声称
+「逐项销账见文末『第三轮复审修复（nowhere11）』」，文末实际
+仍是 nowhere10 章节；第六轮审计将其列为问题，CI 现有
+「REPORT claimed chapters exist」门禁（顶部声称的章节名
+必须真实存在为标题）防再漂移。本章据 nowhere11 的
+release record、顶部状态块与五轮审计记录补记，没有的
+数字不事后编造。
+
+五切片销账：A masked/pool（MaskedStream 与 TCP 预连接池
+的复审项）；B QUIC 会话泄漏等（未缓存会话在最后 FlowHold
+释放后 watcher 持 Weak 永不 close、keepalive 无限续命的
+高优先级回归修复，探活周期不再周期泄漏连接+任务）；
+C ajson/SSRF/H5（carried-group probe URL 与下游 WHATWG
+解析的差分封堵、share-link 适配补齐、provider usage
+事务顺序）；D 打包/CI（源码身份内容精确校验、record
+自洽、CI 全量 lib 门禁）；E TLS Record 转换（READY 前
+转 Record 引擎，split 两方向各持记录、无共锁）。
+
+五轮销账口径：nowhere7–nowhere11 五轮审计每轮「全部
+修复、重点提升性能」，窗口/ACK/DATAGRAM buffer/
+keepalive 全程冻结待真机受控 A/B；每版同 keystore
+覆盖安装、脱敏源码同步 GitHub、APK 上 Release。
+nowhere11 之后 CI 在 main 全绿（含全量 lib 门禁）；
+其中一步失败是补丁回归（第五轮 30s url-test interval
+下限打破上游 engine lifecycle 测试的 interval:1），
+仅改测试（smart 类型、下限保留），nowhere11 APK/tag/
+Release 不受影响。
+
+性能口径：TLS Record 转换 loopback release bench
+1.07–1.09x；其余沿用 nowhere10 章的 duplex 口径数字
+（共享 CPU、双拷贝、非真机），本版无新 bench 数字时
+不声称新提升。QUIC 窗口 16/128MiB、ACK 每 10 包、关
+explicit pacing、DATAGRAM 4MiB、keepalive 15s 冻结
+不变。
+
+tag 与 main 身份：nowhere11 源码提交 `c9d99c3`，tag
+`50369c8`，其后 main 有 CI 修复提交（index.sparse=false
+allowlist、注释提交，run #28 在 `90490ad` 全绿）；
+补丁/README/REPORT 与 tag 的差异只在脚本/CI 层，APK
+的 lib 源码身份以补丁哈希为准（见顶部状态块与
+release record），不以 tag 树冒充构建输入。
+
+新包（当时）：FlClash-0.9.7-nowhere11-arm64.apk，
+50,033,556 字节，SHA256
+`c12ad00aca6b4fb3e4efa9c64528ba05e0e764f2724fc720899ca70fd3ecb182`，
+libconcord.so 36,025,048 字节 SHA256
+`43e7fe19be8fd367ef41e4f6f19ba7782ba194cc76f305761ac09c6c71f21799`，
+release-grade: yes，同 keystore 签名可覆盖安装
+nowhere10，701 条目逐条 SHA256 仅
+`lib/arm64-v8a/libconcord.so` 与官方不同。仍如实披露：
+convert 警告 Dart 不读、编辑器无 nowhere 表单、签名
+密钥单份无备份、QUIC+dialer-proxy 域名 server
+fail-closed、crates/quic socket 层 GRO 坏 segment 项
+未动。QUIC 数据面 VM 禁 UDP 无法本地互通，靠真机
+验证；TCP 载体五组合 loopback 各 5/5（含池命中）。
+
+## 第六轮审计修复与性能优化（nowhere12，2026-12-24）
+
+对象：第六轮审计（11 份报告，覆盖 nowhere11 及
+FlClash/Concord/Nowhere/anywhere-rs/prism_ui/vendor）
+成立项，三批次实施 + 整合验证。原则不变：补丁/脚本/
+CI/README 能修的修；纯上游 app/prism/vendor 问题只
+在本文档以证据为界记录，不声称已修（C 档，见下）。
+
+批次 A（nowhere/tls）：masked reserve/cap+80、pool
+generation、cancelled_wait、seal opened exact、
+mark_cached 返回 bool 并重试、expire 用 >=、poll_flush、
+split stats 分桶计数（SplitStats crate 根 re-export）、
+refill guard、DatagramAes 借用、close 释放 hold、
+UNCACHED_DIAL_LIMIT=4 并发上限（tunables 已登记）。
+masked core-16x16k inner_calls 1408→896。
+
+批次 B（config/api 等 12 项）：DNS 私网拦截、notes API、
+H4/H6、convert 上限、重复键 first-wins、jq env、
+inbound/controller fail-closed、shadowquic/hy2/rules/
+vmess 边界、fuzz seeds（share_link 与 tls_record_read
+两组新种子随补丁发布）、lifecycle 双组测试。
+
+批次 C（脚本/CI/文档）：grade 子 shell 修复、record
+自洽校验、M5/M4/M6、README dialer fail-closed 说明、
+CI floor 上调 + adversarial 扩例 + REPORT 章节门禁
+（本地 ci.yml 571 行；workflows 无法经 snapshot 通道
+推送，diff 概要见交付报告，待有 workflow 权限时同步）。
+
+整合补项：SplitStats crate 根 re-export；
+UNCACHED_DIAL_LIMIT 及批次 B 新增常量
+（MAX_QUERY_NOTES/MAX_LINK_NOTES/hy2 realm MAX_BODY/
+shadowquic MAX_PENDING_PACKETS/MAX_PENDING_BYTES/
+rules BACKTRACK_LIMIT）tunables 登记；xtask ratchet
+超限拆分不放行——encode.rs 拆 protocols 子模块、
+masked.rs 拆 halves、quic.rs 拆 helpers、
+decode_socks_http 提取 apply_tls_fields、
+validate_extra 提取 validate_xmux，ratchets.txt
+未抬限。
+
+行为变化（用户可见）：① 重复键 first-wins：ajson/链接
+里同一键重复出现时以第一个为准（此前后者覆盖），
+与上游读取顺序对齐；② controller 空 secret
+fail-closed：secret 为空时拒绝启动 controller 而非
+无鉴权开放；③ inbound 空 users fail-closed：入站
+用户列表为空时拒绝该入站而非放行任意用户；④ legacy
+keystore 降级：keystore 仍在旧 in-tree 路径
+（packaging/）时构建只记 release-grade: no 并警告，
+正式包须把 keystore 放到 ~/.config/flclash-nowhere/
+（600 权限）。本版即按新路径打包。
+
+上游/C 档记录（不声称已修）：FlClash Dart 层不读
+convert warnings/subscriptionInfo（host UI warnings
+展示需 app 层改动，换核修不了）；编辑器无 nowhere
+表单（不消费 proxy-keys）；prism_ui 与 vendor 的
+纯上游问题以审计证据记录，未在本补丁改动；Concord
+main（v0.1.1+3）与 Nowhere main 重构均未进正式
+release，不追 main；crates/quic socket 层 GRO 坏
+segment 项仍未动。DNS 私网拦截已在本版补上，但
+解析器层面的残余（单标签名、解析后地址复核时机）
+仍以真机与后续审计为准，不声称全封。
+
+bench（release profile，duplex 双拷贝、共享 CPU、
+每轮进程内 3 reps 中位数、5 轮再取中位数；绝对值
+随负载漂移，只作相对口径）：core-1x16k 6444、
+core-16x16k 7480、core-16x16k-chacha 6692、
+core-64x1k 4315、core-100b 448、full-16x16k 1092、
+full-16x16k-chacha 932、core-16x16k-bp8k 2493
+MiB/s；core-16x16k inner_calls 896（批次 A 前
+1408，-36%），slices 17386。窗口/ACK/buffer/
+keepalive 冻结不变，待真机受控 A/B 中位数裁决，
+不以本机数字声称真机提升。
+
+验证：cargo fmt --all --check 干净；clippy 11 crate
+（CI 清单 api/common/config/controller/engine/group/
+proto/proxy/quic/tls/xtask，另加 inbound/mitm/rules）
+--all-targets -D warnings 干净；测试 config 533、
+group 355、tls 338、common 132、controller 24、
+proto 10、proxy nowhere 115、capabilities 2、golden 3、
+api 74、mitm 535、rules 188、xtask 194 全过；
+TCP loopback 五组合（morph 关/core+aes/full+aes/
+core+chacha/full+chacha）各 5/5。环境性失败如实
+记录：api 1、engine 37、inbound 15、quic 3 均为
+VM 禁 UDP（PermissionDenied/超时）或 root 绕过文件
+权限断言，非本补丁回归，CI（非 root、有 UDP）口径
+不同；config adversarial 计时测试在高负载下曾
+4.048s 略超 4s 界，复跑全过。补丁对基线 75f4014
+apply --check 干净且应用后与工作树逐文件一致；
+build 脚本 --check-source-only 通过（171 补丁路径
+精确）。
+
+新包：见顶部状态块（APK/lib/补丁/脚本/ci 哈希）。
+同 keystore 签名可覆盖安装 nowhere11；本版不打
+tag、不上传 Release（源码同步 main）。
+
+真机复测：覆盖安装 nowhere12；UDP 节点下载中切
+WiFi↔5G、静置 5 分钟以上再用、自动组探活后看连接
+数与待机唤醒（QUIC 会话泄漏与 cancelled_wait 回归
+重点）；Speedtest 同服务器 TCP/UDP 交替各 3 次中
+位数对比 nowhere11；ajson 订阅刷新看用量节点、节点
+丢失与重复键 first-wins 是否改变既有节点；controller
+空 secret 与 inbound 空 users 的配置若在用会被拒绝，
+先补齐再升级。

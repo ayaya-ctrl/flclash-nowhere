@@ -68,7 +68,11 @@
 # experiments, never releases. --check-source-only runs just the
 # source checks and exits (no NDK or build needed); combining it
 # with any --allow-* is an error, so a green check-only run can
-# never be an allowed mismatch in disguise.
+# never be an allowed mismatch in disguise. "Full-pin" in a
+# check-only report is only about the source pins; release-grade
+# itself is determined by a real build/signing run. The Concord
+# tree must be a full clone: partial/sparse clones are rejected
+# (their config keys are outside the allowlist).
 #
 # Toolchain binary hashes: clang/ld.lld/llvm-ar/llvm-ranlib, the
 # aarch64-linux-android24-clang{,++} wrappers, libc++_static.a,
@@ -81,7 +85,10 @@
 # zip's official SHA-1 is in README). These are recorded
 # observations, not vendor-published per-binary hashes -- no such
 # list exists for the NDK or rustup components -- so they detect a
-# changed toolchain, they do not prove a pristine one. Override
+# changed toolchain, they do not prove a pristine one. Release-
+# grade also presumes a trusted PATH: host tools are hashed after
+# PATH resolution, so a hostile PATH entry is detected only where
+# a recorded observation exists to differ from. Override
 # with the matching EXPECTED_*_SHA256 ("none" skips that binary;
 # either way the override is a pin-override, release-grade: no).
 # Host tools (cmake/ninja/python3/git) are hashed before the
@@ -164,6 +171,15 @@ unset KEYSTORE_PASSWORD KEY_PASSWORD KEYSTORE_PASSWORD_FILE KEY_PASSWORD_FILE
 #     core.alternateRefsCommand, core.autocrlf/eol, credential
 #     helpers, aliases, maintenance/trace2, ... -- fails, so a
 #     future git config key cannot slip past a stale denylist.
+#     Partial-clone keys (extensions.partialclone,
+#     remote.*.promisor/partialclonefilter) are not allowlisted
+#     either: a partial or sparse clone is not a supported input,
+#     the Concord tree must be a full clone. A remote url using a
+#     transport helper (any scheme::address, e.g. ext:: or fd::,
+#     which makes git run git-remote-<scheme>) is rejected, and a
+#     config section header must end the line (trailing comment
+#     aside) -- trailing junk makes the line unparseable, hence
+#     rejected, instead of being silently ignored.
 #     Boolean values are parsed with git semantics (bare key =
 #     true, empty = false, any non-zero integer = true, comments
 #     and quoting honoured), so sparseCheckout=2 or "true" fails.
@@ -260,13 +276,19 @@ require_single_line() { # description value: records are line-based
   esac
 }
 # Print "name=value" for each named variable that is set, joined by
-# "; ". Values are single-line checked; callers must only pass
-# non-secret pin/parameter variables, never passwords.
+# "; ". Values are single-line checked and must not contain ';'
+# (the entry separator: a ';' inside a value would let one
+# variable forge further env-overrides entries in the record);
+# callers must only pass non-secret pin/parameter variables, never
+# passwords.
 env_overrides_record() {
   local name out=""
   for name in "$@"; do
     if [ -n "${!name+x}" ]; then
       require_single_line "environment variable $name" "${!name}"
+      case "${!name}" in
+        *';'*) fail "environment variable $name must not contain ';' (the env-overrides record separator)" ;;
+      esac
       out="${out:+$out; }$name=${!name}"
     fi
   done
@@ -289,6 +311,12 @@ fsync_path() {
 # overwritten). The staged file is consumed either way.
 publish_staged() { # tmp dst force
   local dir
+  if [ -d "$2" ]; then
+    # Renaming onto a directory would move the staged file inside
+    # it instead of publishing it as dst; refuse even with force.
+    rm -f "$1"
+    return 1
+  fi
   dir="$(dirname "$2")"
   if [ "$3" = 1 ]; then
     mv -f "$1" "$2"
@@ -314,8 +342,14 @@ atomic_copy() { # src dst
 }
 # Duplicated "key:" lines in a record file (records are
 # first-line-wins when read, so any duplicate key is ambiguous).
+# One record grammar everywhere: a key line is ^[^:[:space:]]+:
+# (no space required after the colon; keys such as
+# libc++-static-sha256 count), and record_value in
+# swap-and-sign.sh matches the same "key:" prefix as a fixed
+# string, so the duplicate check and the reader can never
+# disagree about what a key line is.
 record_duplicate_keys() { # file
-  awk '/^[A-Za-z0-9._-]+: / { sub(/:.*/, ""); print }' "$1" \
+  awk '/^[^:[:space:]]+:/ { sub(/:.*/, ""); print }' "$1" \
     | LC_ALL=C sort | uniq -d
 }
 
@@ -471,8 +505,8 @@ def parse_config(path):
         if not line or line[0] in "#;":
             continue
         if line.startswith("["):
-            m = re.match(r'\[([A-Za-z0-9.-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?\]',
-                         line)
+            m = re.match(r'\[([A-Za-z0-9.-]+)(?:[ \t]+"((?:[^"\\]|\\.)*)")?\]'
+                         r'[ \t]*([#;].*)?$', line)
             if not m:
                 entries.append(("<unparseable>", line))
                 continue
@@ -545,9 +579,11 @@ def config_key_allowed(key, value):
         # a plain clone; the name itself may contain dots.
         if re.fullmatch(r"remote\..+\.(url|fetch)", key):
             rule = "any"
-            if key.endswith(".url") and value and \
-                    value.strip().lower().startswith("ext::"):
-                return False  # ext:: transport runs a command
+            if key.endswith(".url") and value and re.match(
+                    r"[A-Za-z][A-Za-z0-9+.-]*::", value.strip()):
+                # scheme::address is git's transport-helper syntax
+                # (ext::, fd::, ...): git runs git-remote-<scheme>.
+                return False
         elif re.fullmatch(r"branch\..+\.(remote|merge)", key):
             rule = "any"
         elif key.startswith("core.untrackedcache."):
@@ -988,7 +1024,9 @@ differing from its built-in default forces release-grade: no. The
 record is unsigned plain text, so it distinguishes a full-pin build
 from an allowed one only for a reader who trusts the record itself.
 --check-source-only with a pin override still runs, but reports
-itself as NOT full-pin instead of claiming a full-pin pass.
+itself as NOT full-pin. "Full-pin" here is only about the source
+pins: a check-only run does not determine release-grade (the
+toolchain/host checks do not run), and its output says so.
 EOF
 }
 
@@ -1033,21 +1071,39 @@ source_mismatch() {
   fi
 }
 GRADE_OK=1
-check_binary_hash() { # name path expected
-  local actual
-  actual="$(sha256_of "$2")"
-  echo "toolchain binary: $1 sha256 $actual" >&2
+# Host tag is decided once, in the parent shell, before any
+# check-only exit: hash pins are linux-x86_64 values, so any other
+# host is never release-grade. Deciding it here (not inside a
+# command substitution, where GRADE_OK=0 would be lost with the
+# subshell) is what makes the downgrade stick.
+case "$(uname -s)-$(uname -m)" in
+  Linux-x86_64)  HOST_TAG="linux-x86_64" ;;
+  Darwin-x86_64) HOST_TAG="darwin-x86_64" ;;
+  Darwin-arm64)  HOST_TAG="darwin-arm64" ;;
+  *)             HOST_TAG="unsupported" ;;
+esac
+if [ "$HOST_TAG" != linux-x86_64 ]; then
+  GRADE_OK=0
+  echo "note: host $(uname -s)-$(uname -m) is not linux-x86_64; toolchain hash pins are linux-x86_64 values, so this run is not release-grade" >&2
+fi
+# Result is returned in the global CHECKED_SHA256, never on
+# stdout: callers must not use $(check_binary_hash ...), because
+# the command substitution would run the GRADE_OK=0 downgrades
+# above in a subshell and silently lose them.
+CHECKED_SHA256=""
+check_binary_hash() { # name path expected -> CHECKED_SHA256
+  CHECKED_SHA256="$(sha256_of "$2")"
+  echo "toolchain binary: $1 sha256 $CHECKED_SHA256" >&2
   if [ "$3" = none ]; then
     echo "warning: $1 hash check skipped (expected=none); not release-grade" >&2
     GRADE_OK=0
-  elif [ "$(uname -s)-$(uname -m)" != Linux-x86_64 ]; then
+  elif [ "$HOST_TAG" != linux-x86_64 ]; then
     echo "note: $1 hash recorded only; pinned values are linux-x86_64" >&2
     GRADE_OK=0
-  elif [ "$actual" != "$3" ]; then
+  elif [ "$CHECKED_SHA256" != "$3" ]; then
     GRADE_OK=0
-    mismatch "$1 binary SHA-256 is $actual, expected $3 (toolchain changed? see header)"
+    mismatch "$1 binary SHA-256 is $CHECKED_SHA256, expected $3 (toolchain changed? see header)"
   fi
-  printf '%s' "$actual"
 }
 # Host tools: hashed and recorded; a hash differing from the
 # recorded observation (or a tool present where none was
@@ -1071,12 +1127,15 @@ esac
 case "$JOBS" in
   *[!0-9]*|'') fail "--jobs must be a positive integer: '$JOBS'" ;;
 esac
+[ "${#JOBS}" -le 3 ] || fail "--jobs out of range: $JOBS"
 if [ "$JOBS" -lt 1 ] || [ "$JOBS" -gt 256 ]; then
   fail "--jobs out of range: $JOBS"
 fi
 case "$SOURCE_DATE_EPOCH" in
   *[!0-9]*|'') fail "SOURCE_DATE_EPOCH must be a non-negative integer: '$SOURCE_DATE_EPOCH'" ;;
 esac
+[ "${#SOURCE_DATE_EPOCH}" -le 10 ] \
+  || fail "SOURCE_DATE_EPOCH out of zip timestamp range (315532800..4354819198): '$SOURCE_DATE_EPOCH'"
 # Zip timestamps span 1980-01-01..2107-12-31; outside that the
 # swapped entry's timestamp would clamp or wrap silently.
 if [ "$SOURCE_DATE_EPOCH" -lt 315532800 ] || [ "$SOURCE_DATE_EPOCH" -gt 4354819198 ]; then
@@ -1252,8 +1311,10 @@ fi
 if [ "$CHECK_SOURCE_ONLY" = 1 ]; then
   if [ -n "$PIN_OVERRIDES" ]; then
     echo "source checks passed for $VERSION (NOT full-pin: pin-overrides: $PIN_OVERRIDES; a build would be release-grade: no)"
+  elif [ "$GRADE_OK" != 1 ]; then
+    echo "source checks passed for $VERSION (source pins at built-in defaults, no --allow-*; but NOT release-grade: a host/tool downgrade already applies, see above)"
   else
-    echo "source checks passed for $VERSION (full-pin; no --allow-* was used)"
+    echo "source checks passed for $VERSION (source pins at built-in defaults, no --allow-*; release-grade itself is not determined by a check-only run)"
   fi
   echo "not checked by --check-source-only: NDK/Rust toolchain, cargo-home config, the build itself"
   exit 0
@@ -1273,12 +1334,8 @@ else
   mismatch "no source.properties in NDK at $NDK; cannot verify r28c pin"
 fi
 
-case "$(uname -s)-$(uname -m)" in
-  Linux-x86_64)  HOST_TAG="linux-x86_64" ;;
-  Darwin-x86_64) HOST_TAG="darwin-x86_64" ;;
-  Darwin-arm64)  HOST_TAG="darwin-arm64" ;;
-  *) fail "unsupported build host: $(uname -s)-$(uname -m)" ;;
-esac
+[ "$HOST_TAG" != unsupported ] \
+  || fail "unsupported build host: $(uname -s)-$(uname -m)"
 NDKBIN="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/bin"
 [ -x "$NDKBIN/aarch64-linux-android24-clang" ] \
   || fail "NDK clang for $HOST_TAG not found under $NDKBIN"
@@ -1293,28 +1350,31 @@ actual_rust="$(cd "$CONCORD_DIR" && rustc --version | awk '{print $2}')"
 [ "$actual_rust" = "$pinned_rust" ] \
   || mismatch "rustc inside Concord tree is $actual_rust, rust-toolchain.toml pins $pinned_rust"
 echo "toolchain: NDK ${ndk_release:-?} (${ndk_revision:-?}), rustc $actual_rust (pin $pinned_rust), version $VERSION"
-CLANG_SHA256="$(check_binary_hash clang "$NDKBIN/clang" "$EXPECTED_CLANG_SHA256")"
-LLD_SHA256="$(check_binary_hash ld.lld "$NDKBIN/ld.lld" "$EXPECTED_LLD_SHA256")"
-LLVM_AR_SHA256="$(check_binary_hash llvm-ar "$NDKBIN/llvm-ar" "$EXPECTED_LLVM_AR_SHA256")"
-LLVM_RANLIB_SHA256="$(check_binary_hash llvm-ranlib "$NDKBIN/llvm-ranlib" "$EXPECTED_LLVM_RANLIB_SHA256")"
-CLANG_WRAPPER_SHA256="$(check_binary_hash aarch64-linux-android24-clang "$NDKBIN/aarch64-linux-android24-clang" "$EXPECTED_CLANG_WRAPPER_SHA256")"
-CLANGXX_WRAPPER_SHA256="$(check_binary_hash aarch64-linux-android24-clang++ "$NDKBIN/aarch64-linux-android24-clang++" "$EXPECTED_CLANGXX_WRAPPER_SHA256")"
+check_binary_hash clang "$NDKBIN/clang" "$EXPECTED_CLANG_SHA256"; CLANG_SHA256="$CHECKED_SHA256"
+check_binary_hash ld.lld "$NDKBIN/ld.lld" "$EXPECTED_LLD_SHA256"; LLD_SHA256="$CHECKED_SHA256"
+check_binary_hash llvm-ar "$NDKBIN/llvm-ar" "$EXPECTED_LLVM_AR_SHA256"; LLVM_AR_SHA256="$CHECKED_SHA256"
+check_binary_hash llvm-ranlib "$NDKBIN/llvm-ranlib" "$EXPECTED_LLVM_RANLIB_SHA256"; LLVM_RANLIB_SHA256="$CHECKED_SHA256"
+check_binary_hash aarch64-linux-android24-clang "$NDKBIN/aarch64-linux-android24-clang" "$EXPECTED_CLANG_WRAPPER_SHA256"; CLANG_WRAPPER_SHA256="$CHECKED_SHA256"
+check_binary_hash aarch64-linux-android24-clang++ "$NDKBIN/aarch64-linux-android24-clang++" "$EXPECTED_CLANGXX_WRAPPER_SHA256"; CLANGXX_WRAPPER_SHA256="$CHECKED_SHA256"
 NDK_SYSROOT_LIB="$NDK/toolchains/llvm/prebuilt/$HOST_TAG/sysroot/usr/lib/aarch64-linux-android"
-LIBCXX_STATIC_SHA256="$(check_binary_hash libc++_static.a "$NDK_SYSROOT_LIB/libc++_static.a" "$EXPECTED_LIBCXX_STATIC_SHA256")"
-LIBCXXABI_SHA256="$(check_binary_hash libc++abi.a "$NDK_SYSROOT_LIB/libc++abi.a" "$EXPECTED_LIBCXXABI_SHA256")"
+check_binary_hash libc++_static.a "$NDK_SYSROOT_LIB/libc++_static.a" "$EXPECTED_LIBCXX_STATIC_SHA256"; LIBCXX_STATIC_SHA256="$CHECKED_SHA256"
+check_binary_hash libc++abi.a "$NDK_SYSROOT_LIB/libc++abi.a" "$EXPECTED_LIBCXXABI_SHA256"; LIBCXXABI_SHA256="$CHECKED_SHA256"
 compiler_rt=""
 for candidate in "$NDK"/toolchains/llvm/prebuilt/"$HOST_TAG"/lib/clang/*/lib/linux/libclang_rt.builtins-aarch64-android.a; do
   [ -f "$candidate" ] && compiler_rt="$candidate" && break
 done
-[ -n "$compiler_rt" ] || mismatch "compiler-rt builtins archive not found under $NDK"
+if [ -z "$compiler_rt" ]; then
+  GRADE_OK=0
+  mismatch "compiler-rt builtins archive not found under $NDK"
+fi
 COMPILER_RT_SHA256="none"
 if [ -n "$compiler_rt" ]; then
-  COMPILER_RT_SHA256="$(check_binary_hash libclang_rt.builtins-aarch64-android.a "$compiler_rt" "$EXPECTED_COMPILER_RT_SHA256")"
+  check_binary_hash libclang_rt.builtins-aarch64-android.a "$compiler_rt" "$EXPECTED_COMPILER_RT_SHA256"; COMPILER_RT_SHA256="$CHECKED_SHA256"
 fi
 rustc_bin="$(cd "$CONCORD_DIR" && rustup which rustc 2>/dev/null)" || rustc_bin="$(tool_path rustc)"
 cargo_bin="$(cd "$CONCORD_DIR" && rustup which cargo 2>/dev/null)" || cargo_bin="$(tool_path cargo)"
-RUSTC_SHA256="$(check_binary_hash rustc "$rustc_bin" "$EXPECTED_RUSTC_SHA256")"
-CARGO_SHA256="$(check_binary_hash cargo "$cargo_bin" "$EXPECTED_CARGO_SHA256")"
+check_binary_hash rustc "$rustc_bin" "$EXPECTED_RUSTC_SHA256"; RUSTC_SHA256="$CHECKED_SHA256"
+check_binary_hash cargo "$cargo_bin" "$EXPECTED_CARGO_SHA256"; CARGO_SHA256="$CHECKED_SHA256"
 rust_sysroot="$(cd "$CONCORD_DIR" && rustc --print sysroot)"
 libstd_count=0
 libstd_path=""
@@ -1326,7 +1386,7 @@ for candidate in "$rust_sysroot"/lib/rustlib/aarch64-linux-android/lib/libstd-*.
 done
 LIBSTD_SHA256="none"
 if [ "$libstd_count" = 1 ]; then
-  LIBSTD_SHA256="$(check_binary_hash libstd.rlib "$libstd_path" "$EXPECTED_LIBSTD_SHA256")"
+  check_binary_hash libstd.rlib "$libstd_path" "$EXPECTED_LIBSTD_SHA256"; LIBSTD_SHA256="$CHECKED_SHA256"
 else
   GRADE_OK=0
   mismatch "expected exactly one aarch64-linux-android libstd rlib under $rust_sysroot, found $libstd_count"

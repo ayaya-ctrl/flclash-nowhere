@@ -1,5 +1,12 @@
 # Nowhere（NW3）协议笔记 — 面向 FlClash / Concord 客户端 outbound 整合
 
+> **历史快照（2026-12-21，整合实施前）**：本文基于当时克隆的
+> Nowhere v3.6.2 上游源码（commit 见下）做只读分析，文中的
+> 「未验证」项多数已在实现、loopback 与真机测试中销账，个别
+> 表述可能已被后续版本/审计修正。当前状态与限制以仓库根目录
+> 的 README.md 与 REPORT.md 为准；协议细节仍以上游 Nowhere
+> 仓库与规范仓库为准。
+
 > 只读源码分析，未运行仓库任何代码，未连接任何真实节点。
 > 分析对象：`git clone --depth 50 https://github.com/NodePassProject/Nowhere`
 > 落盘于 `nowhere-upstream/`。

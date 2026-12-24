@@ -103,6 +103,16 @@ jobs:
             --concord-dir concord-097 --patch-file "$PATCH_FILE"
           shellcheck --version
           shellcheck packaging/build-libconcord.sh packaging/swap-and-sign.sh
+          # check_binary_hash must return via the CHECKED_SHA256
+          # global: a $(check_binary_hash ...) caller would run
+          # its GRADE_OK=0 downgrades in a subshell and lose them.
+          if grep -En '="\$\(check_binary_hash' \
+              packaging/build-libconcord.sh packaging/swap-and-sign.sh; then
+            echo "error: check_binary_hash called in command substitution" >&2
+            exit 1
+          fi
+          grep -q 'CHECKED_SHA256=' packaging/build-libconcord.sh
+          grep -q 'CHECKED_SHA256=' packaging/swap-and-sign.sh
           for f in packaging/build-libconcord.sh packaging/swap-and-sign.sh; do
             sed -n '/^# BEGIN shared-source-check/,/^# END shared-source-check/p' \
               "$f" > "/tmp/$(basename "$f").shared"
@@ -127,26 +137,38 @@ jobs:
           grep -q 'source checks passed' /tmp/swap-check.log
           grep -q 'library-record checks NOT run' /tmp/swap-check.log
 
-      # Adversarial regression gate for the source check on a
-      # miniature tree: content-exactness (hunk-outside append,
-      # chmod), the git config allowlist (sparseCheckout=2 and
-      # core.alternateRefsCommand must fail, the keys
-      # actions/checkout writes must pass), and honest pin
-      # labelling (a pin override must not claim full-pin).
+      # Adversarial regression gate for the source check and the
+      # record checks on a miniature tree: content-exactness
+      # (hunk-outside append, chmod), the git config allowlist
+      # (sparseCheckout=2, core.alternateRefsCommand, index.sparse,
+      # partial-clone keys and an fd:: transport-helper url must
+      # fail; the keys actions/checkout writes must pass; a
+      # section header with trailing junk is unparseable), the
+      # hiding mechanisms (skip-worktree, replace ref,
+      # info/exclude, ignored build.rs, ancestor .cargo, staged
+      # third version), honest pin/grade labelling (a pin
+      # override must not claim full-pin; a fake non-linux uname
+      # must downgrade), parameter limits (jobs/epoch digit
+      # counts, ';' in an env value, --force onto a directory),
+      # and forged records (allow-flags or env pin overrides
+      # under a grade-yes claim, a duplicated libc++ key, a
+      # missing cmake hash, an unknown env name, a grade-no
+      # --release-record-in) next to a legitimate grade-yes
+      # record that must pass. Every case asserts the failure
+      # reason in the log, not just the exit code.
       - name: Packaging adversarial mini-tree cases
         run: |
-          set -eu
           mini="$(mktemp -d)"
           mkdir -p "$mini/packaging" "$mini/concord-097/crates"
           cp packaging/build-libconcord.sh packaging/swap-and-sign.sh \
-            "$mini/packaging/"
+  "$mini/packaging/"
           cd "$mini/concord-097"
           git init -q -b main
           git config user.email ci@example.invalid
           git config user.name ci
           printf 'line1\nline2\nline3\n' > a.txt
           printf 'untouched\n' > c.txt
-          printf 'target/\n' > .gitignore
+          printf 'target/\ncrates/*/build.rs\n' > .gitignore
           printf 'x\n' > crates/.keep
           git add -A
           git commit -qm baseline
@@ -161,40 +183,218 @@ jobs:
             bash packaging/build-libconcord.sh --check-source-only \
               --expected-concord-commit "$head" > /tmp/mini-check.log 2>&1
           }
-          expect() { # name wanted-exit
+          expect() { # name wanted-exit reason-pattern [command...]
+            local name="$1" wanted="$2" pattern="$3"
+            shift 3
             set +e
-            check
+            if [ $# -gt 0 ]; then "$@" > /tmp/mini-check.log 2>&1; else check; fi
             rc=$?
             set -e
-            if [ "$rc" != "$2" ]; then
-              echo "FAIL $1: want exit $2, got $rc" >&2
+            if [ "$rc" != "$wanted" ]; then
+              echo "FAIL $name: want exit $wanted, got $rc" >&2
               cat /tmp/mini-check.log >&2
               exit 1
             fi
-            echo "ok $1 (exit $rc)"
+            if ! grep -Eq "$pattern" /tmp/mini-check.log; then
+              echo "FAIL $name: log does not match /$pattern/" >&2
+              cat /tmp/mini-check.log >&2
+              exit 1
+            fi
+            echo "ok $name (exit $rc)"
           }
-          expect clean 0
-          grep -q 'NOT full-pin' /tmp/mini-check.log
+          expect clean 0 'NOT full-pin'
           printf 'evil appended\n' >> concord-097/a.txt
-          expect hunk-outside-append 1
+          expect hunk-outside-append 1 'content differs from baseline\+patch'
           git -C concord-097 checkout -- a.txt
           git -C concord-097 apply "$mini/nowhere-concord-097.patch"
           chmod +x concord-097/a.txt
-          expect chmod-patch-file 1
+          expect chmod-patch-file 1 'mode 100755'
           chmod -x concord-097/a.txt
           printf '[core]\n\tsparseCheckout = 2\n' >> concord-097/.git/config
-          expect sparseCheckout-2 1
+          expect sparseCheckout-2 1 'core\.sparsecheckout'
           git -C concord-097 config --unset core.sparseCheckout || true
-          printf '[core]\n\talternateRefsCommand = echo pwned\n' \
-            >> concord-097/.git/config
-          expect alternateRefsCommand 1
+          printf '[core]\n\talternateRefsCommand = echo pwned\n' >> concord-097/.git/config
+          expect alternateRefsCommand 1 'core\.alternaterefscommand'
           git -C concord-097 config --unset core.alternateRefsCommand || true
           printf '[index]\n\tsparse = true\n' >> concord-097/.git/config
-          expect index-sparse-true 1
+          expect index-sparse-true 1 'index\.sparse'
           git -C concord-097 config --unset index.sparse || true
-          printf '[core]\n\tsparseCheckout = false\n\tsparseCheckoutCone = true\n[extensions]\n\tworktreeConfig = true\n[protocol]\n\tversion = 2\n[gc]\n\tauto = 0\n[index]\n\tsparse = false\n' \
-            >> concord-097/.git/config
-          expect checkout-written-keys 0
+          printf '[core]\n\tsparseCheckout = false\n\tsparseCheckoutCone = true\n[extensions]\n\tworktreeConfig = true\n[protocol]\n\tversion = 2\n[gc]\n\tauto = 0\n[index]\n\tsparse = false\n' >> concord-097/.git/config
+          expect checkout-written-keys 0 'source checks passed'
+          # --- sixth-round adversarial cases ---
+          git -C concord-097 update-index --skip-worktree c.txt
+          expect skip-worktree 1 'skip-worktree/assume-unchanged'
+          git -C concord-097 update-index --no-skip-worktree c.txt
+          git -C concord-097 replace "$head" "$head"
+          expect replace-ref 1 'replace refs present'
+          git -C concord-097 replace -d "$head" >/dev/null
+          cp concord-097/.git/info/exclude /tmp/mini-exclude.bak
+          printf 'evil.txt\n' >> concord-097/.git/info/exclude
+          expect info-exclude 1 'info/exclude'
+          cp /tmp/mini-exclude.bak concord-097/.git/info/exclude
+          mkdir -p concord-097/crates/foo
+          printf 'fn main() {}\n' > concord-097/crates/foo/build.rs
+          expect ignored-build-rs 1 'ignored files outside'
+          rm -rf concord-097/crates/foo
+          mkdir -p .cargo
+          printf '[build]\n' > .cargo/config.toml
+          expect ancestor-cargo 1 'ancestor cargo config'
+          rm -rf .cargo
+          printf 'third version\n' > concord-097/a.txt
+          git -C concord-097 add a.txt
+          printf 'line1\nline2 patched\nline3\n' > concord-097/a.txt
+          expect staged-third 1 'staged index entries'
+          git -C concord-097 reset -q HEAD -- a.txt
+          git -C concord-097 config extensions.partialclone true
+          expect partialclone-ext 1 'extensions\.partialclone'
+          git -C concord-097 config --unset extensions.partialclone
+          git -C concord-097 config remote.origin.promisor true
+          expect partialclone-promisor 1 'remote\.origin\.promisor'
+          git -C concord-097 config --unset remote.origin.promisor
+          git -C concord-097 config remote.origin.partialclonefilter blob:none
+          expect partialclone-filter 1 'remote\.origin\.partialclonefilter'
+          git -C concord-097 config --unset remote.origin.partialclonefilter
+          git -C concord-097 config remote.origin.url 'fd::17'
+          expect fd-transport-helper 1 'remote\.origin\.url'
+          git -C concord-097 config --unset remote.origin.url
+          printf '[core] trailing-junk\n' >> concord-097/.git/config
+          expect section-trailing-junk 1 'unparseable'
+          sed -i '$d' concord-097/.git/config
+          mkdir -p fakebin
+          printf '#!/bin/sh\ncase "$1" in -s) echo Darwin ;; -m) echo arm64 ;; *) echo Darwin ;; esac\n' > fakebin/uname
+          chmod +x fakebin/uname
+          expect fake-uname-grade 0 'not linux-x86_64' \
+            env PATH="$mini/fakebin:$PATH" bash packaging/build-libconcord.sh \
+              --check-source-only --expected-concord-commit "$head"
+          expect jobs-digits 1 'jobs out of range' \
+            bash packaging/build-libconcord.sh --check-source-only \
+              --expected-concord-commit "$head" --jobs 99999999999999999999
+          expect epoch-digits 1 'SOURCE_DATE_EPOCH out of zip' \
+            env SOURCE_DATE_EPOCH=99999999999 bash packaging/build-libconcord.sh \
+              --check-source-only --expected-concord-commit "$head"
+          expect env-semicolon 1 "must not contain ';'" \
+            env CONCORD_DIR='/tmp/x;evil' bash packaging/build-libconcord.sh \
+              --check-source-only --expected-concord-commit "$head"
+          mkdir -p outdir
+          expect force-directory 1 'out is a directory' \
+            bash packaging/swap-and-sign.sh --check-source-only --force \
+              --out "$mini/outdir" --expected-concord-commit "$head"
+          # --- forged / legitimate record cases (swap check-only) ---
+          lib_dir=concord-097/target/aarch64-linux-android/release
+          mkdir -p "$lib_dir"
+          printf 'dummy lib\n' > "$lib_dir/libconcord.so"
+          lib_sha="$(sha256sum "$lib_dir/libconcord.so" | awk '{print $1}')"
+          patch_sha="$(sha256sum nowhere-concord-097.patch | awk '{print $1}')"
+          write_build_record() {
+            cat > "$lib_dir/libconcord.build.txt" <<EOF
+          flclash-nowhere build record
+          version: nowhere11
+          libconcord-sha256: $lib_sha
+          concord-commit: $head
+          patch-file: nowhere-concord-097.patch
+          patch-sha256: $patch_sha
+          libconcord-tsnet-sha256: 8fc72e13664da287fad68747ccacec9e9f5a172776429c6edaa9ea623f6b9a24
+          ndk-release: r28c
+          ndk-revision: 28.2.13676358
+          rustc-version: 1.100.0
+          clang-sha256: 6156dd4e5e466333197a00b8d20bca72c292186643b749dcaaa3aa9164afb1de
+          ld.lld-sha256: 0bb0398c038e4c8b5e01e61061f6d9349961fb495efb4cbf2552e36058acf0be
+          rustc-sha256: 5073422953727c9427a76b7fce03aa9404da46315e5a1e4965389512a41e8db0
+          cargo-sha256: 84d55d77232a921da96bcf2e1f78532ef5c5221803aae4448d9e220d48ebd808
+          cargo-home-config-sha256: none
+          llvm-ar-sha256: fca4e66c591578b67dbd10e17e1112dc06fc02b202753bf91b4d2460083ab09e
+          llvm-ranlib-sha256: fca4e66c591578b67dbd10e17e1112dc06fc02b202753bf91b4d2460083ab09e
+          clang-wrapper-sha256: 2c82f72dd2090b3f3a1ac2aa84644fd8ebe2afdb4a4bb8700e430766e1acc368
+          clangxx-wrapper-sha256: cf489e3486ede2515e94dc69adc641daf2b0f8fd5abe8ad71f475dae5db52976
+          libc++-static-sha256:111648eb99781b8a734f3557aa1bd1efbd875af6b35b545eae1d89d75cd41b2a
+          libc++abi-sha256: da34de171d83e7e9fb0d7b99ce9b0ac88ce5368dd3b581efe13971ef6152edbe
+          compiler-rt-sha256: 9c94855d5c2e6db3797dc4b45fc4122927bd508944ac8ca4f4519c68a58f2ab1
+          libstd-sha256: 6859274834401c7d2e2c866a2deeb60bfd9c48d78175b4909f3f811d27b4eb91
+          cmake-sha256: 1c5227af4edd22d8d689def545e18ee458260c0fd579eba2187967f38817e638
+          ninja-sha256: none
+          python3-sha256: e50d468e8b0adfb05733f5b87b3cff34829c4a8c1aea50c865aa8bdfe4bb150f
+          git-sha256: 41040e9fffe9eefc91874180433f8bded8e0324a20bf76d8969c64eb2bd75c27
+          android-toolchain-cmake-sha256: b3823c456de9b478e776ace475d275cc30cdc974c065b0a3574c3d64a37fe659
+          build-host: Linux-x86_64
+          allow-flags: none
+          pin-overrides: none
+          env-overrides: CONCORD_DIR=$mini/concord-097; PATCH_FILE=; KEY_ALIAS=flclash-nowhere; JAVA_HOME=
+          neutralized-env: none
+          release-grade: yes
+          source-date-epoch: 315532800
+          EOF
+          }
+          swap_check() {
+            bash packaging/swap-and-sign.sh --check-source-only \
+              --expected-concord-commit "$head" "$@"
+          }
+          write_build_record
+          expect record-legitimate 0 'source and library-record checks passed' swap_check
+          write_build_record
+          sed -i 's/^allow-flags: none/allow-flags: --allow-source-mismatch/' "$lib_dir/libconcord.build.txt"
+          expect record-allow-flags 1 'inconsistent.*allow-flags' swap_check
+          write_build_record
+          printf 'libc++-static-sha256: 0000000000000000000000000000000000000000000000000000000000000000\n' >> "$lib_dir/libconcord.build.txt"
+          expect record-duplicate-libcxx 1 'duplicate keys.*libc' swap_check
+          write_build_record
+          sed -i 's|^env-overrides: .*|&; CARGO_HOME=/tmp/evil|' "$lib_dir/libconcord.build.txt"
+          expect record-env-cargo-home 1 'CARGO_HOME is set' swap_check
+          write_build_record
+          sed -i "s|CONCORD_DIR=$mini/concord-097|CONCORD_DIR=/tmp/evil|" "$lib_dir/libconcord.build.txt"
+          expect record-env-concord-dir 1 'CONCORD_DIR=/tmp/evil is not the default' swap_check
+          write_build_record
+          sed -i '/^cmake-sha256:/d' "$lib_dir/libconcord.build.txt"
+          expect record-missing-cmake 1 'cmake-sha256 is' swap_check
+          write_build_record
+          sed -i 's|^env-overrides: .*|&; EVIL_PIN=1|' "$lib_dir/libconcord.build.txt"
+          expect record-env-unknown 1 'EVIL_PIN is not a known' swap_check
+          write_build_record
+          cat > forged-release.txt <<EOF
+          flclash-nowhere release record
+          version: nowhere10
+          libconcord-sha256: $lib_sha
+          concord-commit: $head
+          patch-sha256: $patch_sha
+          libconcord-tsnet-sha256: 8fc72e13664da287fad68747ccacec9e9f5a172776429c6edaa9ea623f6b9a24
+          official-apk-sha256: 691d481b8d6737070501470db54590cee123d3730170466b35f1615f61a8d5ce
+          signer-cert-sha256: d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a
+          build-release-grade: yes
+          force: no
+          password-source: file
+          keystore-location: home-config
+          allow-flags: none
+          pin-overrides: none
+          env-overrides: none
+          release-grade: no
+          source-date-epoch: 315532800
+          EOF
+          expect release-record-in-grade-no 1 'release-record-in release-grade is no' \
+            swap_check --release-record-in forged-release.txt
+          sed -i 's/^release-grade: no/release-grade: yes/' forged-release.txt
+          expect release-record-in-grade-yes 0 'source and library-record checks passed' \
+            swap_check --release-record-in forged-release.txt
+
+      # REPORT.md's top status block claims chapters by name
+      # (e.g. the nowhereN fix chapter at the end); every such
+      # claimed chapter must actually exist as a heading, so the
+      # top block cannot announce a chapter that was never
+      # written (that exact drift shipped once).
+      - name: REPORT claimed chapters exist
+        run: |
+          python3 - <<'PYEOF'
+          import re, sys
+          text = open("REPORT.md", encoding="utf-8").read()
+          top = "\n".join(text.splitlines()[:40])
+          claimed = re.findall(r"文末「([^」]+)」", top)
+          headings = [ln.lstrip("# ").strip() for ln in text.splitlines()
+                      if ln.startswith("## ")]
+          missing = [c for c in claimed
+                     if not any(c in h for h in headings)]
+          if missing:
+              sys.exit(f"REPORT.md top claims chapters that do not "
+                       f"exist as headings: {missing}")
+          print(f"REPORT claimed chapters present: {claimed}")
+          PYEOF
 
       # The baseline's rust-toolchain.toml pins the toolchain (1.100.0);
       # rustup honours it inside the tree.
@@ -254,10 +454,28 @@ jobs:
 
       # A test filter that matches nothing exits 0 in cargo ("0 passed"),
       # which would silently turn this gate green if a module is renamed.
-      # Each step asserts a passed-count floor (set below the counts
-      # recorded in REPORT.md for the current release, so a renamed
-      # module or a mass-disabled test suite goes red, while ordinary
-      # test additions do not need a floor bump every time).
+      # Each step asserts a passed-count floor at 85% of the actual
+      # passed count (counts as of 2026-12-24, from REPORT.md / the
+      # sixth-round audit: config 529, group 354, tls 336, common
+      # 132, controller 23, proto 10, nowhere filter 106, ajson 62,
+      # share_link 36, golden 3, xtask 194; floors already above
+      # 85% -- xtask 170, golden 3 -- are kept, not lowered), so a
+      # renamed module or a mass-disabled test suite goes red,
+      # while ordinary test additions do not need a floor bump
+      # every time. proxy/engine/api/quic have no recorded actual
+      # yet: their floors are 85% of an estimate from the
+      # #[test]/#[tokio::test] attribute count minus #[ignore]
+      # (proxy ~1240, engine ~490, api ~75, quic ~63; the same
+      # estimate reproduces the recorded actuals of the other
+      # crates exactly), to be recalibrated against the first
+      # green run's real counts.
+      #
+      # Integration tests (crates/*/tests/) are deliberately not
+      # run here except config's golden: the full lib suites plus
+      # xtask are the gate, and several integration suites need
+      # network/UDP/TUN or spawn processes, which a hosted runner
+      # cannot do reliably; they remain a local/manual gate. That
+      # is a coverage trade-off, stated rather than implied.
       - name: xtask gates (schema/ratchets/tunables/vendor)
         working-directory: concord-097
         run: |
@@ -276,9 +494,9 @@ jobs:
           cargo test --locked -p concord-config --lib ajson 2>&1 | tee /tmp/ajson-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/ajson-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "ajson passed: $passed (floor 40)"
-          [ "$passed" -ge 40 ] \
-            || { echo "error: ajson passed count $passed below floor 40" >&2; exit 1; }
+          echo "ajson passed: $passed (floor 52)"
+          [ "$passed" -ge 52 ] \
+            || { echo "error: ajson passed count $passed below floor 52" >&2; exit 1; }
 
       - name: Share-link and golden tests
         working-directory: concord-097
@@ -287,9 +505,9 @@ jobs:
           cargo test --locked -p concord-config --lib share_link 2>&1 | tee /tmp/share-link-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/share-link-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "share_link passed: $passed (floor 20)"
-          [ "$passed" -ge 20 ] \
-            || { echo "error: share_link passed count $passed below floor 20" >&2; exit 1; }
+          echo "share_link passed: $passed (floor 30)"
+          [ "$passed" -ge 30 ] \
+            || { echo "error: share_link passed count $passed below floor 30" >&2; exit 1; }
           cargo test --locked -p concord-config --test golden 2>&1 | tee /tmp/golden-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/golden-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
@@ -304,24 +522,21 @@ jobs:
           cargo test --locked -p concord-proxy --lib nowhere 2>&1 | tee /tmp/nowhere-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/nowhere-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "nowhere passed: $passed (floor 50)"
-          [ "$passed" -ge 50 ] \
-            || { echo "error: nowhere passed count $passed below floor 50" >&2; exit 1; }
+          echo "nowhere passed: $passed (floor 90)"
+          [ "$passed" -ge 90 ] \
+            || { echo "error: nowhere passed count $passed below floor 90" >&2; exit 1; }
 
       # Full lib suites of every crate the patch touches, not just
       # the nowhere/ajson filters above: a patch that breaks an
       # unrelated config/proxy/engine test must go red here, not
-      # on a user's phone. Floors are set well below the counts
-      # recorded in REPORT.md (config lib 502 at nowhere9, group
-      # 351, common 132, tls 333) and below the #[test] counts of
-      # the smaller crates, so they catch a renamed module or a
-      # mass-disabled suite without needing a bump per added test.
+      # on a user's phone. Floors are 85% of the 2026-12-24
+      # actuals/estimates in the comment above the xtask step.
       - name: Full lib tests (config/proxy/group/common)
         working-directory: concord-097
         run: |
           set -o pipefail
-          for spec in "concord-config 400" "concord-proxy 100" \
-                      "concord-group 300" "concord-common 100"; do
+          for spec in "concord-config 449" "concord-proxy 1054" \
+                      "concord-group 300" "concord-common 112"; do
             set -- $spec
             if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
               echo "::error::$1 lib tests failed: $(grep -E '^    [a-z_]+::' "/tmp/$1-tests.log" | head -5 | tr '\n' ' ')"
@@ -339,9 +554,9 @@ jobs:
         working-directory: concord-097
         run: |
           set -o pipefail
-          for spec in "concord-api 20" "concord-controller 5" \
-                      "concord-engine 30" "concord-proto 3" \
-                      "concord-tls 50" "concord-quic 20"; do
+          for spec in "concord-api 63" "concord-controller 19" \
+                      "concord-engine 416" "concord-proto 8" \
+                      "concord-tls 285" "concord-quic 53"; do
             set -- $spec
             if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
               echo "::error::$1 lib tests failed: $(grep -E '^    [a-z_]+::' "/tmp/$1-tests.log" | head -5 | tr '\n' ' ')"

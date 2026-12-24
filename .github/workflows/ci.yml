@@ -384,15 +384,45 @@ jobs:
           python3 - <<'PYEOF'
           import re, sys
           text = open("REPORT.md", encoding="utf-8").read()
-          top = "\n".join(text.splitlines()[:40])
-          claimed = re.findall(r"文末「([^」]+)」", top)
-          headings = [ln.lstrip("# ").strip() for ln in text.splitlines()
-                      if ln.startswith("## ")]
+          # The status block is everything before the second
+          # level-2 heading; claims may wrap across lines
+          # (Chinese typesetting breaks after 文末), so the
+          # pattern tolerates whitespace/newlines. An empty
+          # claim list is a failure: the top block must name
+          # its chapters, otherwise this gate spins idle
+          # (that exact vacuous pass shipped once).
+          lines = text.splitlines()
+          seen = 0
+          top_lines = []
+          for ln in lines:
+              if ln.startswith("## "):
+                  seen += 1
+                  if seen == 2:
+                      break
+              top_lines.append(ln)
+          top = "\n".join(top_lines)
+          claimed = re.findall(r"文末\s*「([^」]+)」", top)
+          if not claimed:
+              sys.exit("REPORT.md top block claims no chapters; "
+                       "the gate would pass vacuously")
+          # Exact heading match with a non-empty body: a
+          # substring hit on an older chapter, or a bare
+          # heading with no prose, does not count.
+          bodies = {}
+          current = None
+          for ln in lines:
+              if ln.startswith("## "):
+                  current = ln.lstrip("# ").strip()
+                  bodies[current] = []
+              elif current is not None:
+                  bodies[current].append(ln)
           missing = [c for c in claimed
-                     if not any(c in h for h in headings)]
+                     if not any(h == c and
+                                any(s.strip() for s in bodies[h])
+                                for h in bodies)]
           if missing:
               sys.exit(f"REPORT.md top claims chapters that do not "
-                       f"exist as headings: {missing}")
+                       f"exist as non-empty headings: {missing}")
           print(f"REPORT claimed chapters present: {claimed}")
           PYEOF
 
@@ -455,10 +485,10 @@ jobs:
       # A test filter that matches nothing exits 0 in cargo ("0 passed"),
       # which would silently turn this gate green if a module is renamed.
       # Each step asserts a passed-count floor at 85% of the actual
-      # passed count (counts as of 2026-12-24, from REPORT.md / the
-      # sixth-round audit: config 529, group 354, tls 336, common
-      # 132, controller 23, proto 10, nowhere filter 106, ajson 62,
-      # share_link 36, golden 3, xtask 194; floors already above
+      # passed count (counts as of 2026-12-24, from REPORT.md
+      # seventh-round chapter: config 536, group 357, tls 340,
+      # common 132, controller 24, proto 10, nowhere filter 119,
+      # golden 3, xtask 194; floors already above
       # 85% -- xtask 170, golden 3 -- are kept, not lowered), so a
       # renamed module or a mass-disabled test suite goes red,
       # while ordinary test additions do not need a floor bump

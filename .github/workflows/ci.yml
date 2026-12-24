@@ -161,7 +161,7 @@ jobs:
           mini="$(mktemp -d)"
           mkdir -p "$mini/packaging" "$mini/concord-097/crates"
           cp packaging/build-libconcord.sh packaging/swap-and-sign.sh \
-  "$mini/packaging/"
+            "$mini/packaging/"
           cd "$mini/concord-097"
           git init -q -b main
           git config user.email ci@example.invalid

@@ -288,7 +288,7 @@ jobs:
           write_build_record() {
             cat > "$lib_dir/libconcord.build.txt" <<EOF
           flclash-nowhere build record
-          version: nowhere11
+          version: nowhere13
           libconcord-sha256: $lib_sha
           concord-commit: $head
           patch-file: nowhere-concord-097.patch

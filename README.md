@@ -78,11 +78,11 @@ auto-update warning below before installing.
 
 ```sh
 # Android SDK build-tools
-apksigner verify --print-certs FlClash-0.9.7-nowhere12-arm64.apk
+apksigner verify --print-certs FlClash-0.9.7-nowhere13-arm64.apk
 # 输出中的 "Signer #1 certificate SHA-256 digest" 须与上面一致
 
 # 或用 keytool 看 APK 内证书（v2/v3 签名时 keytool 可能读不到，优先 apksigner）
-keytool -printcert -jarfile FlClash-0.9.7-nowhere12-arm64.apk
+keytool -printcert -jarfile FlClash-0.9.7-nowhere13-arm64.apk
 ```
 
 APK 本身的 SHA-256 写在每个 Release 的说明与发布记录里；但 APK 哈希与
@@ -115,11 +115,12 @@ Release 同属一个 GitHub 账号信任根，**证书指纹才是独立信任�
 ## 内容 / Contents
 
 - `nowhere-concord-097.patch` — 对 Concord 上述 commit 的完整整合补丁
-  （112 个文件：`crates/config` 43、`crates/proxy` 21、`crates/group` 8、
-  `crates/tls` 6、`vendor/quinn-proto` 6、`.agents` 5、`crates/engine` 5、
-  `crates/quic` 4、`crates/api`/`crates/common`/`schema`/`xtask` 各 2、
-  `Cargo.lock`/`crates/controller`/`crates/proto`/`docs`/`fuzz`/
-  `vendor/PATCHES.md` 各 1）
+  （209 个文件：`fuzz` 55（多为 seeds）、`crates/config` 50、
+  `crates/proxy` 26、`crates/tls` 15、`crates/rules` 11、`crates/group` 9、
+  `.agents` 9、`vendor` 7、`crates/engine` 5、`crates/quic` 4、
+  `crates/controller` 3、`crates/api`/`crates/common`/`crates/inbound`/
+  `crates/mitm`/`schema`/`xtask` 各 2、`Cargo.lock`/`crates/proto`/
+  `docs` 各 1）
 - `REPORT.md` — 整合、互通测试与性能审计报告
 - `docs/` — Nowhere 协议与 Concord 架构源码笔记
 - `packaging/` — libconcord.so 交叉编译与换库重签脚本（参数化，见下）
@@ -307,8 +308,8 @@ git -C concord-097 checkout 75f4014f32e149732979cf167485820199263400
 git -C concord-097 apply ../nowhere-concord-097.patch
 
 # 2. 交叉编译 libconcord.so（concord-097 / NDK r28c；脚本默认标签
-#    仍为 nowhere11，构建当前版须显式 --version nowhere12）
-bash packaging/build-libconcord.sh --version nowhere12
+#    即当前版 nowhere13）
+bash packaging/build-libconcord.sh
 
 # 3. 把官方 FlClash-0.9.7-android-arm64.apk 放到 packaging/ 后换库重签。
 #    密码放 600 权限文件（首次用 read -s 写入，避免进 shell history），
@@ -319,13 +320,13 @@ install -m 600 /dev/null ~/.config/flclash-nowhere/keystore-password
 read -rsp 'keystore password: ' pw; printf '%s\n' "$pw" > ~/.config/flclash-nowhere/keystore-password; unset pw; echo
 KEYSTORE_PATH=/path/to/your.keystore \
 KEYSTORE_PASSWORD_FILE=~/.config/flclash-nowhere/keystore-password \
-bash packaging/swap-and-sign.sh --version nowhere12 \
+bash packaging/swap-and-sign.sh \
   --expected-cert-sha256 <你的证书指纹>
 ```
 
 两个脚本都可参数化（`--concord-dir`、`--official-apk`、`--out`、
 `--ndk`、`--build-tools`、`--alias` 等，见各自 `--help`），默认值对应
-nowhere11 构建，nowhere12 须显式传 --version nowhere12。自己生成的 keystore 与本仓库 Release 签名不同，
+nowhere13 构建。自己生成的 keystore 与本仓库 Release 签名不同，
 装机前同样要先卸载已有版本。
 
 **tsnet 匹配**：`libconcord_tsnet.so` 不重编、保留官方库，脚本以

@@ -1,7 +1,7 @@
 #!/bin/bash
 # Swap libconcord.so in the official FlClash arm64 APK, zipalign, re-sign.
 #
-# Defaults reproduce the nowhere11 release package in this repository's
+# Defaults reproduce the nowhere13 release package in this repository's
 # layout. Keep the keystore and its password outside the repository
 # (the default keystore path is ~/.config/flclash-nowhere/, with the
 # legacy in-tree packaging/flclash-nowhere.keystore only as a warned,
@@ -943,7 +943,7 @@ neutralize_env \
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 
-VERSION="${NOWHERE_VERSION:-nowhere11}"
+VERSION="${NOWHERE_VERSION:-nowhere13}"
 FLCLASH_VERSION="${FLCLASH_VERSION:-0.9.7}"
 CONCORD_DIR="${CONCORD_DIR:-$ROOT_DIR/concord-097}"
 OFFICIAL_APK_ENV="${OFFICIAL_APK:-}"
@@ -1043,12 +1043,12 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
 usage() {
   cat <<'EOF'
 Usage: swap-and-sign.sh [options]
-  --version <nowhereN>        release label (default: nowhere11)
+  --version <nowhereN>        release label (default: nowhere13)
   --flclash-version <x.y.z>   official FlClash version (default: 0.9.7)
   --concord-dir <dir>         patched Concord tree (default: ../concord-097)
   --official-apk <path>       official arm64 APK (default: ./FlClash-0.9.7-android-arm64.apk)
   --lib <path>                built libconcord.so (default: <concord>/target/.../libconcord.so)
-  --out <path>                output APK (default: ./FlClash-0.9.7-nowhere11-arm64.apk)
+  --out <path>                output APK (default: ./FlClash-0.9.7-nowhere13-arm64.apk)
   --keystore <path>           signing keystore (default: ~/.config/flclash-nowhere/flclash-nowhere.keystore,
                               legacy ./flclash-nowhere.keystore fallback, env KEYSTORE_PATH)
   --alias <name>              key alias (default: flclash-nowhere, env KEY_ALIAS)

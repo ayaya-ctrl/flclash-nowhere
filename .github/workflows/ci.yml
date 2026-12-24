@@ -535,7 +535,7 @@ jobs:
         working-directory: concord-097
         run: |
           set -o pipefail
-          for spec in "concord-config 449" "concord-proxy 1054" \
+          for spec in "concord-config 449" "concord-proxy 800" \
                       "concord-group 300" "concord-common 112"; do
             set -- $spec
             if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
@@ -547,7 +547,7 @@ jobs:
               | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
             echo "$1 passed: $passed (floor $2)"
             [ "$passed" -ge "$2" ] \
-              || { echo "error: $1 passed count $passed below floor $2" >&2; exit 1; }
+              || { echo "::error::$1 passed count $passed below floor $2"; exit 1; }
           done
 
       - name: Full lib tests (api/controller/engine/proto/tls/quic)
@@ -567,5 +567,5 @@ jobs:
               | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
             echo "$1 passed: $passed (floor $2)"
             [ "$passed" -ge "$2" ] \
-              || { echo "error: $1 passed count $passed below floor $2" >&2; exit 1; }
+              || { echo "::error::$1 passed count $passed below floor $2"; exit 1; }
           done

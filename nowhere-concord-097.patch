@@ -145,14 +145,14 @@ index 37fb2869daa831fb7ee7d805bf1ccca1fec1e463..f172f9c73adcd5579d989ca3fdd38e0a
 +| `rules::BACKTRACK_LIMIT` | 100000 | O | Requirement: a fancy-regex (lookaround/backreference) rule pattern gets a tenth of fancy-regex's default million-step backtracking budget (`crates/rules/src/lib.rs:41`), bounding per-flow routing-path CPU a crafted pattern and input can spend while still covering ordinary lookarounds over a URL. |
 +| `rules::FANCY_AGGREGATE_LIMIT` | 10000000 | O | Requirement: one flow's fancy-regex rule evaluations share an aggregate backtracking budget of a hundred per-pattern budgets (`crates/rules/src/lib.rs:59`); fancy-regex does not report steps spent, so each evaluation charges the per-pattern worst case, bounding a crafted rule list's routing CPU while covering far more lookaround rules than a real list carries. Past it a fancy rule reads as no match. |
 diff --git a/.agents/reference-choices/tunables/tls.md b/.agents/reference-choices/tunables/tls.md
-index 7fa4fd2c0d385122ba192105adc439a4c7ec2eff..94c9d9df2eb121514bf63cdd62f6e95781d9bf15 100644
+index 7fa4fd2c0d385122ba192105adc439a4c7ec2eff..f38dcce1e6549cc66cb9e83796a900534198adc8 100644
 --- a/.agents/reference-choices/tunables/tls.md
 +++ b/.agents/reference-choices/tunables/tls.md
 @@ -18,6 +18,7 @@
  | `tls::record::MAX_KEY_UPDATES` | 32 | B | Cap of 32 consecutive TLS 1.3 KeyUpdate messages on every TLS 1.3 `RecordStream` (ordinary ECH `accept`, Vision `accept_records`, and client record paths): matches both BoringSSL `kMaxKeyUpdates = 32` (`boring-sys 5.4.0` `ssl/tls13_both.cc:741-754`) and Rust rustls `INITIAL_KEY_UPDATE_REQUESTS = 32` (`vendor/rustls/src/common_state.rs:774-789,1034-1060`). Budget reset requires non-empty `ApplicationData`, matching BoringSSL (`ssl/ssl_lib.cc:896-905`), whereas vendored rustls also resets on empty `ApplicationData` (`vendor/rustls/src/conn.rs:1119-1147`, `server/tls13.rs:1488-1495`, `common_state.rs:559-563,1054-1056`) and Go 1.27.3 `crypto/tls/conn.go` separately bounds non-advancing post-handshake records via `maxUselessRecords`. |
  | `tls::record::MAX_USELESS_RECORDS` | 16 | B | Consecutive non-advancing records before failing; Go `crypto/tls/common.go:73` maxUselessRecords = 16. |
  | `tls::record::MAX_WRITE` | 114688 | C | Plaintext one write seals = (MAX_WRITE_SLICES - 1) x 16 KiB records (`crates/tls/src/record/mod.rs::MAX_WRITE_SLICES`): the sealed records plus a KeyUpdate answer leave in one writev, one slice each. Go seals the whole caller buffer before writing (crypto/tls `conn.go::writeRecordLocked`), so there is no Go cap to take. |
-+| `tls::record::send::MAX_SPARE_RECORD_BUFFERS` | `MAX_WRITE_SLICES` | C | Drained record buffers retained per connection for seal reuse (`crates/tls/src/record/send.rs:23`), one per writev slice (`MAX_WRITE_SLICES` = 8, `crates/tls/src/record/mod.rs:34`): one write seals at most `MAX_WRITE_SLICES - 1` records plus a KeyUpdate answer, so 8 covers a full write's slots and steady-state sealing allocates nothing; past it buffers drop instead of pinning ~16 KiB each on an idle connection. |
++| `tls::record::send::MAX_SPARE_RECORD_BUFFERS` | 4 | C | Drained record buffers retained per connection for seal reuse (`crates/tls/src/record/send.rs:30`): one write seals at most `MAX_WRITE_SLICES - 1` records plus a KeyUpdate answer (`MAX_WRITE_SLICES` = 8, `crates/tls/src/record/mod.rs:34`), but retaining all 8 pinned ~131 KiB (8 x ~16.4 KiB) on every idle or pooled-standby connection; 4 (~65 KiB pinned) still seals the common relay chunk (up to four records) with no steady-state allocation, and a full-width write recycles four of its seven records, allocates the rest, and drops the surplus on drain instead of pinning it. |
  | `tls::record::MAX_WRITE_SLICES` | 8 | C | Linux UIO_FASTIOV = 8 (`include/uapi/linux/uio.h:26`, as `net::relay::TCP_BATCH_BUFFERS` reads it): a writev of up to 8 slices imports them on the stack, so sealed records go out 8 per call. |
  | `tls::rustls_backend::HANDSHAKE_READ` | 18437 | A | Initial handshake input buffer = one maximal TLS 1.2 record on the wire, RFC 5246 §6.2.3 (2^14 + 2048) plus the 5-byte header; Go `crypto/tls/common.go:68` maxCiphertext = 16384 + 2048. |
  | `tls::rustls_backend::MAX_HANDSHAKE_BUFFER` | 83976 | C | rustls joins a split handshake message in the input buffer and refuses one above MAX_HANDSHAKE_SIZE = 0xffff (rustls 0.23.46 `src/msgs/deframer/handshake.rs:376`): the buffer holds that message, its 4-byte header and the record being read, `crates/tls/src/rustls_backend.rs::HANDSHAKE_READ` = 18437. |
@@ -339,10 +339,10 @@ index d75d0ccbf49083db7111e1c299c66dcd934bf479..6437174e22d037dde4ec35adbac11f25
  age = { workspace = true, features = ["legacy"] }
 diff --git a/crates/config/src/ajson/convert.rs b/crates/config/src/ajson/convert.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f28788b0c2
+index 0000000000000000000000000000000000000000..6edc50cca333a0a2fb824639b4f11949d920b9e7
 --- /dev/null
 +++ b/crates/config/src/ajson/convert.rs
-@@ -0,0 +1,723 @@
+@@ -0,0 +1,716 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +// New code written for this integration (not ported from
 +// NodePassProject); the ajson format it reads is Anywhere's.
@@ -412,9 +412,11 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +/// thousand unknown keys still drops the proxy.
 +const MAX_NOTES: usize = 50;
 +
-+pub(super) fn push_note(notes: &mut Vec<String>, note: String) {
++/// Building the note only if it is kept: past the cap no
++/// string is formatted for a note nobody will read.
++pub(super) fn push_note(notes: &mut Vec<String>, make: impl FnOnce() -> String) {
 +    if notes.len() < MAX_NOTES {
-+        notes.push(note);
++        notes.push(make());
 +    }
 +}
 +
@@ -439,13 +441,12 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +            // dials is unambiguous, so the near key is metadata to
 +            // note, not a misspelling to drop the proxy for.
 +            Some(meant) if field(map, meant).is_some() => {
-+                push_note(
-+                    notes,
++                push_note(notes, || {
 +                    format!(
 +                        "unknown key '{}' in {where_} is ignored by this core ('{meant}' is also written and wins)",
 +                        short(key)
-+                    ),
-+                );
++                    )
++                });
 +            }
 +            Some(meant) => {
 +                return invalid(format!(
@@ -455,13 +456,12 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +            }
 +            None => {
 +                if notes.len() < MAX_NOTES {
-+                    push_note(
-+                        notes,
++                    push_note(notes, || {
 +                        format!(
 +                            "unknown key '{}' in {where_} is ignored by this core",
 +                            short(key)
-+                        ),
-+                    );
++                        )
++                    });
 +                } else {
 +                    suppressed += 1;
 +                }
@@ -621,10 +621,9 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +    for key in ["publicKey", "shortId"] {
 +        if field(sec, key).is_some() {
 +            text(sec, key)?;
-+            push_note(
-+                notes,
-+                format!("security.{key} only applies to reality and is ignored"),
-+            );
++            push_note(notes, || {
++                format!("security.{key} only applies to reality and is ignored")
++            });
 +        }
 +    }
 +    put_text(out, sni_key, text(sec, "sni")?);
@@ -658,10 +657,9 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +            if !matches!(version, "1.0" | "1.1" | "1.2" | "1.3") {
 +                return invalid(format!("'{key}' value '{version}' is not known"));
 +            }
-+            push_note(
-+                notes,
-+                format!("{key} has no field in this core and is ignored"),
-+            );
++            push_note(notes, || {
++                format!("{key} has no field in this core and is ignored")
++            });
 +        }
 +    }
 +    Ok(())
@@ -753,7 +751,9 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +    Ok(integer(map, key)?.map(|value| {
 +        let clamped = value.clamp(0, 1000);
 +        if clamped != value {
-+            push_note(notes, format!("{key} {value} is clamped to {clamped} Mbps"));
++            push_note(notes, || {
++                format!("{key} {value} is clamped to {clamped} Mbps")
++            });
 +        }
 +        clamped
 +    }))
@@ -785,28 +785,25 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +    // its rates out of `up` and says so.
 +    if congestion == "bbr" {
 +        if up.is_some() {
-+            push_note(
-+                notes,
++            push_note(notes, || {
 +                "congestion bbr: upMbps is not written, as this core runs Brutal when up is set"
-+                    .into(),
-+            );
++                    .into()
++            });
 +        }
 +    } else {
 +        if up.is_none() {
-+            push_note(
-+                notes,
-+                "congestion brutal without upMbps: up defaults to 20 Mbps".into(),
-+            );
++            push_note(notes, || {
++                "congestion brutal without upMbps: up defaults to 20 Mbps".into()
++            });
 +        }
 +        put(&mut out, "up", format!("{} Mbps", up.unwrap_or(20)));
 +    }
 +    if let Some(down) = down {
 +        put(&mut out, "down", format!("{down} Mbps"));
 +    } else if congestion == "brutal" {
-+        push_note(
-+            notes,
-+            "congestion brutal without downMbps: down defaults to 50 Mbps".into(),
-+        );
++        push_note(notes, || {
++            "congestion brutal without downMbps: down defaults to 50 Mbps".into()
++        });
 +        put(&mut out, "down", "50 Mbps");
 +    }
 +    if let Some(obfs) = object(map, "obfs")? {
@@ -833,10 +830,9 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +            for key in ["minPacketSize", "maxPacketSize"] {
 +                if field(obfs, key).is_some() {
 +                    integer(obfs, key)?;
-+                    push_note(
-+                        notes,
-+                        format!("obfs.{key} only applies to gecko and is ignored"),
-+                    );
++                    push_note(notes, || {
++                        format!("obfs.{key} only applies to gecko and is ignored")
++                    });
 +                }
 +            }
 +        }
@@ -911,10 +907,9 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +    put(&mut out, "cipher", method);
 +    let password = text(map, "password")?.unwrap_or_default();
 +    if password.is_empty() && method != "none" {
-+        push_note(
-+            notes,
-+            format!("shadowsocks method '{method}' with an empty password"),
-+        );
++        push_note(notes, || {
++            format!("shadowsocks method '{method}' with an empty password")
++        });
 +    }
 +    put(&mut out, "password", password);
 +    put(&mut out, "udp", true);
@@ -947,12 +942,11 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +                check_keys(sec, SECURITY_KEYS, "security", notes)?;
 +                for key in SECURITY_KEYS.iter().filter(|key| **key != "type") {
 +                    if field(sec, key).is_some() {
-+                        push_note(
-+                            notes,
++                        push_note(notes, || {
 +                            format!(
 +                                "security.{key} has no effect with security 'none' and is ignored"
-+                            ),
-+                        );
++                            )
++                        });
 +                    }
 +                }
 +            }
@@ -979,12 +973,11 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +                "shortId",
 +            ] {
 +                if field(sec, key).is_some() {
-+                    push_note(
-+                        notes,
++                    push_note(notes, || {
 +                        format!(
 +                            "security.{key} has no field on an http node in this core and is ignored"
-+                        ),
-+                    );
++                        )
++                    });
 +                }
 +            }
 +        }
@@ -1068,10 +1061,10 @@ index 0000000000000000000000000000000000000000..36cc40c33dde2cd8ea12da1a21b014f2
 +}
 diff --git a/crates/config/src/ajson/convert/vless.rs b/crates/config/src/ajson/convert/vless.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..9083e5bcdfb6c769df7051a1c174696e0fa0ba82
+index 0000000000000000000000000000000000000000..d867777d68ce6b60623908fd417fd50c052d4835
 --- /dev/null
 +++ b/crates/config/src/ajson/convert/vless.rs
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,270 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +use serde_json::{Value, json};
@@ -1157,10 +1150,9 @@ index 0000000000000000000000000000000000000000..9083e5bcdfb6c769df7051a1c174696e
 +            }
 +        }
 +        if integer(tr, "heartbeatPeriod")?.is_some_and(|period| period != 0) {
-+            push_note(
-+                notes,
-+                "transport.heartbeatPeriod has no field in this core and is ignored".into(),
-+            );
++            push_note(notes, || {
++                "transport.heartbeatPeriod has no field in this core and is ignored".into()
++            });
 +        }
 +    }
 +    put(out, "ws-opts", opts);
@@ -1197,10 +1189,9 @@ index 0000000000000000000000000000000000000000..9083e5bcdfb6c769df7051a1c174696e
 +        "permitWithoutStream",
 +    ] {
 +        if field(tr, key).is_some() {
-+            push_note(
-+                notes,
-+                format!("transport.{key} has no field in this core and is ignored"),
-+            );
++            push_note(notes, || {
++                format!("transport.{key} has no field in this core and is ignored")
++            });
 +        }
 +    }
 +    put(out, "grpc-opts", opts);
@@ -1291,12 +1282,11 @@ index 0000000000000000000000000000000000000000..9083e5bcdfb6c769df7051a1c174696e
 +                check_keys(sec, SECURITY_KEYS, "security", notes)?;
 +                for key in SECURITY_KEYS.iter().filter(|key| **key != "type") {
 +                    if field(sec, key).is_some() {
-+                        push_note(
-+                            notes,
++                        push_note(notes, || {
 +                            format!(
 +                                "security.{key} has no effect with security 'none' and is ignored"
-+                            ),
-+                        );
++                            )
++                        });
 +                    }
 +                }
 +            }
@@ -1321,12 +1311,11 @@ index 0000000000000000000000000000000000000000..9083e5bcdfb6c769df7051a1c174696e
 +            strings(sec, "alpn")?;
 +            for key in ["alpn", "insecure", "ech", "minVersion", "maxVersion"] {
 +                if field(sec, key).is_some() {
-+                    push_note(
-+                        notes,
++                    push_note(notes, || {
 +                        format!(
 +                            "security.{key} has no field on a reality node in this core and is ignored"
-+                        ),
-+                    );
++                        )
++                    });
 +                }
 +            }
 +            put(&mut out, "tls", true);
@@ -1970,10 +1959,10 @@ index 0000000000000000000000000000000000000000..036ed2aa16f3e6f501b1717e37aa9c50
 +}
 diff --git a/crates/config/src/ajson/groups/emit.rs b/crates/config/src/ajson/groups/emit.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..327412d59e2bc78560df34da880ae92048bbda67
+index 0000000000000000000000000000000000000000..bc2515733b58357c62336611daf18cad303b5cec
 --- /dev/null
 +++ b/crates/config/src/ajson/groups/emit.rs
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,293 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +
 +use std::collections::HashMap;
@@ -2014,21 +2003,23 @@ index 0000000000000000000000000000000000000000..327412d59e2bc78560df34da880ae920
 +            && !group.members.is_empty()
 +            && group.members.iter().all(|member| is_builtin(member));
 +        if eff.builtin_only && eff.direct && (eff.tainted || is_first) && !direct_case {
-+            report.add(Notice::new(
-+                Kind::Warn(Cause::GroupMembersDropped),
-+                format!("proxy-groups.{}", short(&group.name)),
-+                if is_first && !eff.tainted {
-+                    format!(
-+                        "the first carried group '{}' routes only to DIRECT, so the default route (MATCH) goes direct",
-+                        short(&group.name)
-+                    )
-+                } else {
-+                    format!(
-+                        "every proxy member below group '{}' was dropped; it can only route direct",
-+                        short(&group.name)
-+                    )
-+                },
-+            ));
++            report.add_lazy(true, || {
++                Notice::new(
++                    Kind::Warn(Cause::GroupMembersDropped),
++                    format!("proxy-groups.{}", short(&group.name)),
++                    if is_first && !eff.tainted {
++                        format!(
++                            "the first carried group '{}' routes only to DIRECT, so the default route (MATCH) goes direct",
++                            short(&group.name)
++                        )
++                    } else {
++                        format!(
++                            "every proxy member below group '{}' was dropped; it can only route direct",
++                            short(&group.name)
++                        )
++                    },
++                )
++            });
 +        }
 +        // A group whose proxy members all dropped, leaving only
 +        // built-in policies (DIRECT, REJECT, ...), no longer routes
@@ -2040,29 +2031,31 @@ index 0000000000000000000000000000000000000000..327412d59e2bc78560df34da880ae920
 +            && !group.members.is_empty()
 +            && group.members.iter().all(|member| is_builtin(member))
 +        {
-+            let only = group.members.join(", ");
-+            let verb = if group.members.len() == 1 {
-+                "remains"
-+            } else {
-+                "remain"
-+            };
-+            let direct = if group
-+                .members
-+                .iter()
-+                .any(|member| matches!(member.as_str(), "DIRECT" | "COMPATIBLE"))
-+            {
-+                ", so the group can route direct"
-+            } else {
-+                ""
-+            };
-+            report.add(Notice::new(
-+                Kind::Warn(Cause::GroupMembersDropped),
-+                format!("proxy-groups.{}", short(&group.name)),
-+                format!(
-+                    "every proxy member of group '{}' was dropped; only {only} {verb}{direct}",
-+                    short(&group.name)
-+                ),
-+            ));
++            report.add_lazy(true, || {
++                let only = group.members.join(", ");
++                let verb = if group.members.len() == 1 {
++                    "remains"
++                } else {
++                    "remain"
++                };
++                let direct = if group
++                    .members
++                    .iter()
++                    .any(|member| matches!(member.as_str(), "DIRECT" | "COMPATIBLE"))
++                {
++                    ", so the group can route direct"
++                } else {
++                    ""
++                };
++                Notice::new(
++                    Kind::Warn(Cause::GroupMembersDropped),
++                    format!("proxy-groups.{}", short(&group.name)),
++                    format!(
++                        "every proxy member of group '{}' was dropped; only {only} {verb}{direct}",
++                        short(&group.name)
++                    ),
++                )
++            });
 +        }
 +        let mut out = Map::new();
 +        out.insert("name".into(), json!(group.name));
@@ -9350,10 +9343,10 @@ index 60e371b04fc770a8a6dce269638a46cf852ce177..4a9760163d4378157327950059aac5b2
      );
      schema.insert(
 diff --git a/crates/config/src/share_link/decode.rs b/crates/config/src/share_link/decode.rs
-index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b42f2f0b4 100644
+index d6a1ab8967508c4f2e406013f0d86f17280f5216..b03edea693ec7273755ee52e8e3a9f5e9f3c63ff 100644
 --- a/crates/config/src/share_link/decode.rs
 +++ b/crates/config/src/share_link/decode.rs
-@@ -1,19 +1,95 @@
+@@ -1,19 +1,103 @@
 -use std::collections::HashMap;
 +use std::collections::{HashMap, HashSet};
  
@@ -9398,9 +9391,17 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 +        Notes::default()
 +    }
 +    pub(super) fn push(&mut self, note: String) {
++        self.push_lazy(|| note);
++    }
++    /// Like [`Notes::push`], building the note only if it is
++    /// kept: past the cap the count stays exact but no string
++    /// is formatted for a note nobody will read, which is
++    /// the CPU a hostile subscription of a hundred thousand
++    /// bad lines would otherwise spend per line.
++    pub(super) fn push_lazy(&mut self, make: impl FnOnce() -> String) {
 +        self.total += 1;
 +        if self.kept.len() < MAX_LINK_NOTES {
-+            self.kept.push(note);
++            self.kept.push(make());
 +        }
 +    }
 +    pub(super) fn extend(&mut self, notes: impl IntoIterator<Item = String>) {
@@ -9452,7 +9453,7 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
      let decoded = if bytes.windows(3).any(|window| window == b"://") {
          None
      } else {
-@@ -22,8 +98,21 @@ pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
+@@ -22,8 +106,21 @@ pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
              .and_then(|text| decode_base64_std(text).or_else(|| decode_base64_url(text)))
      };
      let data = decoded.as_deref().unwrap_or(bytes);
@@ -9474,7 +9475,7 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
      for raw in data.split(|&byte| byte == b'\n') {
          let raw = String::from_utf8_lossy(raw);
          let line = raw.trim_end_matches([' ', '\r']);
-@@ -39,14 +128,77 @@ pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
+@@ -39,14 +136,77 @@ pub fn decode_subscription_bytes(bytes: &[u8]) -> Result<Vec<Map>> {
              line,
              &mut names,
              &mut proxies,
@@ -9556,7 +9557,7 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
  }
  
  fn trim_line_breaks(mut bytes: &[u8]) -> &[u8] {
-@@ -76,10 +228,6 @@ pub(super) fn parse_go_bool(value: &str) -> Option<bool> {
+@@ -76,10 +236,6 @@ pub(super) fn parse_go_bool(value: &str) -> Option<bool> {
      }
  }
  
@@ -9567,7 +9568,7 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
  pub(super) fn split_alpn(value: &str) -> Value {
      Value::Array(value.split(',').map(text).collect())
  }
-@@ -96,297 +244,303 @@ pub(super) fn insert_alpn(map: &mut Map, value: &str) {
+@@ -96,297 +252,341 @@ pub(super) fn insert_alpn(map: &mut Map, value: &str) {
      }
  }
  
@@ -9604,12 +9605,19 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 +    let mut listed = 0usize;
 +    let mut seen: HashSet<&str> = HashSet::new();
 +    let mut suppressed = 0usize;
-+    let mut push = |notes: &mut Notes, note: String| {
-+        if listed < MAX_QUERY_NOTES {
-+            listed += 1;
-+            notes.push(note);
++    // Lazy, like `Notes::push_lazy`: past either cap the
++    // counts stay exact and no note string is formatted.
++    fn push(
++        listed: &mut usize,
++        suppressed: &mut usize,
++        notes: &mut Notes,
++        make: impl FnOnce() -> String,
++    ) {
++        if *listed < MAX_QUERY_NOTES {
++            *listed += 1;
++            notes.push_lazy(make);
 +        } else {
-+            suppressed += 1;
++            *suppressed += 1;
          }
 -        "tuic" => decode_tuic(scheme, line, names, out),
 -        "trojan" => decode_trojan(scheme, line, names, out),
@@ -9619,25 +9627,19 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 -        "ssr" => decode_ssr(scheme, body, names, out),
 -        "socks" | "socks5" | "socks5h" | "http" | "https" => {
 -            decode_socks_http(scheme, line, names, out);
-+    };
++    }
 +    for (key, _) in &link.query {
 +        if !known.contains(&key.as_str()) {
 +            if !seen.contains(key.as_str()) {
-+                push(
-+                    notes,
-+                    format!("{scheme} link query key '{key}' is ignored by this core"),
-+                );
++                push(&mut listed, &mut suppressed, notes, || {
++                    format!("{scheme} link query key '{key}' is ignored by this core")
++                });
 +            }
 +        } else if seen.contains(key.as_str()) && !repeatable.contains(&key.as_str()) {
-+            push(
-+                notes,
-+                format!("{scheme} link query repeats '{key}'; the first value is used"),
-+            );
-         }
--        "anytls" => plain_url::anytls(line, names, out),
--        "naive+https" | "naive+quic" => plain_url::naive(scheme, line, names, out),
--        "mierus" => decode_mieru(line, names, out),
--        _ => {}
++            push(&mut listed, &mut suppressed, notes, || {
++                format!("{scheme} link query repeats '{key}'; the first value is used")
++            });
++        }
 +        seen.insert(key.as_str());
 +    }
 +    // Alias spellings of one setting, disagreeing: the reader
@@ -9661,25 +9663,25 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 +    ];
 +    for group in ALIASES {
 +        if let Some(names) = disagreeing_aliases(link, known, group) {
-+            push(
-+                notes,
++            push(&mut listed, &mut suppressed, notes, || {
 +                format!(
 +                    "{scheme} link aliases {} disagree; one spelling wins",
 +                    names.join("/")
-+                ),
-+            );
-+        }
++                )
++            });
+         }
+-        "anytls" => plain_url::anytls(line, names, out),
+-        "naive+https" | "naive+quic" => plain_url::naive(scheme, line, names, out),
+-        "mierus" => decode_mieru(line, names, out),
+-        _ => {}
 +    }
 +    if suppressed > 0 {
-+        notes.push(format!(
-+            "{scheme} link has {suppressed} more query notes that are not listed"
-+        ));
++        notes.push_lazy(|| {
++            format!("{scheme} link has {suppressed} more query notes that are not listed")
++        });
 +    }
 +    if !link.path.is_empty() && link.path != "/" && !known.contains(&"@path") {
-+        notes.push(format!(
-+            "{scheme} link path '{}' is ignored by this core",
-+            link.path
-+        ));
++        notes.push_lazy(|| format!("{scheme} link path '{}' is ignored by this core", link.path));
      }
  }
  
@@ -9806,12 +9808,7 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 +                .filter(|ch| ch.is_ascii_hexdigit())
 +                .collect::<String>()
 +                .to_ascii_lowercase()
-         }
--        map.insert("realm-opts".into(), Value::Object(opts));
--        insert_text(&mut map, "password", link.get("auth"));
--    } else if let Some(user) = &link.user {
--        let auth = super::urlx::user_text(user, link.password.as_deref());
--        insert_text(&mut map, "password", &auth);
++        }
 +        Some("up" | "down") => {
 +            let bare = value
 +                .strip_suffix(" Mbps")
@@ -9823,7 +9820,12 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 +                Ok(rate) if rate.is_finite() => format!("{rate}"),
 +                _ => value.to_string(),
 +            }
-+        }
+         }
+-        map.insert("realm-opts".into(), Value::Object(opts));
+-        insert_text(&mut map, "password", link.get("auth"));
+-    } else if let Some(user) = &link.user {
+-        let auth = super::urlx::user_text(user, link.password.as_deref());
+-        insert_text(&mut map, "password", &auth);
 +        _ => match value.to_ascii_lowercase().as_str() {
 +            "1" | "true" | "yes" | "on" => "true".to_string(),
 +            "0" | "false" | "no" | "off" => "false".to_string(),
@@ -9873,9 +9875,9 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 +            _ => None,
 +        }) {
 +            Some(flag) => return Some(flag),
-+            None => notes.push(format!(
-+                "{scheme} link '{key}={value}' is not a boolean and is ignored"
-+            )),
++            None => notes.push_lazy(|| {
++                format!("{scheme} link '{key}={value}' is not a boolean and is ignored")
++            }),
          }
      }
 -    insert_text(
@@ -9907,16 +9909,28 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 +/// Duplicate keys in a JSON text serde_json is about to read
 +/// last-wins (a vmess document, an xhttp `extra`): noted, so
 +/// the differential with the ajson reader's first-wins is said
-+/// aloud instead of silently picking the other value. A light
-+/// scan, not a second parse: the text is already known to be
-+/// well-formed JSON, so only object key positions matter.
++/// aloud instead of silently picking the other value. Every
++/// nested object is scanned, and the note names the key by
++/// its path (`downloadSettings.xhttpSettings.extra.xmux`),
++/// so a repeat inside a nested `extra` is neither missed
++/// nor swallowed by a same-named repeat at the top level.
++/// A light scan, not a second parse: the text is already
++/// known to be well-formed JSON, so only object key
++/// positions matter.
 +pub(super) fn note_duplicate_json_keys(text: &str, scheme: &str, what: &str, notes: &mut Notes) {
 +    enum Frame {
 +        Object {
 +            keys: HashSet<String>,
 +            expecting_key: bool,
++            /// Dotted path of this object, empty at the top.
++            path: String,
++            /// The key whose value is being read, for the
++            /// path of a nested object or array.
++            pending: Option<String>,
 +        },
-+        Array,
++        Array {
++            path: String,
++        },
      }
 -    let remarks = if link.fragment.is_empty() {
 -        format!("{}:{}", link.host, link.port)
@@ -9936,17 +9950,55 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 -        username = parts.first().copied().unwrap_or_default().to_string();
 -        if parts.len() == 2 {
 -            password = parts.get(1).copied().unwrap_or_default().to_string();
++    impl Frame {
++        fn child_path(&self) -> String {
++            match self {
++                Frame::Object { path, pending, .. } => match pending {
++                    Some(key) if path.is_empty() => key.clone(),
++                    Some(key) => format!("{path}.{key}"),
++                    None => path.clone(),
++                },
++                Frame::Array { path } => path.clone(),
++            }
+         }
+     }
+-    let kind = if matches!(scheme, "http" | "https") {
+-        "http"
+-    } else {
+-        "socks5"
+-    };
+-    let mut map = into_map(json!({
+-        "name": unique_name(names, &remarks),
+-        "type": kind,
+-        "server": link.host,
+-        "port": link.port,
+-        "username": username,
+-        "password": password,
+-        "skip-cert-verify": true,
+-    }));
+-    if scheme == "https" {
+-        map.insert("tls".into(), Value::Bool(true));
+-    }
+-    out.push(map);
 +    let bytes = text.as_bytes();
 +    let mut stack: Vec<Frame> = Vec::new();
 +    let mut listed: Vec<String> = Vec::new();
 +    let mut at = 0usize;
 +    while let Some(&byte) = bytes.get(at) {
 +        match byte {
-+            b'{' => stack.push(Frame::Object {
-+                keys: HashSet::new(),
-+                expecting_key: true,
-+            }),
-+            b'[' => stack.push(Frame::Array),
++            b'{' => {
++                let path = stack.last().map_or_else(String::new, Frame::child_path);
++                stack.push(Frame::Object {
++                    keys: HashSet::new(),
++                    expecting_key: true,
++                    path,
++                    pending: None,
++                });
++            }
++            b'[' => {
++                let path = stack.last().map_or_else(String::new, Frame::child_path);
++                stack.push(Frame::Array { path });
++            }
 +            b'}' | b']' => {
 +                stack.pop();
 +            }
@@ -9969,46 +10021,36 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 +                if let Some(Frame::Object {
 +                    keys,
 +                    expecting_key,
++                    path,
++                    pending,
 +                }) = stack.last_mut()
 +                    && *expecting_key
 +                {
 +                    *expecting_key = false;
 +                    if let Some(token) = text.get(start..=at.min(text.len().saturating_sub(1)))
 +                        && let Ok(key) = serde_json::from_str::<String>(token)
-+                        && !keys.insert(key.clone())
-+                        && !listed.contains(&key)
-+                        && listed.len() < 20
 +                    {
-+                        listed.push(key);
++                        if !keys.insert(key.clone()) && listed.len() < 20 {
++                            let named = if path.is_empty() {
++                                key.clone()
++                            } else {
++                                format!("{path}.{key}")
++                            };
++                            if !listed.contains(&named) {
++                                listed.push(named);
++                            }
++                        }
++                        *pending = Some(key);
 +                    }
 +                }
 +            }
 +            _ => {}
-         }
++        }
 +        at += 1;
-     }
--    let kind = if matches!(scheme, "http" | "https") {
--        "http"
--    } else {
--        "socks5"
--    };
--    let mut map = into_map(json!({
--        "name": unique_name(names, &remarks),
--        "type": kind,
--        "server": link.host,
--        "port": link.port,
--        "username": username,
--        "password": password,
--        "skip-cert-verify": true,
--    }));
--    if scheme == "https" {
--        map.insert("tls".into(), Value::Bool(true));
++    }
 +    for key in listed {
-+        notes.push(format!(
-+            "{scheme} link {what} repeats '{key}'; the last value is used"
-+        ));
-     }
--    out.push(map);
++        notes.push_lazy(|| format!("{scheme} link {what} repeats '{key}'; the last value is used"));
++    }
  }
  
 -fn split_hysteria2_ports(line: &str) -> (String, String) {
@@ -10026,7 +10068,11 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 -    };
 -    if auth.contains(']') {
 -        return (line.to_string(), String::new());
--    }
++pub(super) fn into_map(value: Value) -> Map {
++    match value {
++        Value::Object(map) => map,
++        _ => Map::new(),
+     }
 -    let Some(colon) = auth.rfind(':') else {
 -        return (line.to_string(), String::new());
 -    };
@@ -10038,11 +10084,7 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 -    let first = ports.split([',', '-']).next().unwrap_or_default();
 -    if first.is_empty() {
 -        return (line.to_string(), String::new());
-+pub(super) fn into_map(value: Value) -> Map {
-+    match value {
-+        Value::Object(map) => map,
-+        _ => Map::new(),
-     }
+-    }
 -    (
 -        format!("{head}{userinfo}{host}:{first}{tail}"),
 -        ports.to_string(),
@@ -10123,22 +10165,20 @@ index d6a1ab8967508c4f2e406013f0d86f17280f5216..909aa7f164c33c8a70bc5c2028d87f4b
 +                map.insert("name".into(), text(&unique_name(names, &name)));
 +                out.push(map);
 +            }
-+            None => notes.push("nowhere link could not be read and is skipped".to_string()),
++            None => notes.push_lazy(|| "nowhere link could not be read and is skipped".to_string()),
 +        },
 +        "anytls" => plain_url::anytls(line, names, out, notes),
 +        "naive+https" | "naive+quic" => plain_url::naive(scheme, line, names, out, notes),
 +        "mierus" => decode_mieru(line, names, out, notes),
-+        _ => notes.push(format!(
-+            "share link scheme '{scheme}' is ignored by this core"
-+        )),
++        _ => notes.push_lazy(|| format!("share link scheme '{scheme}' is ignored by this core")),
      }
  }
 diff --git a/crates/config/src/share_link/decode/hysteria.rs b/crates/config/src/share_link/decode/hysteria.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..11355fec1ed1d6f6bd6cfb27041ba69fc51c0cfd
+index 0000000000000000000000000000000000000000..245af31e6a8016391b57f3417a5672462c4283fe
 --- /dev/null
 +++ b/crates/config/src/share_link/decode/hysteria.rs
-@@ -0,0 +1,346 @@
+@@ -0,0 +1,345 @@
 +use std::collections::HashMap;
 +
 +use serde_json::{Value, json};
@@ -10215,9 +10255,9 @@ index 0000000000000000000000000000000000000000..11355fec1ed1d6f6bd6cfb27041ba69f
 +fn hy2_rate(link: &Link, plain: &str, mbps: &str, notes: &mut Notes) -> String {
 +    let (plain_value, mbps_value) = (link.get(plain), link.get(mbps));
 +    if !plain_value.is_empty() && !mbps_value.is_empty() {
-+        notes.push(format!(
-+            "hysteria2 link carries both '{plain}' and '{mbps}'; '{plain}' is used"
-+        ));
++        notes.push_lazy(|| {
++            format!("hysteria2 link carries both '{plain}' and '{mbps}'; '{plain}' is used")
++        });
 +        return plain_value.to_string();
 +    }
 +    if !plain_value.is_empty() {
@@ -10229,9 +10269,9 @@ index 0000000000000000000000000000000000000000..11355fec1ed1d6f6bd6cfb27041ba69f
 +    match mbps_value.parse::<f64>() {
 +        Ok(rate) if rate >= 0.0 => format!("{mbps_value} Mbps"),
 +        _ => {
-+            notes.push(format!(
-+                "hysteria2 link '{mbps}={mbps_value}' is not a rate and is ignored"
-+            ));
++            notes.push_lazy(|| {
++                format!("hysteria2 link '{mbps}={mbps_value}' is not a rate and is ignored")
++            });
 +            String::new()
 +        }
 +    }
@@ -10278,10 +10318,7 @@ index 0000000000000000000000000000000000000000..11355fec1ed1d6f6bd6cfb27041ba69f
 +        notes,
 +    );
 +    if !realm && !link.path.is_empty() && link.path != "/" {
-+        notes.push(format!(
-+            "{scheme} link path '{}' is ignored by this core",
-+            link.path
-+        ));
++        notes.push_lazy(|| format!("{scheme} link path '{}' is ignored by this core", link.path));
 +    }
 +    let mut map = into_map(json!({
 +        "name": unique_name(names, &link.fragment),
@@ -10337,18 +10374,18 @@ index 0000000000000000000000000000000000000000..11355fec1ed1d6f6bd6cfb27041ba69f
 +            continue;
 +        }
 +        if link.get("obfs") != "gecko" {
-+            notes.push(format!(
-+                "hysteria2 link '{key}' only applies to gecko obfs and is ignored"
-+            ));
++            notes.push_lazy(|| {
++                format!("hysteria2 link '{key}' only applies to gecko obfs and is ignored")
++            });
 +            continue;
 +        }
 +        match value.parse::<u32>() {
 +            Ok(size) if size > 0 => {
 +                map.insert(field.into(), json!(size));
 +            }
-+            _ => notes.push(format!(
-+                "hysteria2 link '{key}={value}' is not a packet size and is ignored"
-+            )),
++            _ => notes.push_lazy(|| {
++                format!("hysteria2 link '{key}={value}' is not a packet size and is ignored")
++            }),
 +        }
 +    }
 +    if realm {
@@ -10444,10 +10481,12 @@ index 0000000000000000000000000000000000000000..11355fec1ed1d6f6bd6cfb27041ba69f
 +    if let Ok(interval) = link.get("heartbeat_interval").parse::<u64>() {
 +        map.insert("heartbeat-interval".into(), json!(interval));
 +    } else if !link.get("heartbeat_interval").is_empty() {
-+        notes.push(format!(
-+            "tuic link 'heartbeat_interval={}' is not a number and is ignored",
-+            link.get("heartbeat_interval")
-+        ));
++        notes.push_lazy(|| {
++            format!(
++                "tuic link 'heartbeat_interval={}' is not a number and is ignored",
++                link.get("heartbeat_interval")
++            )
++        });
 +    }
 +    out.push(map);
 +}
@@ -10487,10 +10526,10 @@ index 0000000000000000000000000000000000000000..11355fec1ed1d6f6bd6cfb27041ba69f
 +}
 diff --git a/crates/config/src/share_link/decode/socks.rs b/crates/config/src/share_link/decode/socks.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..084b565305283af2f538c19c9971c407665b8444
+index 0000000000000000000000000000000000000000..29934bf66f745e0008a3c8b01be9aa7ba0239bb5
 --- /dev/null
 +++ b/crates/config/src/share_link/decode/socks.rs
-@@ -0,0 +1,255 @@
+@@ -0,0 +1,257 @@
 +use std::collections::HashMap;
 +
 +use serde_json::{Value, json};
@@ -10556,9 +10595,9 @@ index 0000000000000000000000000000000000000000..084b565305283af2f538c19c9971c407
 +        "socks5"
 +    };
 +    if scheme == "socks5h" {
-+        notes.push(
-+            "socks5h link reads as socks5; hostnames resolve at the proxy either way".to_string(),
-+        );
++        notes.push_lazy(|| {
++            "socks5h link reads as socks5; hostnames resolve at the proxy either way".to_string()
++        });
 +    }
 +    let mut map = into_map(json!({
 +        "name": unique_name(names, &remarks),
@@ -10589,9 +10628,11 @@ index 0000000000000000000000000000000000000000..084b565305283af2f538c19c9971c407
 +        if scheme == "https" {
 +            map.insert("skip-cert-verify".into(), Value::Bool(insecure));
 +        } else if insecure {
-+            notes.push(format!(
-+                "{scheme} link asks to skip certificate verification but dials no TLS; ignored"
-+            ));
++            notes.push_lazy(|| {
++                format!(
++                    "{scheme} link asks to skip certificate verification but dials no TLS; ignored"
++                )
++            });
 +        }
 +    }
 +    let sni = ["sni", "peer", "servername"]
@@ -10603,7 +10644,7 @@ index 0000000000000000000000000000000000000000..084b565305283af2f538c19c9971c407
 +        if scheme == "https" {
 +            map.insert("sni".into(), text(sni));
 +        } else {
-+            notes.push(format!("{scheme} link 'sni' dials no TLS and is ignored"));
++            notes.push_lazy(|| format!("{scheme} link 'sni' dials no TLS and is ignored"));
 +        }
 +    }
 +    let fingerprint = ["fingerprint", "pcs", "hpkp"]
@@ -10615,16 +10656,14 @@ index 0000000000000000000000000000000000000000..084b565305283af2f538c19c9971c407
 +        if scheme == "https" {
 +            map.insert("fingerprint".into(), text(fingerprint));
 +        } else {
-+            notes.push(format!(
-+                "{scheme} link 'fingerprint' dials no TLS and is ignored"
-+            ));
++            notes.push_lazy(|| format!("{scheme} link 'fingerprint' dials no TLS and is ignored"));
 +        }
 +    }
 +    // Plain-TLS nodes in this core take no ALPN, client
 +    // fingerprint or ECH; saying so beats dropping them.
 +    for key in ["alpn", "fp", "ech"] {
 +        if !link.get(key).is_empty() {
-+            notes.push(format!(
++            notes.push_lazy(|| format!(
 +                "{scheme} link '{key}' has no field on a plain-TLS node in this core and is ignored"
 +            ));
 +        }
@@ -10676,7 +10715,7 @@ index 0000000000000000000000000000000000000000..084b565305283af2f538c19c9971c407
 +    notes: &mut Notes,
 +) {
 +    let Some(link) = Link::parse(line) else {
-+        notes.push("mierus link could not be parsed and is ignored".to_string());
++        notes.push_lazy(|| "mierus link could not be parsed and is ignored".to_string());
 +        return;
 +    };
 +    note_query(
@@ -10694,7 +10733,7 @@ index 0000000000000000000000000000000000000000..084b565305283af2f538c19c9971c407
 +        notes,
 +    );
 +    if link.host.is_empty() {
-+        notes.push("mierus link has no host and is ignored".to_string());
++        notes.push_lazy(|| "mierus link has no host and is ignored".to_string());
 +        return;
 +    }
 +    let mut base = link.fragment.clone();
@@ -10707,12 +10746,14 @@ index 0000000000000000000000000000000000000000..084b565305283af2f538c19c9971c407
 +    let ports = link.all("port");
 +    let protocols = link.all("protocol");
 +    if ports.is_empty() || ports.len() != protocols.len() {
-+        notes.push(format!(
-+            "mierus link spells {} port(s) and {} protocol(s); they must pair up, \
++        notes.push_lazy(|| {
++            format!(
++                "mierus link spells {} port(s) and {} protocol(s); they must pair up, \
 +             so the link is ignored",
-+            ports.len(),
-+            protocols.len()
-+        ));
++                ports.len(),
++                protocols.len()
++            )
++        });
 +        return;
 +    }
 +    for (port, protocol) in ports.iter().zip(&protocols) {
@@ -10733,9 +10774,9 @@ index 0000000000000000000000000000000000000000..084b565305283af2f538c19c9971c407
 +                    map.insert("port".into(), json!(number));
 +                }
 +                Err(_) => {
-+                    notes.push(format!(
-+                        "mierus link port '{port}' is not a port and that entry is ignored"
-+                    ));
++                    notes.push_lazy(|| {
++                        format!("mierus link port '{port}' is not a port and that entry is ignored")
++                    });
 +                    continue;
 +                }
 +            }
@@ -11861,7 +11902,7 @@ index 98018ec3d25252fdcd8675005b15364aebb7530a..539350f4bb9e2f7523a6aa745526c1e3
  #[cfg(test)]
  mod tests;
 diff --git a/crates/config/src/share_link/plain_url.rs b/crates/config/src/share_link/plain_url.rs
-index 100a9e5d8840b70254fc543babd0582bf18191af..c0b9f8ebd89a4e688110f4fcadb4e19e4dbfa3aa 100644
+index 100a9e5d8840b70254fc543babd0582bf18191af..0e71e086dd482d07295d523ce33690db745d0ee8 100644
 --- a/crates/config/src/share_link/plain_url.rs
 +++ b/crates/config/src/share_link/plain_url.rs
 @@ -2,7 +2,7 @@ use std::collections::HashMap;
@@ -11967,9 +12008,9 @@ index 100a9e5d8840b70254fc543babd0582bf18191af..c0b9f8ebd89a4e688110f4fcadb4e19e
 +            Ok(number) => {
 +                map.insert(field.into(), Value::from(number));
 +            }
-+            Err(_) => notes.push(format!(
-+                "anytls link '{field}={value}' is not a number and is ignored"
-+            )),
++            Err(_) => notes.push_lazy(|| {
++                format!("anytls link '{field}={value}' is not a number and is ignored")
++            }),
 +        }
 +    }
 +    out.push(map);
@@ -11993,15 +12034,15 @@ index 100a9e5d8840b70254fc543babd0582bf18191af..c0b9f8ebd89a4e688110f4fcadb4e19e
 +        notes,
 +    );
 +    if !link.get("padding").is_empty() {
-+        notes.push(format!(
-+            "{scheme} link 'padding' is negotiated with the server and is ignored"
-+        ));
++        notes.push_lazy(|| {
++            format!("{scheme} link 'padding' is negotiated with the server and is ignored")
++        });
 +    }
      if link.host.is_empty() {
          return;
      }
 diff --git a/crates/config/src/share_link/shadowsocks.rs b/crates/config/src/share_link/shadowsocks.rs
-index 7812148bedfb582058150aedb7ab972b709f5e5b..bdbd89add5f21c4fc6f099a19b3ddb662e929f7b 100644
+index 7812148bedfb582058150aedb7ab972b709f5e5b..77e8ca4f29a78b7daccdb1269064e94762d06c1d 100644
 --- a/crates/config/src/share_link/shadowsocks.rs
 +++ b/crates/config/src/share_link/shadowsocks.rs
 @@ -2,7 +2,7 @@ use std::collections::HashMap;
@@ -12035,21 +12076,19 @@ index 7812148bedfb582058150aedb7ab972b709f5e5b..bdbd89add5f21c4fc6f099a19b3ddb66
      if link.get("udp-over-tcp") == "true" || link.get("uot") == "1" {
          map.insert("udp-over-tcp".into(), Value::Bool(true));
      }
-@@ -111,7 +119,12 @@ pub(super) fn decode_ss(
+@@ -111,7 +119,10 @@ pub(super) fn decode_ss(
                  "plugin-opts".into(),
                  json!({"mode": get("obfs"), "host": get("obfs-host")}),
              );
 -        } else if plugin_name.contains("v2ray-plugin") {
 +        } else if !plugin_name.contains("v2ray-plugin") {
-+            notes.push(format!(
-+                "ss link plugin '{plugin_name}' is ignored by this core"
-+            ));
++            notes.push_lazy(|| format!("ss link plugin '{plugin_name}' is ignored by this core"));
 +        }
 +        if plugin_name.contains("v2ray-plugin") {
              let mode = if get("mode").is_empty() {
                  get("obfs")
              } else {
-@@ -147,6 +160,7 @@ pub(super) fn decode_ssr(
+@@ -147,6 +158,7 @@ pub(super) fn decode_ssr(
      body: &str,
      names: &mut HashMap<String, u32>,
      out: &mut Vec<Map>,
@@ -12057,7 +12096,7 @@ index 7812148bedfb582058150aedb7ab972b709f5e5b..bdbd89add5f21c4fc6f099a19b3ddb66
  ) {
      let Some(decoded) = try_decode_base64(body).and_then(|b| String::from_utf8(b).ok()) else {
          return;
-@@ -182,5 +196,15 @@ pub(super) fn decode_ssr(
+@@ -182,5 +194,13 @@ pub(super) fn decode_ssr(
      }));
      insert_text(&mut map, "obfs-param", &get("obfsparam"));
      insert_text(&mut map, "protocol-param", &get("protoparam"));
@@ -12066,15 +12105,13 @@ index 7812148bedfb582058150aedb7ab972b709f5e5b..bdbd89add5f21c4fc6f099a19b3ddb66
 +            key.as_str(),
 +            "obfsparam" | "protoparam" | "remarks" | "group"
 +        ) {
-+            notes.push(format!(
-+                "ssr link query key '{key}' is ignored by this core"
-+            ));
++            notes.push_lazy(|| format!("ssr link query key '{key}' is ignored by this core"));
 +        }
 +    }
      out.push(map);
  }
 diff --git a/crates/config/src/share_link/tests.rs b/crates/config/src/share_link/tests.rs
-index 28846bfaeeefcee4efa1a2f18c0cac449aa357be..fb17b36b5fcc0b4f3eb44280f6df473663f862d3 100644
+index 28846bfaeeefcee4efa1a2f18c0cac449aa357be..5a5b62683a44e6fae37cd6382e3e280f60d6b57b 100644
 --- a/crates/config/src/share_link/tests.rs
 +++ b/crates/config/src/share_link/tests.rs
 @@ -342,8 +342,6 @@ fn links_leave_out_what_no_link_carries() {
@@ -12142,7 +12179,7 @@ index 28846bfaeeefcee4efa1a2f18c0cac449aa357be..fb17b36b5fcc0b4f3eb44280f6df4736
          &[
              ("name", "naive"),
              ("type", "naive"),
-@@ -778,3 +816,653 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query()
+@@ -778,3 +816,705 @@ fn a_bad_query_pair_is_skipped_or_refuses_the_link_as_mihomo_reads_that_query()
      assert_eq!(ssr("remarks=bm9kZQ")[0]["name"], "node");
      assert!(ssr("remarks=bm9kZQ&bad=%zz").is_empty());
  }
@@ -12703,6 +12740,56 @@ index 28846bfaeeefcee4efa1a2f18c0cac449aa357be..fb17b36b5fcc0b4f3eb44280f6df4736
 +            .any(|note| note.contains("xhttp extra repeats 'xPaddingBytes'")),
 +        "{notes:?}"
 +    );
++    // A repeat inside downloadSettings' nested xhttpSettings
++    // extra is noted by path, and a same-named repeat at the
++    // top level does not swallow it.
++    let extra = super::urlx::escape(
++        r#"{"xmux":{"maxConcurrency":1},"xmux":{"maxConcurrency":2},"downloadSettings":{"address":"dl.example","port":8443,"xhttpSettings":{"extra":{"xmux":{"maxConcurrency":3},"xmux":{"maxConcurrency":4}}}}}"#,
++        super::urlx::EscapeMode::Query,
++    );
++    let (_, notes) = decode_link_with_notes(&format!(
++        "vless://u@x.example:443?type=xhttp&path=/x&extra={extra}#n"
++    ));
++    assert!(
++        notes
++            .iter()
++            .any(|note| note.contains("xhttp extra repeats 'xmux'; the last value is used")),
++        "{notes:?}"
++    );
++    assert!(
++        notes.iter().any(|note| note.contains(
++            "repeats 'downloadSettings.xhttpSettings.extra.xmux'; the last value is used"
++        )),
++        "{notes:?}"
++    );
++    // A repeated query key reads first-wins, and the note
++    // says which value dials.
++    let (proxies, notes) =
++        decode_link_with_notes("https://h.example?sni=first.example&sni=second.example#n");
++    assert_eq!(proxies[0]["sni"], "first.example", "{proxies:?}");
++    assert!(
++        notes
++            .iter()
++            .any(|note| note.contains("query repeats 'sni'; the first value is used")),
++        "{notes:?}"
++    );
++}
++
++#[test]
++fn notes_past_the_cap_are_counted_without_formatting() {
++    use std::cell::Cell;
++    let mut notes = super::decode::Notes::new();
++    let built = Cell::new(0usize);
++    for at in 0..(super::decode::MAX_LINK_NOTES + 37) {
++        notes.push_lazy(|| {
++            built.set(built.get() + 1);
++            format!("note {at}")
++        });
++    }
++    // Kept notes were built, past-cap notes were only counted.
++    assert_eq!(built.get(), super::decode::MAX_LINK_NOTES);
++    assert_eq!(notes.kept().len(), super::decode::MAX_LINK_NOTES);
++    assert_eq!(notes.total(), super::decode::MAX_LINK_NOTES + 37);
 +}
 +
 +#[test]
@@ -12718,10 +12805,12 @@ index 28846bfaeeefcee4efa1a2f18c0cac449aa357be..fb17b36b5fcc0b4f3eb44280f6df4736
 +    assert_eq!(proxies.len(), 5001);
 +    let warnings = report.read(crate::report::Platform::TARGET);
 +    assert!(warnings.len() <= 201, "{}", warnings.len());
++    // 5000 notes, 200 kept: the remainder is exact, not a
++    // rounded or capped figure.
 +    assert!(
-+        warnings
-+            .iter()
-+            .any(|w| w.message().contains("more share-link notes are not listed")),
++        warnings.iter().any(|w| w
++            .message()
++            .contains("and 4800 more share-link notes are not listed")),
 +        "{warnings:?}"
 +    );
 +}
@@ -12797,10 +12886,23 @@ index 28846bfaeeefcee4efa1a2f18c0cac449aa357be..fb17b36b5fcc0b4f3eb44280f6df4736
 +    }
 +}
 diff --git a/crates/config/src/share_link/urlx.rs b/crates/config/src/share_link/urlx.rs
-index a5fe34faae1f12c856fc94072dc15baa924af5c2..c346f613e58c5c472472f9036dd97e03088bd5e5 100644
+index a5fe34faae1f12c856fc94072dc15baa924af5c2..0821f0c5ee497b526d8f5ff41d4a7edf00805318 100644
 --- a/crates/config/src/share_link/urlx.rs
 +++ b/crates/config/src/share_link/urlx.rs
-@@ -277,7 +277,10 @@ pub fn escape(text: &str, mode: EscapeMode) -> String {
+@@ -195,6 +195,12 @@ impl Link {
+         })
+     }
+ 
++    /// The first value written for `key`: a repeated query key
++    /// reads first-wins here (the ajson reader's reading, and
++    /// the opposite of the last-wins JSON texts), and
++    /// `note_query` says so in the report for every key a
++    /// decoder reads once. `all` is for keys that repeat by
++    /// design.
+     pub fn get(&self, key: &str) -> &str {
+         self.query
+             .iter()
+@@ -277,7 +283,10 @@ pub fn escape(text: &str, mode: EscapeMode) -> String {
          if keep {
              out.push(char::from(byte));
          } else if byte == b' ' && mode == EscapeMode::Query {
@@ -12813,7 +12915,7 @@ index a5fe34faae1f12c856fc94072dc15baa924af5c2..c346f613e58c5c472472f9036dd97e03
              out.push_str(&format!("%{byte:02X}"));
          }
 diff --git a/crates/config/src/share_link/v2ray.rs b/crates/config/src/share_link/v2ray.rs
-index 2b7ae0e19a2c2bf06b006a38fa271d5e438e5812..dcf54e26037702b1858c7a1fb34d30ae14f5f3da 100644
+index 2b7ae0e19a2c2bf06b006a38fa271d5e438e5812..4e85d9c085219f88efe70b4fe24bb155d8547415 100644
 --- a/crates/config/src/share_link/v2ray.rs
 +++ b/crates/config/src/share_link/v2ray.rs
 @@ -2,7 +2,10 @@ use std::collections::HashMap;
@@ -12828,7 +12930,7 @@ index 2b7ae0e19a2c2bf06b006a38fa271d5e438e5812..dcf54e26037702b1858c7a1fb34d30ae
  use super::urlx::{Link, PathRef, try_decode_base64, unique_name};
  use crate::Map;
  use crate::error::{ConfigError, Result};
-@@ -38,6 +41,43 @@ fn grpc_opts(service_name: impl Into<Value>) -> Value {
+@@ -38,6 +41,45 @@ fn grpc_opts(service_name: impl Into<Value>) -> Value {
      json!({"grpc-service-name": service_name.into()})
  }
  
@@ -12850,29 +12952,31 @@ index 2b7ae0e19a2c2bf06b006a38fa271d5e438e5812..dcf54e26037702b1858c7a1fb34d30ae
 +            opts.insert("config".into(), text(ech));
 +            proxy.insert("ech-opts".into(), Value::Object(opts));
 +        } else {
-+            notes.push(format!(
-+                "{scheme} link 'ech' is not a base64 ECH config and is ignored"
-+            ));
++            notes.push_lazy(|| {
++                format!("{scheme} link 'ech' is not a base64 ECH config and is ignored")
++            });
 +        }
 +    }
 +    for key in ["minVersion", "maxVersion"] {
 +        if !link.get(key).is_empty() {
-+            notes.push(format!(
-+                "{scheme} link '{key}' has no field in this core and is ignored"
-+            ));
++            notes.push_lazy(|| {
++                format!("{scheme} link '{key}' has no field in this core and is ignored")
++            });
 +        }
 +    }
 +    if !link.get("authority").is_empty() {
-+        notes.push(format!(
-+            "{scheme} link 'authority' has no field on a gRPC node in this core and is ignored"
-+        ));
++        notes.push_lazy(|| {
++            format!(
++                "{scheme} link 'authority' has no field on a gRPC node in this core and is ignored"
++            )
++        });
 +    }
 +}
 +
  fn client_fingerprint(link: &Link) -> &str {
      match link.get("fp") {
          "" => "chrome",
-@@ -69,29 +109,69 @@ pub(super) fn decode_trojan(
+@@ -69,29 +111,69 @@ pub(super) fn decode_trojan(
      line: &str,
      names: &mut HashMap<String, u32>,
      out: &mut Vec<Map>,
@@ -12946,7 +13050,7 @@ index 2b7ae0e19a2c2bf06b006a38fa271d5e438e5812..dcf54e26037702b1858c7a1fb34d30ae
              apply_httpupgrade(&mut map, &mut opts, &network);
              map.insert("ws-opts".into(), Value::Object(opts));
          }
-@@ -110,15 +190,51 @@ pub(super) fn decode_vless(
+@@ -110,15 +192,51 @@ pub(super) fn decode_vless(
      line: &str,
      names: &mut HashMap<String, u32>,
      out: &mut Vec<Map>,
@@ -12999,7 +13103,7 @@ index 2b7ae0e19a2c2bf06b006a38fa271d5e438e5812..dcf54e26037702b1858c7a1fb34d30ae
          return;
      }
      insert_text(&mut map, "flow", &link.get("flow").to_lowercase());
-@@ -131,6 +247,7 @@ fn v_share_link(
+@@ -131,6 +249,7 @@ fn v_share_link(
      link: &Link,
      scheme: &str,
      proxy: &mut Map,
@@ -13007,15 +13111,13 @@ index 2b7ae0e19a2c2bf06b006a38fa271d5e438e5812..dcf54e26037702b1858c7a1fb34d30ae
  ) -> Result<()> {
      proxy.insert("name".into(), text(&unique_name(names, &link.fragment)));
      if link.host.is_empty() {
-@@ -152,6 +269,12 @@ fn v_share_link(
+@@ -152,6 +271,10 @@ fn v_share_link(
          insert_text(proxy, "fingerprint", link.get("pcs"));
      }
      insert_text(proxy, "servername", link.get("sni"));
 +    apply_link_tls(proxy, link, scheme, notes);
 +    if !link.get("fp").is_empty() && !(security.ends_with("tls") || security == "reality") {
-+        notes.push(format!(
-+            "{scheme} link 'fp' without TLS security is ignored"
-+        ));
++        notes.push_lazy(|| format!("{scheme} link 'fp' without TLS security is ignored"));
 +    }
      if !link.get("pbk").is_empty() {
          let mut reality =
@@ -14025,7 +14127,7 @@ index 066d183d19e193fb65e26ddbeedc37be4ce64011..13979c6f9c068c06ae232fb908f7ea00
              "proxies:\n  - {name: ts, type: zerotier}\n\
               proxy-groups:\n  - {name: g, type: select, proxies: [DIRECT, ts]}\n",
 diff --git a/crates/controller/src/lib.rs b/crates/controller/src/lib.rs
-index 1f18ed2c2bbaf8e8020e432bc37f3f2425bc7d57..1c047f6a137c77b76d1d54a4bbad2e935aae025b 100644
+index 1f18ed2c2bbaf8e8020e432bc37f3f2425bc7d57..c24923312495d7fe4207dac0782523d331df3603 100644
 --- a/crates/controller/src/lib.rs
 +++ b/crates/controller/src/lib.rs
 @@ -46,7 +46,16 @@ pub async fn serve(control: Arc<Control>, stop: CancellationToken) {
@@ -14046,7 +14148,7 @@ index 1f18ed2c2bbaf8e8020e432bc37f3f2425bc7d57..1c047f6a137c77b76d1d54a4bbad2e93
              match TcpListener::bind(listen_address(&current.address)).await {
                  Ok(listener) => {
                      let tracker = TaskTracker::new();
-@@ -79,6 +88,87 @@ pub async fn serve(control: Arc<Control>, stop: CancellationToken) {
+@@ -79,6 +88,94 @@ pub async fn serve(control: Arc<Control>, stop: CancellationToken) {
      }
  }
  
@@ -14085,13 +14187,20 @@ index 1f18ed2c2bbaf8e8020e432bc37f3f2425bc7d57..1c047f6a137c77b76d1d54a4bbad2e93
 +/// spellings a resolver also reads as loopback). Anything else
 +/// -- a name a resolver could answer off-host, a shorthand
 +/// outside 127/8 -- is not shown loopback and fails closed.
-+/// The bind itself still goes through the resolver, and
-+/// `answer` re-checks the bound address, so a name resolving
-+/// elsewhere answers nothing even if it slipped this list.
++/// A leading `+` (`+127.0.0.1`, `+2130706433`) is refused
++/// with the rest: Rust's number parser accepts it where a
++/// resolver's need not, and the two readings must not
++/// differ on whether a secret is required. The bind itself
++/// still goes through the resolver, and `answer` re-checks
++/// the bound address, so a name resolving elsewhere answers
++/// nothing even if it slipped this list.
 +fn is_loopback_name(host: &str) -> bool {
 +    let host = host.strip_suffix('.').unwrap_or(host);
 +    if host.eq_ignore_ascii_case("localhost") {
 +        return true;
++    }
++    if host.contains('+') {
++        return false;
 +    }
 +    // inet_aton parts: 1-4 dot-separated numbers, each decimal,
 +    // octal (leading 0) or hex (0x). The last part carries the
@@ -14134,7 +14243,7 @@ index 1f18ed2c2bbaf8e8020e432bc37f3f2425bc7d57..1c047f6a137c77b76d1d54a4bbad2e93
  /// Go reads `:9090` as every interface.
  fn listen_address(address: &str) -> String {
      if address.starts_with(':') {
-@@ -101,9 +191,10 @@ async fn run(
+@@ -101,9 +198,10 @@ async fn run(
      let local = listener.local_addr().ok();
      if let Some(local) = local {
          tracing::info!("RESTful API listening at: {local}");
@@ -14148,7 +14257,7 @@ index 1f18ed2c2bbaf8e8020e432bc37f3f2425bc7d57..1c047f6a137c77b76d1d54a4bbad2e93
              );
          }
      }
-@@ -139,7 +230,7 @@ async fn run(
+@@ -139,7 +237,7 @@ async fn run(
                  let (routes, in_force, bound) = (routes.clone(), in_force.clone(), bound.clone());
                  async move {
                      let in_force = (&*bound, &in_force);
@@ -14157,7 +14266,7 @@ index 1f18ed2c2bbaf8e8020e432bc37f3f2425bc7d57..1c047f6a137c77b76d1d54a4bbad2e93
                  }
              });
              let connection = http1::Builder::new()
-@@ -165,6 +256,7 @@ fn connection_error(err: &io::Error) -> bool {
+@@ -165,6 +263,7 @@ fn connection_error(err: &io::Error) -> bool {
  async fn answer(
      routes: &Routes,
      (bound, in_force): (&ControllerSettings, &watch::Receiver<ControllerSettings>),
@@ -14165,7 +14274,7 @@ index 1f18ed2c2bbaf8e8020e432bc37f3f2425bc7d57..1c047f6a137c77b76d1d54a4bbad2e93
      request: ::http::Request<hyper::body::Incoming>,
  ) -> ::http::Response<http::Body> {
      let method = request.method().clone();
-@@ -176,7 +268,20 @@ async fn answer(
+@@ -176,7 +275,20 @@ async fn answer(
          }
          (settings.secret.clone(), settings.cors.clone())
      };
@@ -14188,7 +14297,7 @@ index 1f18ed2c2bbaf8e8020e432bc37f3f2425bc7d57..1c047f6a137c77b76d1d54a4bbad2e93
          return http::preflight(&headers, cors);
      }
 diff --git a/crates/controller/src/lib_tests.rs b/crates/controller/src/lib_tests.rs
-index f405688402c69bb4783cf8141ef3e223e6610537..75561906b4fc14c721ee53239a974e9991755fe0 100644
+index f405688402c69bb4783cf8141ef3e223e6610537..197bd9b2ee07d5a6a4a0300d1fd37b64a078684e 100644
 --- a/crates/controller/src/lib_tests.rs
 +++ b/crates/controller/src/lib_tests.rs
 @@ -16,7 +16,7 @@ use tokio::sync::watch;
@@ -14200,7 +14309,7 @@ index f405688402c69bb4783cf8141ef3e223e6610537..75561906b4fc14c721ee53239a974e99
  
  const PATIENCE: Duration = Duration::from_secs(10);
  
-@@ -114,3 +114,49 @@ async fn a_kept_connection_needs_the_secret_in_force_for_each_request() {
+@@ -114,3 +114,56 @@ async fn a_kept_connection_needs_the_secret_in_force_for_each_request() {
      assert_eq!(status(&mut connection, Some("old")).await, 401);
      assert_eq!(status(&mut connection, Some("new")).await, 200);
  }
@@ -14246,8 +14355,15 @@ index f405688402c69bb4783cf8141ef3e223e6610537..75561906b4fc14c721ee53239a974e99
 +        "127.1.2.3.4:9090",
 +        "localhost.example.com:9090",
 +        "0x7f000001.example.com:9090",
++        // A leading `+` parses as a number here but need not
++        // to the resolver that binds it: refused, not read
++        // as the loopback it spells.
++        "+127.0.0.1:9090",
++        "+2130706433:9090",
++        "127.+1:9090",
 +    ] {
 +        assert!(refused_without_secret(address, ""), "{address}");
++        assert!(!refused_without_secret(address, "s"), "{address}");
 +    }
 +}
 diff --git a/crates/controller/src/shapes.rs b/crates/controller/src/shapes.rs
@@ -14745,7 +14861,7 @@ index f70c823f51b8564c1806811fe39d7734628771d6..a8bba250fc7323caa19c1c65beb17bea
 +    assert!(warnings.is_empty());
  }
 diff --git a/crates/group/src/cache.rs b/crates/group/src/cache.rs
-index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf8937de99 100644
+index c832c40915539a77e4d255f8b58404f49a285529..263f21e9a4cd672f8248986780d416fa0e44272e 100644
 --- a/crates/group/src/cache.rs
 +++ b/crates/group/src/cache.rs
 @@ -19,10 +19,23 @@ pub type CacheGate = tokio::sync::Mutex<Option<[u8; 32]>>;
@@ -14773,7 +14889,7 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
      SideLoad(Vec<u8>, PathBuf),
  }
  
-@@ -54,11 +67,38 @@ pub async fn commit_cache(
+@@ -54,11 +67,49 @@ pub async fn commit_cache(
      if matches!(*payload, Payload::Read(_)) {
          return Ok(gate);
      }
@@ -14781,14 +14897,25 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
 +    // every internal publisher holds it while writing, so a
 +    // downloaded body equal to the gate's is the body the file
 +    // was left holding: touching it needs no re-read inside
-+    // the gate. The one exception is a `held` read that found
++    // the gate. One exception is a `held` read that found
 +    // the file holding something else -- an external writer
 +    // got there, and this commit repairs it instead of
-+    // touching the replacement. Re-hashing inside the gate
-+    // never proved more (the check and the touch are not
-+    // atomic against that writer); the read before the gate,
-+    // outside it, is the discovery, and a touch that fails
-+    // because the file is gone falls through to rewriting it.
++    // touching the replacement. The second exception is
++    // `held == Unread`: nobody looked (the first-load paths
++    // pass it unread, and a failed blocking read lands here
++    // too), so an external rewrite since the gate last named
++    // this body is touched over, not repaired, this round.
++    // That is deliberate: refusing the touch on `Unread`
++    // would rewrite the whole file on every identical
++    // first-load-path refresh to cover a writer outside the
++    // gate, and the rewrite is still discovered -- by the
++    // next round's digest check before any condition is
++    // sent, or by the next `held` read that does look.
++    // Re-hashing inside the gate never proved more (the
++    // check and the touch are not atomic against that
++    // writer); the read before the gate, outside it, is the
++    // discovery, and a touch that fails because the file is
++    // gone falls through to rewriting it.
 +    let published = *gate;
      let home = home.clone();
      let (gate, written) = with_cache_gate(gate, move || match &*payload {
@@ -14813,11 +14940,54 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
                  return Ok(());
              }
              spilled.replace(&home, dest)
-@@ -125,9 +165,32 @@ fn file_digest(home: &HomeDir, path: &Path, limit: u64) -> Option<[u8; 32]> {
-         .ok()
+@@ -110,24 +161,64 @@ pub fn warn_unusable_cache(provider: &str, path: &Path, err: &dyn std::error::Er
+     }
  }
  
-+/// [`file_digest`] for a body of exactly `len` bytes: a file of
+-fn file_digest(home: &HomeDir, path: &Path, limit: u64) -> Option<[u8; 32]> {
+-    let digest = home.open_read(path).and_then(|file| {
++/// The file's digest with the metadata of the handle it was
++/// read through: length and modification time as they stood
++/// before and after the read (a change during it answers
++/// `None`). The pair is what a later 304 `keep` compares the
++/// file against, so an external rewrite is caught from
++/// metadata instead of a second whole-file hash; a rewrite
++/// that also restores the exact length and modification
++/// time is the residual window, and the next round's digest
++/// check still discovers it before any condition is sent.
++fn file_digest_meta(
++    home: &HomeDir,
++    path: &Path,
++    limit: u64,
++) -> Option<([u8; 32], u64, SystemTime)> {
++    let read = home.open_read(path).and_then(|file| {
++        let before = file.metadata()?;
+         let mut sha256 = Sha256::new();
+-        read_chunks_bounded(file, limit, COPY_BUFFER_SIZE, |chunk| sha256.update(chunk))?;
+-        Ok(sha256.finalize().into())
++        read_chunks_bounded(&file, limit, COPY_BUFFER_SIZE, |chunk| sha256.update(chunk))?;
++        let after = file.metadata()?;
++        if before.len() != after.len() || before.modified().ok() != after.modified().ok() {
++            return Err(io::Error::other("cache file changed while read"));
++        }
++        Ok((sha256.finalize().into(), after.len(), after.modified()?))
+     });
+-    digest
+-        .inspect_err(|err| {
+-            if err.kind() != io::ErrorKind::NotFound {
+-                tracing::debug!("[Provider] {} not compared: {err}", path.display());
+-            }
+-        })
+-        .ok()
++    read.inspect_err(|err| {
++        if err.kind() != io::ErrorKind::NotFound {
++            tracing::debug!("[Provider] {} not compared: {err}", path.display());
++        }
++    })
++    .ok()
++}
++
++/// The digest for a body of exactly `len` bytes: a file of
 +/// any other length is not that body, and saying so from its
 +/// metadata avoids reading and hashing a whole cache file on
 +/// every refresh whose body changed size.
@@ -14829,8 +14999,8 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
 +    let mut sha256 = Sha256::new();
 +    read_chunks_bounded(file, len, COPY_BUFFER_SIZE, |chunk| sha256.update(chunk)).ok()?;
 +    Some(sha256.finalize().into())
-+}
-+
+ }
+ 
  pub enum Response {
 -    NotModified,
 -    Body { body: Spilled, etag: Option<String> },
@@ -14848,13 +15018,22 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
  }
  
  /// mihomo's `HTTPVehicle.Read` asks with `If-None-Match` only while the body its ETag was given for
-@@ -135,18 +198,16 @@ pub enum Response {
+@@ -135,20 +226,28 @@ pub enum Response {
  #[derive(Clone)]
  pub struct Revalidation {
      path: PathBuf,
 -    limit: u64,
      record: Option<PathBuf>,
      sent: Option<(String, [u8; 32])>,
++    /// Length and modification time of the file whose digest
++    /// `sent` names, captured from the handle that read it.
++    /// A 304 `keep` compares the file against this before
++    /// touching it, so an external rewrite since the read
++    /// falls back to a full download in the same round
++    /// instead of being touched over and discovered a round
++    /// later. `None` only where no condition was read from
++    /// disk, in which case no 304 is asked for either.
++    sent_meta: Option<(u64, SystemTime)>,
  }
  
  impl Revalidation {
@@ -14867,8 +15046,11 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
 -            limit,
              record: etag_support.then(|| Path::new(ETAG_DIR).join(hex(&digest))),
              sent: None,
++            sent_meta: None,
          }
-@@ -159,7 +220,7 @@ impl Revalidation {
+     }
+ 
+@@ -159,23 +258,27 @@ impl Revalidation {
          limit: u64,
          etag_support: bool,
      ) -> Revalidation {
@@ -14877,7 +15059,30 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
          let Some(record) = this.record.clone() else {
              return this;
          };
-@@ -189,8 +250,15 @@ impl Revalidation {
+         let (home, path) = (home.clone(), path.to_path_buf());
+         let read = tokio::task::spawn_blocking(move || {
+             let (sha256, etag) = recorded(&home, &record)?;
+-            let held = file_digest(&home, &path, limit)?;
+-            (hex(&held) == sha256).then_some((etag, held))
++            let (held, len, modified) = file_digest_meta(&home, &path, limit)?;
++            (hex(&held) == sha256).then_some((etag, held, len, modified))
+         });
+-        this.sent = read.await.ok().flatten();
++        if let Some((etag, held, len, modified)) = read.await.ok().flatten() {
++            this.sent = Some((etag, held));
++            this.sent_meta = Some((len, modified));
++        }
+         this
+     }
+ 
+     fn without_condition(&self) -> Revalidation {
+         Revalidation {
+             sent: None,
++            sent_meta: None,
+             ..self.clone()
+         }
+     }
+@@ -189,8 +292,15 @@ impl Revalidation {
  
      /// `Err` carries a status that is neither a body nor the 304 this download asked for.
      pub fn answer(&self, head: &FetchHead, body: Spilled) -> Result<Response, u16> {
@@ -14894,7 +15099,7 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
          }
          if !head.is_success() {
              return Err(head.status);
-@@ -198,15 +266,23 @@ impl Revalidation {
+@@ -198,15 +308,23 @@ impl Revalidation {
          Ok(Response::Body {
              body,
              etag: head.header("etag").map(str::to_string),
@@ -14924,7 +15129,7 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
      }
  
      /// mihomo's `Fetcher.Update` over an `HTTPVehicle`. The file is read again before the gate is
-@@ -216,8 +292,8 @@ impl Revalidation {
+@@ -216,8 +334,8 @@ impl Revalidation {
          gate: &Arc<CacheGate>,
          home: &Arc<HomeDir>,
          download: impl Fn(Revalidation) -> Fetched,
@@ -14935,7 +15140,7 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
          io_error: impl Fn(io::Error) -> E,
      ) -> Result<Refresh, E>
      where
-@@ -226,17 +302,21 @@ impl Revalidation {
+@@ -226,17 +344,21 @@ impl Revalidation {
      {
          loop {
              match download(self.clone()).await? {
@@ -14963,7 +15168,7 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
                          return Ok(Refresh::Unchanged);
                      }
                      tracing::debug!(
-@@ -257,45 +337,73 @@ impl Revalidation {
+@@ -257,45 +379,91 @@ impl Revalidation {
          let Some((_, sent)) = self.sent else {
              return Ok(None);
          };
@@ -14974,22 +15179,43 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
          if *gate != Some(sent) {
              return Ok(None);
          }
+-        let (home, path) = (home.clone(), self.path.clone());
+-        let (gate, touched) = with_cache_gate(gate, move || home.touch(&path))
+-            .await
+-            .map_err(io::Error::other)?;
+-        Ok(touched.is_ok().then_some(gate))
 +        // The gate names the body the 304 backs, and every
 +        // internal publisher writes under it, so the file holds
 +        // that body unless an external writer changed it. The
 +        // old shape hashed the whole file twice (before and
 +        // inside the gate) to check, which still left a TOCTOU
 +        // window against that writer; instead the touch stands
-+        // on the gate's proof, a vanished file fails the touch
-+        // and falls back to a full download, and an external
-+        // rewrite is discovered by the next round's digest
-+        // check before any condition is sent.
-         let (home, path) = (home.clone(), self.path.clone());
--        let (gate, touched) = with_cache_gate(gate, move || home.touch(&path))
-+        let (gate, touched) = with_cache_gate(gate, move || home.touch(&path).is_ok())
-             .await
-             .map_err(io::Error::other)?;
--        Ok(touched.is_ok().then_some(gate))
++        // on the gate's proof plus the metadata captured when
++        // the condition was read: a file whose length or
++        // modification time moved since then is not the file
++        // the digest was taken from, so the keep refuses and
++        // the caller downloads the whole body this round
++        // rather than touching the replacement and masking
++        // its staleness for a round. A rewrite restoring both
++        // exactly is the residual window, discovered by the
++        // next round's digest check before any condition is
++        // sent; a vanished file fails the metadata read (or
++        // the touch) and falls back the same way.
++        let (home, path, sent_meta) = (home.clone(), self.path.clone(), self.sent_meta);
++        let (gate, touched) = with_cache_gate(gate, move || {
++            if let Some((len, modified)) = sent_meta {
++                let unchanged = home
++                    .open_read(&path)
++                    .and_then(|file| file.metadata())
++                    .is_ok_and(|meta| meta.len() == len && meta.modified().ok() == Some(modified));
++                if !unchanged {
++                    return false;
++                }
++            }
++            home.touch(&path).is_ok()
++        })
++        .await
++        .map_err(io::Error::other)?;
 +        Ok(touched.then_some(gate))
      }
  
@@ -15058,7 +15284,7 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
  fn recorded(home: &HomeDir, record: &Path) -> Option<(String, String)> {
      let bytes = home.read_bounded(record, DEFAULT_RESOURCE_LIMIT).ok()?;
      let value: Value = serde_json::from_slice(&bytes).ok()?;
-@@ -326,3 +434,66 @@ pub fn confine_source(home: &HomeDir, path: impl AsRef<Path>) -> io::Result<Path
+@@ -326,3 +494,114 @@ pub fn confine_source(home: &HomeDir, path: impl AsRef<Path>) -> io::Result<Path
      }
      Ok(confined)
  }
@@ -15090,11 +15316,13 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
 +
 +    #[tokio::test]
 +    async fn keep_stands_on_the_gate_digest_without_rehashing_the_file() {
-+        // The file's bytes do not hash to the gate's digest (an
-+        // external writer got there): keep still touches and
-+        // answers, which only the no-rehash path can do. The
-+        // rewrite is the next round's digest check to discover,
-+        // not a whole-file hash inside this gate.
++        // No metadata was captured with this condition (it was
++        // not read from disk), so the gate's digest is the
++        // whole proof: the file's bytes do not hash to it (an
++        // external writer got there) and keep still touches
++        // and answers, which only the no-rehash path can do.
++        // A condition read from disk carries metadata and is
++        // held to it, as the next test pins.
 +        let dir = tempfile::tempdir().unwrap();
 +        let home = Arc::new(HomeDir::new(dir.path()));
 +        let path = Path::new("sub.yaml");
@@ -15108,6 +15336,52 @@ index c832c40915539a77e4d255f8b58404f49a285529..b4a4f21ad3029ca2b785c45af1622ecf
 +        let other: Arc<CacheGate> = Arc::new(tokio::sync::Mutex::new(Some([8; 32])));
 +        assert!(condition.keep(&other, &home).await.unwrap().is_none());
 +        home.remove_file(path).unwrap();
++        assert!(condition.keep(&gate, &home).await.unwrap().is_none());
++    }
++
++    #[tokio::test]
++    async fn keep_refuses_a_file_rewritten_since_the_condition_was_read() {
++        // The condition is read from disk, so it carries the
++        // file's length and modification time: an external
++        // rewrite after that -- another length, or the same
++        // length at another time -- refuses the keep and the
++        // caller downloads the whole body this round, instead
++        // of the touch masking the replacement for a round.
++        let dir = tempfile::tempdir().unwrap();
++        let home = Arc::new(HomeDir::new(dir.path()));
++        let path = Path::new("sub.yaml");
++        home.write_private(path, b"the published body").unwrap();
++        let digest: [u8; 32] = Sha256::digest(b"the published body").into();
++        let gate: Arc<CacheGate> = Arc::new(tokio::sync::Mutex::new(Some(digest)));
++        let condition = Revalidation::new(path, "http://sub.test/list", true);
++        condition
++            .remember_if_current(&gate, &home, digest, Some("\"tag\"".into()))
++            .await;
++        let condition = Revalidation::read(&home, path, "http://sub.test/list", 1024, true).await;
++        assert!(condition.sent.is_some());
++        assert!(condition.sent_meta.is_some());
++        // Untouched: the keep stands.
++        assert!(condition.keep(&gate, &home).await.unwrap().is_some());
++        // The touch moved the modification time, so re-read
++        // the condition before each rewrite below.
++        home.write_private(path, b"externally rewritten, longer")
++            .unwrap();
++        assert!(condition.keep(&gate, &home).await.unwrap().is_none());
++        let condition = Revalidation::read(&home, path, "http://sub.test/list", 1024, true).await;
++        // The rewritten file no longer backs the record, so
++        // no condition is sent for it at all.
++        assert!(condition.sent.is_none());
++        // Same length, another modification time.
++        home.write_private(path, b"the published body").unwrap();
++        let condition = Revalidation::read(&home, path, "http://sub.test/list", 1024, true).await;
++        assert!(condition.sent.is_some());
++        let file = std::fs::OpenOptions::new()
++            .write(true)
++            .open(dir.path().join(path))
++            .unwrap();
++        file.set_modified(SystemTime::now() + Duration::from_secs(60))
++            .unwrap();
++        drop(file);
 +        assert!(condition.keep(&gate, &home).await.unwrap().is_none());
 +    }
 +
@@ -16274,7 +16548,7 @@ index 19c212482fa2e5659db247c81a4dc3aa73d0e58e..4acb0f7f9f528b5f726b7915050974b9
      fn a_filter_runs_on_other_threads() {
          fn shared<T: Send + Sync>(_: &T) {}
 diff --git a/crates/mitm/src/pattern.rs b/crates/mitm/src/pattern.rs
-index cfb54b2950c3a0ca73daf1241784a580c053e9ca..b6b1d5b88c0744f94afe51e4a89d99c87c5439f4 100644
+index cfb54b2950c3a0ca73daf1241784a580c053e9ca..8b6e282b8a4f49c3757ab5fde8e6a99922bdaad1 100644
 --- a/crates/mitm/src/pattern.rs
 +++ b/crates/mitm/src/pattern.rs
 @@ -1,7 +1,7 @@
@@ -16286,7 +16560,7 @@ index cfb54b2950c3a0ca73daf1241784a580c053e9ca..b6b1d5b88c0744f94afe51e4a89d99c8
  
  use crate::body::{BoundedText, Charge};
  
-@@ -12,7 +12,35 @@ pub(crate) enum ReplaceOutcome {
+@@ -12,7 +12,49 @@ pub(crate) enum ReplaceOutcome {
      Failed,
  }
  
@@ -16299,18 +16573,32 @@ index cfb54b2950c3a0ca73daf1241784a580c053e9ca..b6b1d5b88c0744f94afe51e4a89d99c8
 +
 +/// A pattern past its budget matches nothing; say so, sampled,
 +/// so a legitimate pattern silently not matching is
-+/// discoverable without a log flood from a crafted one.
-+fn log_backtrack_limit() {
-+    use std::sync::atomic::{AtomicU64, Ordering};
-+    static COUNT: AtomicU64 = AtomicU64::new(0);
-+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-+    if count == 0 || count % 1024 == 1023 {
++/// discoverable without a log flood from a crafted one. The
++/// counters are per kind (`match` / `replace`): one shared
++/// counter let a run of one kind swallow the first report
++/// of the other.
++fn log_backtrack_limit(kind: &str) {
++    use std::sync::atomic::Ordering;
++    let count = backtrack_limit_counter(kind).fetch_add(1, Ordering::Relaxed);
++    if sampled(count) {
 +        tracing::warn!(
 +            "[MITM] a pattern exceeded its {BACKTRACK_LIMIT}-step backtracking \
-+             budget and matches nothing ({} so far)",
++             budget on {kind} and matches nothing ({} so far)",
 +            count + 1
 +        );
 +    }
++}
++
++fn backtrack_limit_counter(kind: &str) -> &'static std::sync::atomic::AtomicU64 {
++    use std::sync::atomic::AtomicU64;
++    static MATCH: AtomicU64 = AtomicU64::new(0);
++    static REPLACE: AtomicU64 = AtomicU64::new(0);
++    if kind == "replace" { &REPLACE } else { &MATCH }
++}
++
++/// The first report, then one in every 1024.
++fn sampled(count: u64) -> bool {
++    count == 0 || count % 1024 == 1023
 +}
 +
 +fn build_regex(source: &str) -> Result<Regex, fancy_regex::Error> {
@@ -16323,7 +16611,7 @@ index cfb54b2950c3a0ca73daf1241784a580c053e9ca..b6b1d5b88c0744f94afe51e4a89d99c8
  /// limit stands in for a match timeout; a pattern that exceeds it matches nothing.
  #[derive(Debug, thiserror::Error)]
  #[error("{0}")]
-@@ -62,7 +90,7 @@ impl Pattern {
+@@ -62,7 +104,7 @@ impl Pattern {
      fn regex(&self) -> Option<&Regex> {
          self.regex
              .get_or_init(|| {
@@ -16332,7 +16620,7 @@ index cfb54b2950c3a0ca73daf1241784a580c053e9ca..b6b1d5b88c0744f94afe51e4a89d99c8
                      .inspect_err(|err| {
                          tracing::warn!("[MITM] {} matches nothing: {err}", self.source);
                      })
-@@ -77,8 +105,14 @@ impl Pattern {
+@@ -77,8 +119,14 @@ impl Pattern {
      }
  
      pub fn is_match(&self, text: &str) -> bool {
@@ -16341,7 +16629,7 @@ index cfb54b2950c3a0ca73daf1241784a580c053e9ca..b6b1d5b88c0744f94afe51e4a89d99c8
 +        match self.regex().map(|regex| regex.is_match(text)) {
 +            Some(Ok(matched)) => matched,
 +            Some(Err(_)) => {
-+                log_backtrack_limit();
++                log_backtrack_limit("match");
 +                false
 +            }
 +            None => false,
@@ -16349,27 +16637,27 @@ index cfb54b2950c3a0ca73daf1241784a580c053e9ca..b6b1d5b88c0744f94afe51e4a89d99c8
      }
  
      /// `None` when the pattern fails to run, which leaves the text as it was.
-@@ -132,7 +166,10 @@ impl Pattern {
+@@ -132,7 +180,10 @@ impl Pattern {
          let mut matches = regex.captures_iter(text);
          let first = match matches.next() {
              None => return ReplaceOutcome::Unchanged,
 -            Some(Err(_)) => return ReplaceOutcome::Failed,
 +            Some(Err(_)) => {
-+                log_backtrack_limit();
++                log_backtrack_limit("replace");
 +                return ReplaceOutcome::Failed;
 +            }
              Some(first) => first,
          };
          let Ok(mut buf) = start(text.len()) else {
-@@ -141,6 +178,7 @@ impl Pattern {
+@@ -141,6 +192,7 @@ impl Pattern {
          let mut last = 0;
          for caps in std::iter::once(first).chain(matches) {
              let Ok(caps) = caps else {
-+                log_backtrack_limit();
++                log_backtrack_limit("replace");
                  return ReplaceOutcome::Failed;
              };
              let Some(whole) = caps.get(0) else {
-@@ -301,7 +339,7 @@ fn check(source: &str) -> Result<(), PatternError> {
+@@ -301,7 +353,7 @@ fn check(source: &str) -> Result<(), PatternError> {
      if parses(source) {
          return Ok(());
      }
@@ -16378,6 +16666,24 @@ index cfb54b2950c3a0ca73daf1241784a580c053e9ca..b6b1d5b88c0744f94afe51e4a89d99c8
          .map(drop)
          .map_err(|err| PatternError(err.to_string()))
  }
+@@ -375,6 +427,17 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn limit_reports_sample_per_kind() {
++        assert!(!std::ptr::eq(
++            super::backtrack_limit_counter("match"),
++            super::backtrack_limit_counter("replace")
++        ));
++        assert!(super::sampled(0));
++        assert!(!super::sampled(1));
++        assert!(super::sampled(1023));
++    }
++
+     #[test]
+     fn replace_if_matched_skips_allocating_when_nothing_matches() {
+         let p = Pattern::new(r"ad-\d+").unwrap();
 diff --git a/crates/proto/src/types/proxy.rs b/crates/proto/src/types/proxy.rs
 index 034c3edc6ca3b764ea771ca042ad8ecd1fb4e81c..5e8c07d2f361454777ad3c38adcefeb79b1015f5 100644
 --- a/crates/proto/src/types/proxy.rs
@@ -16470,7 +16776,7 @@ index c896f31c50fc3479bfcfa0d64f8660be2af7d9fc..5260dda19e69ca9bcfa46bdc9ad2c8d9
      };
      let mut merged = base;
 diff --git a/crates/proxy/src/hysteria2/realm/control.rs b/crates/proxy/src/hysteria2/realm/control.rs
-index 98c38560097874fa80245b6baf46b78d0feed93c..74f3f03ebf73a08f3016f894e43aa41fa0b9662c 100644
+index 98c38560097874fa80245b6baf46b78d0feed93c..89d952d305abba4a71d956f5750e81d6da443918 100644
 --- a/crates/proxy/src/hysteria2/realm/control.rs
 +++ b/crates/proxy/src/hysteria2/realm/control.rs
 @@ -10,7 +10,18 @@ use super::punch::Metadata;
@@ -16558,7 +16864,7 @@ index 98c38560097874fa80245b6baf46b78d0feed93c..74f3f03ebf73a08f3016f894e43aa41f
          let read = io.read(&mut chunk).await?;
          if read == 0 {
              if length.is_some() {
-@@ -195,36 +231,164 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
+@@ -195,36 +231,178 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
          }
          body.extend_from_slice(chunk.get(..read).unwrap_or_default());
      }
@@ -16603,7 +16909,13 @@ index 98c38560097874fa80245b6baf46b78d0feed93c..74f3f03ebf73a08f3016f894e43aa41f
 +    Data {
 +        remaining: usize,
 +    },
-+    /// The two framing bytes after a chunk's data.
++    /// The two framing bytes after a chunk's data. They are
++    /// skipped without checking they are CRLF: that is the
++    /// reading this decoder has always had, and refusing a
++    /// response over its framing bytes would break realm
++    /// servers whose chunked writer this core reads today.
++    /// The size line's own CRLF is what frames the body, and
++    /// that one is matched exactly.
 +    Framing {
 +        remaining: usize,
 +    },
@@ -16622,16 +16934,24 @@ index 98c38560097874fa80245b6baf46b78d0feed93c..74f3f03ebf73a08f3016f894e43aa41f
 +        }
 +    }
 +
++    /// Appends to the size line, refusing past the cap
++    /// before the bytes are held: one feed can carry a whole
++    /// head buffer of size line, and extending first would
++    /// copy (and grow to) all of it only to refuse after.
++    fn extend_line(&mut self, data: &[u8]) -> io::Result<()> {
++        if self.line.len().saturating_add(data.len()) > MAX_CHUNK_LINE {
++            return Err(io::Error::other("malformed chunked response"));
++        }
++        self.line.extend_from_slice(data);
++        Ok(())
++    }
++
 +    /// Holds a size line with no CRLF yet, parking a trailing
 +    /// '\r' whose '\n' may start the next feed.
 +    fn hold_size_line(&mut self, data: &[u8]) -> io::Result<bool> {
 +        let keep = usize::from(data.last() == Some(&b'\r'));
-+        self.line
-+            .extend_from_slice(data.split_at(data.len() - keep).0);
++        self.extend_line(data.split_at(data.len() - keep).0)?;
 +        self.pending_cr = keep == 1;
-+        if self.line.len() > MAX_CHUNK_LINE {
-+            return Err(io::Error::other("malformed chunked response"));
-+        }
 +        Ok(false)
 +    }
 +
@@ -16646,15 +16966,15 @@ index 98c38560097874fa80245b6baf46b78d0feed93c..74f3f03ebf73a08f3016f894e43aa41f
 -            return Ok(Some(out));
 +            self.state = DechunkState::Done;
 +            return Ok(true);
++        }
++        if size > MAX_BODY || self.out.len().saturating_add(size) > MAX_BODY {
++            return Err(io::Error::other("realm response body too large"));
          }
 -        let Some(chunk) = rest.get(start..start + size) else {
 -            return Ok(None);
 -        };
 -        if rest.get(start + size..start + size + 2).is_none() {
 -            return Ok(None);
-+        if size > MAX_BODY || self.out.len().saturating_add(size) > MAX_BODY {
-+            return Err(io::Error::other("realm response body too large"));
-+        }
 +        self.state = DechunkState::Data { remaining: size };
 +        Ok(false)
 +    }
@@ -16671,14 +16991,14 @@ index 98c38560097874fa80245b6baf46b78d0feed93c..74f3f03ebf73a08f3016f894e43aa41f
 +                        if data.first() == Some(&b'\n') {
 +                            data = data.split_at(1).1;
 +                        } else {
-+                            self.line.push(b'\r');
++                            self.extend_line(b"\r")?;
 +                            // Fall through and search this feed.
 +                            let Some(end) = data.windows(2).position(|window| window == b"\r\n")
 +                            else {
 +                                return self.hold_size_line(data);
 +                            };
 +                            let (head, rest) = data.split_at(end);
-+                            self.line.extend_from_slice(head);
++                            self.extend_line(head)?;
 +                            data = rest.split_at(2).1;
 +                            // Size parsing below, shared.
 +                            let line = String::from_utf8_lossy(&self.line).into_owned();
@@ -16701,7 +17021,7 @@ index 98c38560097874fa80245b6baf46b78d0feed93c..74f3f03ebf73a08f3016f894e43aa41f
 +                        return self.hold_size_line(data);
 +                    };
 +                    let (head, rest) = data.split_at(end);
-+                    self.line.extend_from_slice(head);
++                    self.extend_line(head)?;
 +                    data = rest.split_at(2).1;
 +                    let line = String::from_utf8_lossy(&self.line).into_owned();
 +                    self.line.clear();
@@ -16741,7 +17061,7 @@ index 98c38560097874fa80245b6baf46b78d0feed93c..74f3f03ebf73a08f3016f894e43aa41f
      }
  }
  
-@@ -305,6 +469,17 @@ impl Control {
+@@ -305,6 +483,17 @@ impl Control {
  mod tests {
      use super::*;
  
@@ -16759,7 +17079,7 @@ index 98c38560097874fa80245b6baf46b78d0feed93c..74f3f03ebf73a08f3016f894e43aa41f
      #[test]
      fn urls_split_into_host_port_and_prefix() {
          let plain = target("http://realm.test/").unwrap();
-@@ -379,6 +554,38 @@ mod tests {
+@@ -379,6 +568,54 @@ mod tests {
          assert!(parse_reply(bad.to_string().as_bytes()).is_err());
      }
  
@@ -16793,12 +17113,28 @@ index 98c38560097874fa80245b6baf46b78d0feed93c..74f3f03ebf73a08f3016f894e43aa41f
 +        // A size line that never ends is refused, not held.
 +        let mut decoder = Dechunker::new();
 +        assert!(decoder.feed(&vec![b'a'; MAX_CHUNK_LINE + 1]).is_err());
++        assert!(decoder.line.len() <= MAX_CHUNK_LINE);
++        // One feed carrying a whole over-cap size line, CRLF
++        // included, is refused before the line is extended to
++        // hold it.
++        let mut decoder = Dechunker::new();
++        let mut wire = vec![b'a'; MAX_CHUNK_LINE * 4];
++        wire.extend_from_slice(b"\r\nhello\r\n0\r\n\r\n");
++        assert!(decoder.feed(&wire).is_err());
++        assert!(decoder.line.len() <= MAX_CHUNK_LINE);
++        // A size line of exactly the cap still reads.
++        let mut decoder = Dechunker::new();
++        let mut wire = b"5;".to_vec();
++        wire.resize(MAX_CHUNK_LINE, b'x');
++        wire.extend_from_slice(b"\r\nhello\r\n0\r\n\r\n");
++        assert!(decoder.feed(&wire).unwrap());
++        assert_eq!(decoder.out, b"hello");
 +    }
 +
      #[test]
      fn chunked_bodies_wait_for_the_last_chunk() {
          assert_eq!(
-@@ -392,6 +599,16 @@ mod tests {
+@@ -392,6 +629,16 @@ mod tests {
          assert_eq!(dechunk(b"5\r\nhel").unwrap(), None);
          assert_eq!(dechunk(b"5\r\nhello\r\n").unwrap(), None);
          assert!(dechunk(b"zz\r\n").is_err());
@@ -18640,7 +18976,7 @@ index 0000000000000000000000000000000000000000..038e6552254579aa21a0f4df762aacb1
 +}
 diff --git a/crates/proxy/src/nowhere/datagram/packets.rs b/crates/proxy/src/nowhere/datagram/packets.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..73edda17d06be68127a52a41856b50b9f096090b
+index 0000000000000000000000000000000000000000..9c31044a6347987fd6e2123d8a132b33016fd1ec
 --- /dev/null
 +++ b/crates/proxy/src/nowhere/datagram/packets.rs
 @@ -0,0 +1,524 @@
@@ -18683,9 +19019,9 @@ index 0000000000000000000000000000000000000000..73edda17d06be68127a52a41856b50b9
 +    /// not keep an uncached connection alive or defer a cached
 +    /// one's idle clock.
 +    hold: Mutex<Option<Box<dyn Send + Sync>>>,
-+    /// Last validated domain target (see `TargetCache`): repeat
-+    /// packets to the flow's destination skip the validation
-+    /// scan. Only domain sends take this lock.
++    /// Last few validated domain targets (see `TargetCache`):
++    /// repeat packets to the flow's destinations skip the
++    /// validation scan. Only domain sends take this lock.
 +    target_cache: Mutex<TargetCache>,
 +}
 +
@@ -27139,10 +27475,10 @@ index 0000000000000000000000000000000000000000..230fee52ed5ce3a9391905ea3af7bc0c
 +}
 diff --git a/crates/proxy/src/nowhere/udp.rs b/crates/proxy/src/nowhere/udp.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..40be2e5e56b89c7ae270e52632603f4222ab5b6e
+index 0000000000000000000000000000000000000000..147069dbe070972e41821c852876b4f080a68eb2
 --- /dev/null
 +++ b/crates/proxy/src/nowhere/udp.rs
-@@ -0,0 +1,291 @@
+@@ -0,0 +1,400 @@
 +// SPDX-License-Identifier: GPL-3.0-only
 +//! UDP-over-TLS framing for the TCP carrier: u16 BE body length, then a
 +//! body of target address || payload (see `wire::encode_udp_body`).
@@ -27208,21 +27544,29 @@ index 0000000000000000000000000000000000000000..40be2e5e56b89c7ae270e52632603f42
 +    len: usize,
 +}
 +
-+/// One-entry per-flow cache of the last validated domain target:
-+/// a UDP flow overwhelmingly sends to one destination, and
-+/// re-running `validate_domain`'s label scan per packet bought
-+/// nothing once that exact host:port had passed. A hit is a
-+/// length-and-bytes compare plus the encoded copy the caller
-+/// needed anyway. Memory is one boxed entry (at most a 253-byte
-+/// host plus the 257-byte encoding) per flow, allocated on the
-+/// first domain packet; socket destinations never touch it.
++/// Per-flow cache of the last few validated domain targets,
++/// most-recently-used first: a UDP flow overwhelmingly sends to
++/// one destination, but multi-domain flows (a resolver answering
++/// for several names, a game touching a handful of hosts)
++/// alternated straight past a one-entry cache and paid
++/// `validate_domain`'s label scan per packet. Four slots cover
++/// that working set; a hit is at most four length-and-bytes
++/// compares plus the encoded copy the caller needed anyway, and
++/// the LRU promotion is at most three pointer moves — all inside
++/// the caller's lock, whose critical section stays compare,
++/// copy and promote, with no allocation on a hit. Memory is at
++/// most four boxed entries (each at most a 253-byte host plus
++/// the 257-byte encoding, ~2 KiB per flow worst case), allocated
++/// lazily on domain packets; socket destinations never touch
++/// it (callers do not even take the lock for them).
 +/// Invalidation needs no TTL: validation is a pure function of
-+/// host and port, the key is compared in full, and a different
-+/// destination simply replaces the entry. Invalid domains are
-+/// never cached, so they keep failing on the scan.
++/// host and port, the key is compared in full, and a fifth
++/// destination evicts the least recently used entry. Invalid
++/// domains are never cached — the scan runs and fails before
++/// any insert — so they keep failing and evict nothing.
 +#[derive(Default)]
 +pub(super) struct TargetCache {
-+    entry: Option<Box<CachedTarget>>,
++    entries: [Option<Box<CachedTarget>>; 4],
 +}
 +
 +impl TargetCache {
@@ -27230,24 +27574,35 @@ index 0000000000000000000000000000000000000000..40be2e5e56b89c7ae270e52632603f42
 +        let Address::Domain(host, port) = dst else {
 +            return encode_target(dst, out);
 +        };
-+        if let Some(cached) = &self.entry
-+            && cached.port == *port
-+            && &*cached.host == host.as_str()
-+        {
-+            let head = out.get_mut(..cached.len).ok_or("target buffer too small")?;
-+            head.copy_from_slice(cached.encoded.get(..cached.len).unwrap_or_default());
-+            return Ok(cached.len);
++        for (index, entry) in self.entries.iter().enumerate() {
++            let Some(cached) = entry else { break };
++            if cached.port == *port && &*cached.host == host.as_str() {
++                let head = out.get_mut(..cached.len).ok_or("target buffer too small")?;
++                head.copy_from_slice(cached.encoded.get(..cached.len).unwrap_or_default());
++                let len = cached.len;
++                // Promote to most-recently-used so a hot entry
++                // survives evictions by colder destinations.
++                if let Some(slots) = self.entries.get_mut(..=index) {
++                    slots.rotate_right(1);
++                }
++                return Ok(len);
++            }
 +        }
 +        let mut encoded = [0u8; MAX_TARGET_LEN];
 +        let len = encode_target(dst, &mut encoded)?;
 +        let head = out.get_mut(..len).ok_or("target buffer too small")?;
 +        head.copy_from_slice(encoded.get(..len).unwrap_or_default());
-+        self.entry = Some(Box::new(CachedTarget {
-+            host: Box::from(host.as_str()),
-+            port: *port,
-+            encoded,
-+            len,
-+        }));
++        // Insert at the front, evicting the least recently used
++        // entry when full (the rotate drops the last slot).
++        self.entries.rotate_right(1);
++        if let Some(front) = self.entries.first_mut() {
++            *front = Some(Box::new(CachedTarget {
++                host: Box::from(host.as_str()),
++                port: *port,
++                encoded,
++                len,
++            }));
++        }
 +        Ok(len)
 +    }
 +}
@@ -27330,6 +27685,15 @@ index 0000000000000000000000000000000000000000..40be2e5e56b89c7ae270e52632603f42
 +mod tests {
 +    use super::*;
 +
++    fn cached_hosts(cache: &TargetCache) -> Vec<(&str, u16)> {
++        cache
++            .entries
++            .iter()
++            .flatten()
++            .map(|cached| (&*cached.host, cached.port))
++            .collect()
++    }
++
 +    #[test]
 +    fn uot_frames_round_trip() {
 +        let dst = Address::new("example.com", 53);
@@ -27396,12 +27760,17 @@ index 0000000000000000000000000000000000000000..40be2e5e56b89c7ae270e52632603f42
 +        // Hit: identical bytes, and the entry is the one stored.
 +        let len2 = cache.encode(&dst, &mut out).unwrap();
 +        assert_eq!(out.get(..len2), Some(&first[..]));
-+        // A different port or host replaces the entry.
++        // A different port is a different entry; both stay cached.
 +        let other = Address::new("example.com", 54);
 +        let len3 = cache.encode(&other, &mut out).unwrap();
 +        assert_ne!(out.get(..len3), Some(&first[..]));
 +        let len4 = cache.encode(&dst, &mut out).unwrap();
-+        assert_eq!(out.get(..len4), Some(&first[..]), "re-cached after replace");
++        assert_eq!(out.get(..len4), Some(&first[..]), "still cached");
++        assert_eq!(
++            cached_hosts(&cache),
++            [("example.com", 53), ("example.com", 54)],
++            "hit promoted the entry to most-recently-used"
++        );
 +        // Invalid domains fail every time and do not poison the
 +        // cached valid entry.
 +        let bad = Address::new("bad_domain!", 53);
@@ -27414,6 +27783,82 @@ index 0000000000000000000000000000000000000000..40be2e5e56b89c7ae270e52632603f42
 +        assert_eq!(cache.encode(&sock, &mut out).unwrap(), 7);
 +        let len6 = cache.encode(&dst, &mut out).unwrap();
 +        assert_eq!(out.get(..len6), Some(&first[..]), "socket did not evict");
++    }
++
++    #[test]
++    fn target_cache_holds_four_domains_and_evicts_least_recently_used() {
++        let mut cache = TargetCache::default();
++        let mut out = [0u8; MAX_TARGET_LEN];
++        let hosts = ["a.test", "b.test", "c.test", "d.test"];
++        // Alternating multi-domain traffic: every destination
++        // stays cached across rounds (a one-entry cache missed
++        // on every packet of this shape). Byte equality alone
++        // cannot prove a hit — re-encoding gives the same bytes
++        // — so the slot contents and order are the witness.
++        for _ in 0..8 {
++            for host in hosts {
++                let dst = Address::new(host, 53);
++                let len = cache.encode(&dst, &mut out).unwrap();
++                let mut direct = [0u8; MAX_TARGET_LEN];
++                let direct_len = encode_target(&dst, &mut direct).unwrap();
++                assert_eq!(out.get(..len), direct.get(..direct_len), "{host}");
++            }
++        }
++        assert_eq!(
++            cached_hosts(&cache),
++            [
++                ("d.test", 53),
++                ("c.test", 53),
++                ("b.test", 53),
++                ("a.test", 53)
++            ],
++            "all four retained, most-recently-used first"
++        );
++        // A fifth destination evicts the least recently used.
++        cache.encode(&Address::new("e.test", 53), &mut out).unwrap();
++        assert_eq!(
++            cached_hosts(&cache),
++            [
++                ("e.test", 53),
++                ("d.test", 53),
++                ("c.test", 53),
++                ("b.test", 53)
++            ],
++            "a.test evicted"
++        );
++        // A hot destination touched between cold inserts is
++        // promoted and survives; the cold ones rotate out.
++        cache.encode(&Address::new("b.test", 53), &mut out).unwrap();
++        cache.encode(&Address::new("f.test", 53), &mut out).unwrap();
++        cache.encode(&Address::new("g.test", 53), &mut out).unwrap();
++        assert_eq!(
++            cached_hosts(&cache),
++            [
++                ("g.test", 53),
++                ("f.test", 53),
++                ("b.test", 53),
++                ("e.test", 53)
++            ],
++            "b.test promoted past both evictions"
++        );
++        // Invalid domains and port 0 fail without evicting or
++        // reordering anything.
++        assert!(
++            cache
++                .encode(&Address::new("bad_domain!", 53), &mut out)
++                .is_err()
++        );
++        assert!(cache.encode(&Address::new("b.test", 0), &mut out).is_err());
++        assert_eq!(
++            cached_hosts(&cache),
++            [
++                ("g.test", 53),
++                ("f.test", 53),
++                ("b.test", 53),
++                ("e.test", 53)
++            ],
++            "invalid targets disturb nothing"
++        );
 +    }
 +
 +    #[test]
@@ -27958,10 +28403,10 @@ index cc166fc4bd025997403165f1900d28fe424826f0..09106104265568b820218e9bfc7ea6f2
  
      #[tokio::test]
 diff --git a/crates/proxy/src/shadowquic/udp.rs b/crates/proxy/src/shadowquic/udp.rs
-index 17794c78e3571d7bebd3c398ff4ee5f9a78e32e7..96863a29509335ba2f9a090a2613b0a2e8291fca 100644
+index 17794c78e3571d7bebd3c398ff4ee5f9a78e32e7..48001a2183cc1b9d1092f4d49e3773146e2fb386 100644
 --- a/crates/proxy/src/shadowquic/udp.rs
 +++ b/crates/proxy/src/shadowquic/udp.rs
-@@ -16,6 +16,19 @@ use super::wire::{control_entry, datagram, read_control_entry, split_datagram};
+@@ -16,9 +16,38 @@ use super::wire::{control_entry, datagram, read_control_entry, split_datagram};
  use crate::util::lock;
  
  const MAX_PENDING_PER_ID: usize = 32;
@@ -27981,7 +28426,26 @@ index 17794c78e3571d7bebd3c398ff4ee5f9a78e32e7..96863a29509335ba2f9a090a2613b0a2
  const INBOX: usize = 128;
  const WRITER_QUEUE: usize = 64;
  
-@@ -33,6 +46,45 @@ struct Slot {
++/// An introduction refused at [`MAX_INTRODUCED`], sampled:
++/// the first, then one in every 1024, so a peer naming every
++/// id cannot flood the log with its own refusals.
++fn log_introduce_refused() {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    static COUNT: AtomicU64 = AtomicU64::new(0);
++    let count = COUNT.fetch_add(1, Ordering::Relaxed);
++    if count == 0 || count % 1024 == 1023 {
++        tracing::warn!(
++            "shadowquic: an introduced id was refused at the {MAX_INTRODUCED}-id \
++             cap; its packets fall back to the pending budget ({} refused so far)",
++            count + 1
++        );
++    }
++}
++
+ type Packet = (Address, Vec<u8>);
+ type Inbox = mpsc::Sender<Packet>;
+ type WeakInbox = mpsc::WeakSender<Packet>;
+@@ -33,6 +62,45 @@ struct Slot {
  struct RecvSlots {
      by_id: HashMap<u16, Slot>,
      closed: bool,
@@ -28027,7 +28491,7 @@ index 17794c78e3571d7bebd3c398ff4ee5f9a78e32e7..96863a29509335ba2f9a090a2613b0a2
  }
  
  #[derive(Default)]
-@@ -80,9 +132,23 @@ impl Shared {
+@@ -80,9 +148,28 @@ impl Shared {
              if recv.closed {
                  return;
              }
@@ -28040,6 +28504,11 @@ index 17794c78e3571d7bebd3c398ff4ee5f9a78e32e7..96863a29509335ba2f9a090a2613b0a2
 +                    .get(&id)
 +                    .is_some_and(|slot| slot.target.is_some());
 +                if !known && recv.introduced >= MAX_INTRODUCED {
++                    // Refused, and said so (sampled): the
++                    // waiter on this id otherwise ends by
++                    // pending budget or timeout with nothing
++                    // naming the cap that turned it away.
++                    log_introduce_refused();
 +                    return;
 +                }
 +                if !known {
@@ -28054,7 +28523,7 @@ index 17794c78e3571d7bebd3c398ff4ee5f9a78e32e7..96863a29509335ba2f9a090a2613b0a2
          };
          self.introduced.notify_waiters();
          for packet in pending {
-@@ -98,26 +164,45 @@ impl Shared {
+@@ -98,26 +185,45 @@ impl Shared {
                  .get(id)
                  .and_then(|slot| slot.target.as_ref())
                  .is_some_and(|(held, _)| held.same_channel(inbox));
@@ -28111,7 +28580,7 @@ index 17794c78e3571d7bebd3c398ff4ee5f9a78e32e7..96863a29509335ba2f9a090a2613b0a2
          }
      }
  
-@@ -155,6 +240,9 @@ impl DatagramHub for Shared {
+@@ -155,6 +261,9 @@ impl DatagramHub for Shared {
          let mut recv = lock(&self.recv);
          recv.closed = true;
          recv.by_id.clear();
@@ -28121,7 +28590,7 @@ index 17794c78e3571d7bebd3c398ff4ee5f9a78e32e7..96863a29509335ba2f9a090a2613b0a2
          drop(recv);
          self.introduced.notify_waiters();
      }
-@@ -370,3 +458,71 @@ impl Drop for ShadowPackets {
+@@ -370,3 +479,71 @@ impl Drop for ShadowPackets {
          }
      }
  }
@@ -29132,10 +29601,10 @@ index fab5822abefe13da0a95fc69ed001caf0caf4ebd..a048e31792819a7fa2057588de284a85
                  None => self.undecided_http(),
              },
 diff --git a/crates/rules/src/lib.rs b/crates/rules/src/lib.rs
-index 17d1154b40d580ad5e0764cdc3ace2ad5989b674..d4bfa9e96e3c65022c69fd0028e5accfde9e81e4 100644
+index 17d1154b40d580ad5e0764cdc3ace2ad5989b674..51e888102e1a4fdf171530fe0c69f3f4be87af3f 100644
 --- a/crates/rules/src/lib.rs
 +++ b/crates/rules/src/lib.rs
-@@ -32,6 +32,78 @@ pub use ruleset::{
+@@ -32,6 +32,112 @@ pub use ruleset::{
      inspect_rule_set,
  };
  pub use run::Run;
@@ -29155,7 +29624,8 @@ index 17d1154b40d580ad5e0764cdc3ace2ad5989b674..d4bfa9e96e3c65022c69fd0028e5accf
 +
 +/// Aggregate backtracking budget for one flow's routing: the
 +/// per-pattern limit alone lets N fancy rules spend
-+/// N x [`BACKTRACK_LIMIT`] steps on one flow. fancy-regex does
++/// N times the per-pattern limit in steps on one flow.
++/// fancy-regex does
 +/// not report steps spent, so each evaluation is charged the
 +/// per-pattern limit as its worst case; the aggregate is sized
 +/// for a hundred such evaluations, far past a real rule list's
@@ -29163,12 +29633,20 @@ index 17d1154b40d580ad5e0764cdc3ace2ad5989b674..d4bfa9e96e3c65022c69fd0028e5accf
 +/// CPU. Past it, a fancy rule reads as no match (the same
 +/// reading a single pattern past its limit gets) and routing
 +/// continues with the rules after it.
-+pub(crate) const FANCY_AGGREGATE_LIMIT: usize = 100 * BACKTRACK_LIMIT;
-+
-+#[derive(Clone, Copy)]
-+pub(crate) struct FancyBudget {
++///
++/// The budget is a handle the caller carries: a routing run
++/// holds one for the whole flow, and a caller asking a rule
++/// set several questions for one flow (or one DNS lookup)
++/// passes the same handle to each `*_with_budget` query, so
++/// the cap is on the sum, not on each question. The plain
++/// `match_domain` / `match_ip` queries mint a fresh budget
++/// per call and are only for a single, standalone question.
++#[derive(Clone, Copy, Debug)]
++pub struct FancyBudget {
 +    remaining: usize,
 +}
++
++pub(crate) const FANCY_AGGREGATE_LIMIT: usize = 100 * BACKTRACK_LIMIT;
 +
 +impl Default for FancyBudget {
 +    fn default() -> FancyBudget {
@@ -29179,6 +29657,11 @@ index 17d1154b40d580ad5e0764cdc3ace2ad5989b674..d4bfa9e96e3c65022c69fd0028e5accf
 +}
 +
 +impl FancyBudget {
++    /// Steps still unspent in this budget.
++    pub fn remaining(&self) -> usize {
++        self.remaining
++    }
++
 +    pub(crate) fn is_match(&mut self, regex: &fancy_regex::Regex, text: &str) -> bool {
 +        if self.remaining < BACKTRACK_LIMIT {
 +            log_fancy_limit("aggregate");
@@ -29198,12 +29681,15 @@ index 17d1154b40d580ad5e0764cdc3ace2ad5989b674..d4bfa9e96e3c65022c69fd0028e5accf
 +/// A fancy pattern past its budget reads as no match; say so,
 +/// sampled, so a legitimate pattern silently not matching (or
 +/// a list silently exhausting the aggregate) is discoverable
-+/// without a log flood from a crafted one.
++/// without a log flood from a crafted one. The counters are
++/// per kind: one shared counter let a run of per-pattern
++/// reports swallow the first aggregate report (and the other
++/// way round), so the kind in the sampled line was whichever
++/// happened to land on the sampling point.
 +fn log_fancy_limit(kind: &str) {
-+    use std::sync::atomic::{AtomicU64, Ordering};
-+    static COUNT: AtomicU64 = AtomicU64::new(0);
-+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
-+    if count == 0 || count % 1024 == 1023 {
++    use std::sync::atomic::Ordering;
++    let count = fancy_limit_counter(kind).fetch_add(1, Ordering::Relaxed);
++    if sampled(count) {
 +        tracing::warn!(
 +            "rules: a fancy-regex pattern exceeded its {kind} backtracking budget \
 +             and reads as no match ({} so far)",
@@ -29211,10 +29697,27 @@ index 17d1154b40d580ad5e0764cdc3ace2ad5989b674..d4bfa9e96e3c65022c69fd0028e5accf
 +        );
 +    }
 +}
++
++fn fancy_limit_counter(kind: &str) -> &'static std::sync::atomic::AtomicU64 {
++    use std::sync::atomic::AtomicU64;
++    static PER_PATTERN: AtomicU64 = AtomicU64::new(0);
++    static AGGREGATE: AtomicU64 = AtomicU64::new(0);
++    if kind == "aggregate" {
++        &AGGREGATE
++    } else {
++        &PER_PATTERN
++    }
++}
++
++/// The first report, then one in every 1024.
++fn sampled(count: u64) -> bool {
++    count == 0 || count % 1024 == 1023
++}
++
  pub use stats::RuleActivity;
  
  #[cfg(test)]
-@@ -42,3 +114,32 @@ mod differential;
+@@ -42,3 +148,46 @@ mod differential;
  mod program_tests;
  #[cfg(test)]
  mod testkit;
@@ -29245,6 +29748,20 @@ index 17d1154b40d580ad5e0764cdc3ace2ad5989b674..d4bfa9e96e3c65022c69fd0028e5accf
 +        assert_eq!(budget.remaining, 0);
 +        assert!(!budget.is_match(&regex, "https://example.com/"));
 +        assert_eq!(budget.remaining, 0);
++    }
++
++    #[test]
++    fn limit_reports_sample_per_kind() {
++        // Separate counters, so neither kind's first report is
++        // swallowed by the other's sampling phase.
++        assert!(!std::ptr::eq(
++            super::fancy_limit_counter("aggregate"),
++            super::fancy_limit_counter("per-pattern")
++        ));
++        assert!(super::sampled(0));
++        assert!(!super::sampled(1));
++        assert!(super::sampled(1023));
++        assert!(!super::sampled(1024));
 +    }
 +}
 diff --git a/crates/rules/src/mrs.rs b/crates/rules/src/mrs.rs
@@ -29501,17 +30018,170 @@ index ca85dd447ff4e35bc39612067d8b87fa5aad3223..47d667e70b9da2c24949c751bc6f6e52
      );
  
 diff --git a/crates/rules/src/ruleset/mod.rs b/crates/rules/src/ruleset/mod.rs
-index af81e004bcbeb864041c241be473aac8c7925d3f..1ac51e57094f2fc34d1096fe72e0faf15762b723 100644
+index af81e004bcbeb864041c241be473aac8c7925d3f..642f4d556d42db9beeaad49ecf67b6f1fe4bd71b 100644
 --- a/crates/rules/src/ruleset/mod.rs
 +++ b/crates/rules/src/ruleset/mod.rs
-@@ -395,6 +395,7 @@ impl RuleSet {
+@@ -353,23 +353,57 @@ impl RuleSet {
+     }
+ 
+     /// A domain-only query, as `nameserver-policy` and `fake-ip-filter` ask.
++    /// A standalone question: it mints a fresh fancy-regex budget, so a
++    /// caller asking several questions for one flow or lookup uses
++    /// [`RuleSet::match_domain_with_budget`] with one shared handle and
++    /// the aggregate cap binds the sum.
+     pub fn match_domain(&self, host: &str, geo: &GeoStore) -> bool {
++        self.match_domain_with_budget(host, geo, &mut crate::FancyBudget::default())
++    }
++
++    /// [`RuleSet::match_domain`] charged against the caller's budget:
++    /// repeated queries with the same handle share one aggregate cap
++    /// instead of each resetting it.
++    pub fn match_domain_with_budget(
++        &self,
++        host: &str,
++        geo: &GeoStore,
++        budget: &mut crate::FancyBudget,
++    ) -> bool {
+         match &self.body {
+             Body::Domain(set) | Body::Mixed { domains: set, .. } => {
+                 set.as_ref().is_some_and(|set| set.has(host))
+             }
+-            _ => self.query(host, None, geo),
++            _ => self.query(host, None, geo, budget),
+         }
+     }
+ 
++    /// The address form of [`RuleSet::match_domain`], with the same
++    /// fresh-budget-per-call reading.
+     pub fn match_ip(&self, ip: IpAddr, geo: &GeoStore) -> bool {
++        self.match_ip_with_budget(ip, geo, &mut crate::FancyBudget::default())
++    }
++
++    /// [`RuleSet::match_ip`] charged against the caller's budget.
++    pub fn match_ip_with_budget(
++        &self,
++        ip: IpAddr,
++        geo: &GeoStore,
++        budget: &mut crate::FancyBudget,
++    ) -> bool {
+         match &self.body {
+             Body::Ip(set) | Body::Mixed { ips: set, .. } => set.contains(ip),
+-            _ => self.query("", Some(ip), geo),
++            _ => self.query("", Some(ip), geo, budget),
+         }
+     }
+ 
+-    fn query(&self, host: &str, ip: Option<IpAddr>, geo: &GeoStore) -> bool {
++    fn query(
++        &self,
++        host: &str,
++        ip: Option<IpAddr>,
++        geo: &GeoStore,
++        budget: &mut crate::FancyBudget,
++    ) -> bool {
+         let src: std::net::SocketAddr = ([0, 0, 0, 0], 0).into();
+         let flow = FlowMeta {
+             dscp: 0,
+@@ -386,6 +420,13 @@ impl RuleSet {
+             ..RouteState::default()
+         };
+         static EMPTY_URLS: crate::runs::UrlSet = crate::runs::UrlSet::empty();
++        // The caller's budget rides in and back out, as a
++        // routing run carries it across steps: whatever this
++        // query charges stays charged for the next one. (A
++        // host/ip query carries no URL today, so no fancy
++        // pattern is charged here yet; the handle is what
++        // keeps the aggregate claim true if one ever is,
++        // instead of each query silently resetting it.)
+         let mut ev = Ev::new(
+             &flow,
+             &state,
+@@ -395,8 +436,11 @@ impl RuleSet {
              Default::default(),
              &EMPTY_URLS,
              None,
-+            crate::FancyBudget::default(),
++            *budget,
          );
-         self.matches(&mut ev).unwrap_or(false)
+-        self.matches(&mut ev).unwrap_or(false)
++        let matched = self.matches(&mut ev).unwrap_or(false);
++        *budget = ev.fancy;
++        matched
      }
+ }
+ 
+@@ -470,9 +514,29 @@ impl RuleSetHandle {
+         self.set.load().match_domain(host, geo)
+     }
+ 
++    /// [`RuleSet::match_domain_with_budget`] through the handle.
++    pub fn match_domain_with_budget(
++        &self,
++        host: &str,
++        geo: &GeoStore,
++        budget: &mut crate::FancyBudget,
++    ) -> bool {
++        self.set.load().match_domain_with_budget(host, geo, budget)
++    }
++
+     pub fn match_ip(&self, ip: IpAddr, geo: &GeoStore) -> bool {
+         self.set.load().match_ip(ip, geo)
+     }
++
++    /// [`RuleSet::match_ip_with_budget`] through the handle.
++    pub fn match_ip_with_budget(
++        &self,
++        ip: IpAddr,
++        geo: &GeoStore,
++        budget: &mut crate::FancyBudget,
++    ) -> bool {
++        self.set.load().match_ip_with_budget(ip, geo, budget)
++    }
+ }
+ 
+ #[derive(Default)]
+diff --git a/crates/rules/src/ruleset/tests.rs b/crates/rules/src/ruleset/tests.rs
+index 480c3788faf8ad8c4f715867bbb2534717db8120..4a057e7f7ce63c47d7d45da69675c92f58b02644 100644
+--- a/crates/rules/src/ruleset/tests.rs
++++ b/crates/rules/src/ruleset/tests.rs
+@@ -647,3 +647,38 @@ fn program_memory_counts_main_table_once_and_includes_sub_rules() {
+         main.heap_bytes() + sub.heap_bytes() + names
+     );
+ }
++
++#[test]
++fn repeated_queries_share_one_fancy_budget() {
++    // One handle across many queries of the same classical set:
++    // charges made between queries accumulate against the same
++    // cap, and no query refills it. (A host/ip query charges
++    // nothing today -- it carries no URL -- so the pin is that
++    // the handle round-trips unspent and unrefilled, and that
++    // an exhausted handle stays exhausted across queries.)
++    let set = RuleSet::from_entries(
++        Behavior::Classical,
++        strings(&["DOMAIN-SUFFIX,example.com", "IP-CIDR,10.0.0.0/8,no-resolve"]),
++        &env(),
++    )
++    .set;
++    let geo = GeoStore::new(".");
++    let regex = crate::fancy_regex(r"(?=https://)https://example\.com/").unwrap();
++    let mut budget = crate::FancyBudget::default();
++    for _ in 0..50 {
++        assert!(budget.is_match(&regex, "https://example.com/"));
++    }
++    let half = budget.remaining();
++    for _ in 0..150 {
++        assert!(set.match_domain_with_budget("a.example.com", &geo, &mut budget));
++        assert!(set.match_ip_with_budget("10.1.1.1".parse().unwrap(), &geo, &mut budget));
++    }
++    assert_eq!(budget.remaining(), half);
++    for _ in 0..50 {
++        assert!(budget.is_match(&regex, "https://example.com/"));
++    }
++    assert_eq!(budget.remaining(), 0);
++    assert!(set.match_domain_with_budget("a.example.com", &geo, &mut budget));
++    assert_eq!(budget.remaining(), 0);
++    assert!(!budget.is_match(&regex, "https://example.com/"));
++}
 diff --git a/crates/rules/src/run.rs b/crates/rules/src/run.rs
 index bc7620f89ea9470533e94184ae2f0de1d55ebee4..ab68122da390ebee91ed1e7c0997ea4f5c0f6772 100644
 --- a/crates/rules/src/run.rs
@@ -29686,7 +30356,7 @@ index e186aca85994a6a7ff0885be138930aebd35dd6b..e35b52d1769b33eb1e7f81bfd0be3832
      }
  
 diff --git a/crates/tls/src/buffered.rs b/crates/tls/src/buffered.rs
-index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8ee0fe4cc 100644
+index 8df157252c630fb150995591431dad1023272a9d..95b1e8b6b3f21a93a5221e503f9f78e6438965af 100644
 --- a/crates/tls/src/buffered.rs
 +++ b/crates/tls/src/buffered.rs
 @@ -1,11 +1,13 @@
@@ -29704,8 +30374,19 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
  use crate::record::{Keys, RecordStream};
  use crate::record_io::RecordIo;
  use crate::rustls_backend::RustlsStream;
-@@ -25,8 +27,79 @@ pub struct BufferedTls {
+@@ -23,10 +25,101 @@ pub struct BufferedTls {
+     read_started: bool,
+     write_pending: bool,
      closing: bool,
++    /// This connection already counted in `split_stats`: a refused
++    /// conversion counts the fallback but keeps the connection, so
++    /// the relay's later split retries the conversion and must not
++    /// count a second time — neither the same fallback again nor
++    /// a native success the retry may now reach (a flush cleared
++    /// the pending write meanwhile). The first outcome is the
++    /// counted one; `native()`/`fallback()` stay connection
++    /// counts, not attempt counts.
++    split_counted: bool,
  }
  
 -pub(crate) fn split_event(backend: &str, outcome: &str, reason: &str) {
@@ -29718,8 +30399,10 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
 +/// record engine (`try_into_record`, counted under the handshake
 +/// backend) or the split itself (counted under the record/tls13
 +/// owner, or as a locked fallback). A converted connection carries
-+/// `RecordStream::split_counted`, so its later split does not count
-+/// a second time; `native()` is therefore a connection count, not
++/// `RecordStream::split_counted`, and a refused conversion carries
++/// `BufferedTls::split_counted`, so neither a later split nor a
++/// retried conversion counts a second time; `native()` is
++/// therefore a connection count, not
 +/// an event count. Counting only, no per-flow log line: the delta
 +/// a caller snapshots around one flow is process-global and other
 +/// flows move it too, so a per-flow delta line would misattribute.
@@ -29764,6 +30447,15 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
 +    event.counter().fetch_add(1, Ordering::Relaxed);
 +}
 +
++/// Claims a connection's one split count: `true` exactly once per
++/// flag, whichever outcome (native, fallback, error) claims first.
++/// Every counting site on a connection that can be retried goes
++/// through this, so a refusal followed by a retried conversion —
++/// refused again, or now succeeding — still counts once.
++fn claim_split_count(counted: &mut bool) -> bool {
++    !std::mem::replace(counted, true)
++}
++
 +pub(crate) fn split_stats() -> SplitStats {
 +    SplitStats {
 +        rustls_native: SPLIT_RUSTLS_NATIVE.load(Ordering::Relaxed),
@@ -29786,11 +30478,23 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
  }
  
  impl BufferedTls {
-@@ -50,10 +123,10 @@ impl BufferedTls {
+@@ -47,13 +140,22 @@ impl BufferedTls {
+             read_started: false,
+             write_pending: false,
+             closing: false,
++            split_counted: false,
          }
      }
  
 -    fn name(&self) -> &'static str {
++    /// Counts this connection's split outcome unless an earlier
++    /// attempt already did (see `split_counted`).
++    fn count_split(&mut self, event: SplitEvent) {
++        if claim_split_count(&mut self.split_counted) {
++            split_event(event);
++        }
++    }
++
 +    fn fallback_event(&self) -> SplitEvent {
          match self.backend {
 -            Backend::Rustls(_) => "rustls",
@@ -29800,18 +30504,51 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
          }
      }
  
-@@ -147,8 +220,8 @@ impl BufferedTls {
+@@ -137,18 +239,15 @@ impl BufferedTls {
+         }
+     }
  
+-    #[cfg(test)]
+-    pub(crate) fn test_kernel_ready(&self) -> bool {
+-        match &self.backend {
+-            Backend::Rustls(stream) => stream.get_ref().1.can_handoff_to_kernel(),
+-            Backend::Boring { .. } => false,
+-        }
+-    }
+-
      /// Refusal keeps the original TLS object, including errors and partially processed I/O.
-     pub(crate) fn try_into_record(self) -> Result<io::Result<RecordStream>, Self> {
+-    pub(crate) fn try_into_record(self) -> Result<io::Result<RecordStream>, Self> {
 -        if let Some(reason) = self.fallback_reason() {
 -            split_event(self.name(), "fallback", reason);
++    /// Counting goes through `count_split`: the first attempt's
++    /// outcome is the connection's one count, so a refusal here
++    /// (counted fallback, connection kept) makes the relay split's
++    /// retry count nothing — refused again or succeeding now.
++    pub(crate) fn try_into_record(mut self) -> Result<io::Result<RecordStream>, Self> {
 +        if self.fallback_reason().is_some() {
-+            split_event(self.fallback_event());
++            let event = self.fallback_event();
++            self.count_split(event);
              return Err(self);
          }
          let Self {
-@@ -165,12 +238,14 @@ impl BufferedTls {
+@@ -156,7 +255,16 @@ impl BufferedTls {
+             read_started,
+             write_pending,
+             closing,
++            mut split_counted,
+         } = self;
++        // The claim moves with the connection: into the record
++        // stream on success (its `split_counted`), back into the
++        // buffered object on a BoringSSL refusal.
++        let mut count = |event: SplitEvent| {
++            if claim_split_count(&mut split_counted) {
++                split_event(event);
++            }
++        };
+         match backend {
+             Backend::Rustls(stream) => {
+                 let (io, conn) = (*stream).into_inner();
+@@ -165,12 +273,14 @@ impl BufferedTls {
                      .dangerous_into_kernel_connection()
                      .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
                      .and_then(|(secrets, kernel)| Keys::from_rustls(secrets, kernel))
@@ -29824,7 +30561,7 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
 +                    .map(|keys| {
 +                        RecordStream::new(io, keys, alpn, Vec::new(), Vec::new()).split_counted()
 +                    });
-+                split_event(if result.is_ok() {
++                count(if result.is_ok() {
 +                    SplitEvent::RustlsNative
 +                } else {
 +                    SplitEvent::Error
@@ -29832,12 +30569,12 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
                  Ok(result)
              }
              Backend::Boring { mut stream, slot } => {
-@@ -178,17 +253,18 @@ impl BufferedTls {
+@@ -178,26 +288,28 @@ impl BufferedTls {
                      Ok(Some((keys, alpn))) => {
                          let placeholder: BoxStream = Box::new(tokio::io::duplex(1).0);
                          let io = std::mem::replace(stream.get_mut(), RecordIo::new(placeholder));
 -                        split_event("boring", "native", "quiescent");
-+                        split_event(SplitEvent::BoringNative);
++                        count(SplitEvent::BoringNative);
                          Ok(Ok(RecordStream::new(
                              io,
                              keys,
@@ -29850,20 +30587,22 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
                      }
                      Ok(None) => {
 -                        split_event("boring", "fallback", "buffered-or-ineligible");
-+                        split_event(SplitEvent::BoringFallback);
++                        count(SplitEvent::BoringFallback);
                          Err(Self {
                              backend: Backend::Boring { stream, slot },
                              read_started,
-@@ -197,7 +273,7 @@ impl BufferedTls {
+                             write_pending,
+                             closing,
++                            split_counted,
                          })
                      }
                      Err(err) => {
 -                        split_event("boring", "error", "export");
-+                        split_event(SplitEvent::Error);
++                        count(SplitEvent::Error);
                          Ok(Err(err))
                      }
                  }
-@@ -213,11 +289,17 @@ impl AsyncRead for BufferedTls {
+@@ -213,11 +325,17 @@ impl AsyncRead for BufferedTls {
          out: &mut ReadBuf<'_>,
      ) -> Poll<io::Result<()>> {
          let this = self.get_mut();
@@ -29883,7 +30622,7 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
      }
  }
  
-@@ -236,12 +318,35 @@ impl AsyncWrite for BufferedTls {
+@@ -236,12 +354,35 @@ impl AsyncWrite for BufferedTls {
          result
      }
  
@@ -29921,10 +30660,24 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
      }
  
      fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-@@ -297,3 +402,46 @@ pub(crate) fn failed_split(err: io::Error) -> (BoxRead, BoxWrite) {
+@@ -297,3 +438,74 @@ pub(crate) fn failed_split(err: io::Error) -> (BoxRead, BoxWrite) {
          message: err.to_string(),
      })
  }
++
++#[cfg(test)]
++impl BufferedTls {
++    pub(crate) fn was_split_counted(&self) -> bool {
++        self.split_counted
++    }
++
++    pub(crate) fn test_kernel_ready(&self) -> bool {
++        match &self.backend {
++            Backend::Rustls(stream) => stream.get_ref().1.can_handoff_to_kernel(),
++            Backend::Boring { .. } => false,
++        }
++    }
++}
 +
 +#[cfg(test)]
 +#[allow(clippy::unwrap_used, reason = "test code")]
@@ -29942,6 +30695,20 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
 +            &Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)))
 +        ));
 +        assert!(!write_pending_after_flush(false, &Poll::Pending));
++    }
++
++    #[test]
++    fn a_split_count_is_claimed_exactly_once_whichever_outcome_is_first() {
++        // The fallback shape: a refused conversion claims the
++        // count, the relay split's retry claims nothing — whether
++        // it is refused again or now succeeds natively. The
++        // native-first shape is the same flag from the other side.
++        for _first in [SplitEvent::RustlsFallback, SplitEvent::RustlsNative] {
++            let mut counted = false;
++            assert!(claim_split_count(&mut counted), "first attempt counts");
++            assert!(!claim_split_count(&mut counted), "retry does not");
++            assert!(!claim_split_count(&mut counted), "nor a third attempt");
++        }
 +    }
 +
 +    #[test]
@@ -29969,7 +30736,7 @@ index 8df157252c630fb150995591431dad1023272a9d..037f85028af21ce26c144ff4886219f8
 +    }
 +}
 diff --git a/crates/tls/src/ciphers.rs b/crates/tls/src/ciphers.rs
-index 44e2690d9ed906c758fc48e19ef9bc1826607654..e9e2b54c2f2a814dc90037451061bc5ac9f6b859 100644
+index 44e2690d9ed906c758fc48e19ef9bc1826607654..1eaf672d582b0e958681fa71d8a65c867421d929 100644
 --- a/crates/tls/src/ciphers.rs
 +++ b/crates/tls/src/ciphers.rs
 @@ -1,6 +1,12 @@
@@ -29985,7 +30752,7 @@ index 44e2690d9ed906c758fc48e19ef9bc1826607654..e9e2b54c2f2a814dc90037451061bc5a
  
  use std::io;
  
-@@ -62,19 +68,62 @@ fn record_len(len: usize) -> Result<[u8; 2], rustls::Error> {
+@@ -62,19 +68,72 @@ fn record_len(len: usize) -> Result<[u8; 2], rustls::Error> {
          .map_err(|_| rustls::Error::EncryptError)
  }
  
@@ -30021,7 +30788,17 @@ index 44e2690d9ed906c758fc48e19ef9bc1826607654..e9e2b54c2f2a814dc90037451061bc5a
 +) -> Result<(), rustls::Error> {
 +    let [hi, lo] = record_len(len)?;
 +    out.clear();
-+    out.reserve(5 + len);
++    // Exact, not amortized: a recycled buffer's capacity only
++    // ever grows, so `reserve`'s doubling would pin up to twice
++    // the largest record (~32 KiB) per spare buffer for the
++    // connection's life. `reserve_exact` bounds capacity to the
++    // largest record actually sealed (~16.4 KiB, plus allocator
++    // rounding); the cost is a realloc on each step up in record
++    // size instead of every other one, bounded by the record
++    // size ceiling and gone once a buffer has sealed a full
++    // record. With the spare cap, total pinned seal memory is
++    // at most four such buffers (~65 KiB).
++    out.reserve_exact(5 + len);
 +    out.extend_from_slice(&[u8::from(typ)]);
 +    out.extend_from_slice(&u16::from(version).to_be_bytes());
 +    out.extend_from_slice(&[hi, lo]);
@@ -30051,7 +30828,7 @@ index 44e2690d9ed906c758fc48e19ef9bc1826607654..e9e2b54c2f2a814dc90037451061bc5a
      Ok(Box::new(Tls13Cipher {
          key: key(algorithm, key_bytes)?,
          iv,
-@@ -93,27 +142,46 @@ impl Tls13Cipher {
+@@ -93,27 +152,46 @@ impl Tls13Cipher {
      }
  }
  
@@ -30108,7 +30885,7 @@ index 44e2690d9ed906c758fc48e19ef9bc1826607654..e9e2b54c2f2a814dc90037451061bc5a
          ))
      }
  
-@@ -154,7 +222,7 @@ fn next_secret(suite: Suite, secret: &[u8]) -> Vec<u8> {
+@@ -154,7 +232,7 @@ fn next_secret(suite: Suite, secret: &[u8]) -> Vec<u8> {
  }
  
  impl KeySchedule for Tls13Schedule {
@@ -30117,7 +30894,7 @@ index 44e2690d9ed906c758fc48e19ef9bc1826607654..e9e2b54c2f2a814dc90037451061bc5a
          self.tx = next_secret(self.suite, &self.tx);
          Ok(Box::new(Tls13Cipher::new(self.suite, &self.tx)?))
      }
-@@ -216,28 +284,45 @@ impl Tls12GcmSeal {
+@@ -216,28 +294,45 @@ impl Tls12GcmSeal {
      }
  }
  
@@ -30175,7 +30952,7 @@ index 44e2690d9ed906c758fc48e19ef9bc1826607654..e9e2b54c2f2a814dc90037451061bc5a
      }
  
      fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-@@ -287,25 +372,41 @@ struct Tls12ChaCha {
+@@ -287,25 +382,41 @@ struct Tls12ChaCha {
      iv: Iv,
  }
  
@@ -30229,7 +31006,7 @@ index 44e2690d9ed906c758fc48e19ef9bc1826607654..e9e2b54c2f2a814dc90037451061bc5a
      }
  
      fn encrypted_payload_len(&self, payload_len: usize) -> usize {
-@@ -313,6 +414,19 @@ impl MessageEncrypter for Tls12ChaCha {
+@@ -313,6 +424,19 @@ impl MessageEncrypter for Tls12ChaCha {
      }
  }
  
@@ -30249,7 +31026,7 @@ index 44e2690d9ed906c758fc48e19ef9bc1826607654..e9e2b54c2f2a814dc90037451061bc5a
  impl MessageDecrypter for Tls12ChaCha {
      fn decrypt<'a>(
          &mut self,
-@@ -337,7 +451,7 @@ impl MessageDecrypter for Tls12ChaCha {
+@@ -337,7 +461,7 @@ impl MessageDecrypter for Tls12ChaCha {
  struct NoKeyUpdate;
  
  impl KeySchedule for NoKeyUpdate {
@@ -30258,7 +31035,7 @@ index 44e2690d9ed906c758fc48e19ef9bc1826607654..e9e2b54c2f2a814dc90037451061bc5a
          Err(invalid("tls: TLS 1.2 has no KeyUpdate"))
      }
  
-@@ -392,7 +506,7 @@ pub(crate) fn tls12_keys(
+@@ -392,7 +516,7 @@ pub(crate) fn tls12_keys(
      } else {
          (client_key, server_key, client_iv, server_iv)
      };
@@ -30806,10 +31583,10 @@ index 175c58230a302bed74fa4ace6830f5cea75e4d7d..79429149e2dd08ad243292500e565923
      /// Go's server sends an `unexpected_message` alert before it fails; this one sends none.
      pub(crate) fn serving(mut self) -> Self {
 diff --git a/crates/tls/src/record/send.rs b/crates/tls/src/record/send.rs
-index cc2afa68cc255861841ca54330db0a1b83f5e7ae..f6bc731aedc26e1e81c0c0e077e35996dbf2a855 100644
+index cc2afa68cc255861841ca54330db0a1b83f5e7ae..c627faa90fa047f512b061539c861bb38e846eb4 100644
 --- a/crates/tls/src/record/send.rs
 +++ b/crates/tls/src/record/send.rs
-@@ -5,24 +5,37 @@ use std::sync::Arc;
+@@ -5,24 +5,51 @@ use std::sync::Arc;
  use std::sync::atomic::Ordering;
  use std::task::{Context, Poll, ready};
  
@@ -30826,10 +31603,17 @@ index cc2afa68cc255861841ca54330db0a1b83f5e7ae..f6bc731aedc26e1e81c0c0e077e35996
  };
  
 +/// Drained record buffers kept for reuse. One write seals at most
-+/// `MAX_WRITE_SLICES - 1` records plus a KeyUpdate answer, so this
-+/// covers a full write's worth; past it buffers drop instead of
-+/// pinning up to ~16 KiB each on an idle connection.
-+const MAX_SPARE_RECORD_BUFFERS: usize = MAX_WRITE_SLICES;
++/// `MAX_WRITE_SLICES - 1` records plus a KeyUpdate answer; keeping
++/// all of them pinned ~131 KiB (8 x ~16.4 KiB) on every idle or
++/// pooled-standby connection, so the cap is 4 (~65 KiB pinned):
++/// writes of up to four records — the common relay chunk — still
++/// seal with no steady-state allocation, and a full-width write
++/// recycles four of its seven records and allocates the rest,
++/// dropping the surplus on drain instead of pinning it. Buffer
++/// capacities never shrink (see `write_header`), so the pinned
++/// bound is this cap times the largest record sealed, at most
++/// ~16.4 KiB each.
++const MAX_SPARE_RECORD_BUFFERS: usize = 4;
 +
  pub(super) struct Send {
      pub(super) shared: Arc<Shared>,
@@ -30845,11 +31629,18 @@ index cc2afa68cc255861841ca54330db0a1b83f5e7ae..f6bc731aedc26e1e81c0c0e077e35996
 +    /// as the next records' seal targets: steady state seals a
 +    /// record with no allocation (one per slot on first use, and
 +    /// one when a buffer must grow to a larger record).
++    /// "Steady state" is shape-bound: a buffer's capacity only
++    /// grows, to the largest record it has sealed, so alternating
++    /// record sizes converge — after each retained buffer has
++    /// sealed a largest-size record, no size pattern reallocates
++    /// (held by the multi-size test below). A write wider than
++    /// the spare cap allocates its records past the cap every
++    /// time; that is the pinned-memory trade above, not growth.
 +    pub(super) spare: Vec<Vec<u8>>,
      pub(super) sent: usize,
      pub(super) closed: bool,
  }
-@@ -68,7 +81,12 @@ impl Send {
+@@ -68,7 +95,12 @@ impl Send {
                  return;
              }
              n -= left;
@@ -30863,7 +31654,7 @@ index cc2afa68cc255861841ca54330db0a1b83f5e7ae..f6bc731aedc26e1e81c0c0e077e35996
              self.sent = 0;
          }
      }
-@@ -91,11 +109,16 @@ impl Send {
+@@ -91,11 +123,16 @@ impl Send {
              version: ProtocolVersion::TLSv1_2,
              payload,
          };
@@ -30885,7 +31676,7 @@ index cc2afa68cc255861841ca54330db0a1b83f5e7ae..f6bc731aedc26e1e81c0c0e077e35996
          self.seq += 1;
          self.out.push_back(sealed);
          Ok(())
-@@ -116,6 +139,17 @@ impl Send {
+@@ -116,6 +153,17 @@ impl Send {
      }
  
      fn answer_key_update(&mut self) -> io::Result<()> {
@@ -30903,7 +31694,7 @@ index cc2afa68cc255861841ca54330db0a1b83f5e7ae..f6bc731aedc26e1e81c0c0e077e35996
          if self.shared.answer_key_update.swap(false, Ordering::AcqRel) {
              self.rotate()?;
          }
-@@ -250,9 +284,205 @@ fn collect_vectored<'a>(bufs: &'a [IoSlice<'a>]) -> VectoredChunks<'a> {
+@@ -250,9 +298,321 @@ fn collect_vectored<'a>(bufs: &'a [IoSlice<'a>]) -> VectoredChunks<'a> {
  }
  
  #[cfg(test)]
@@ -30977,6 +31768,122 @@ index cc2afa68cc255861841ca54330db0a1b83f5e7ae..f6bc731aedc26e1e81c0c0e077e35996
 +            }
 +        }
 +        assert_eq!(send.seq, 100);
++    }
++
++    #[test]
++    fn alternating_record_sizes_converge_to_bounded_reuse() {
++        // The multi-size shape behind "steady state 0": sizes
++        // jump between full records and small ones, in single-
++        // and multi-record writes. A spare buffer's capacity
++        // only grows (to the largest record it sealed), so
++        // after warmup the retained allocations are the same
++        // pointers at the same capacities every round — size
++        // jumps do not reallocate — and the retained total is
++        // bounded by the spare cap times one full record.
++        let mut send = test_send();
++        let waker = std::task::Waker::noop();
++        let mut cx = Context::from_waker(waker);
++        let mut sink = tokio::io::sink();
++        let shapes: Vec<Vec<u8>> = [
++            MAX_PLAINTEXT,
++            100,
++            MAX_PLAINTEXT + 100,
++            4096,
++            1,
++            2 * MAX_PLAINTEXT + 100,
++            100,
++            // Four records: pops every retained spare, so no
++            // buffer stays buried at the bottom of the stack
++            // at a small capacity.
++            4 * MAX_PLAINTEXT,
++        ]
++        .iter()
++        .map(|&len| vec![0xabu8; len])
++        .collect();
++        let mut settled: Option<Vec<(*const u8, usize)>> = None;
++        for round in 0..60 {
++            // Rotate the shape order each round so buffers cycle
++            // through roles instead of one always taking the
++            // small tail record.
++            for payload in shapes
++                .iter()
++                .cycle()
++                .skip(round % shapes.len())
++                .take(shapes.len())
++            {
++                let written = send.poll_write(&mut sink, &mut cx, &[payload]);
++                assert!(matches!(written, Poll::Ready(Ok(n)) if n == payload.len()));
++                assert!(send.out.is_empty(), "sink took every record");
++                assert!(
++                    send.spare.len() <= MAX_SPARE_RECORD_BUFFERS,
++                    "spare past its cap"
++                );
++                for spare in &send.spare {
++                    // One full record plus allocator rounding,
++                    // never the doubling overshoot.
++                    assert!(
++                        spare.capacity() < 2 * (MAX_PLAINTEXT + 5 + 17),
++                        "capacity {} unbounded",
++                        spare.capacity()
++                    );
++                }
++            }
++            // As a set: the LIFO order rotates deterministically
++            // through the shapes; the allocations are what must
++            // not change.
++            let mut retained: Vec<(*const u8, usize)> = send
++                .spare
++                .iter()
++                .map(|spare| (spare.as_ptr(), spare.capacity()))
++                .collect();
++            retained.sort_unstable();
++            match &settled {
++                // Settled once every retained buffer has sealed
++                // a full record: capacity never shrinks and no
++                // record is larger, so from here no size pattern
++                // can reallocate one.
++                None if retained.len() == MAX_SPARE_RECORD_BUFFERS
++                    && retained
++                        .iter()
++                        .all(|&(_, cap)| cap >= MAX_PLAINTEXT + 5 + 17) =>
++                {
++                    settled = Some(retained);
++                }
++                Some(expected) => assert_eq!(
++                    &retained, expected,
++                    "round {round} reallocated a settled spare buffer"
++                ),
++                None => {}
++            }
++        }
++        assert!(
++            settled.is_some(),
++            "spare buffers never all grew to full size"
++        );
++        assert_eq!(
++            send.spare.len(),
++            MAX_SPARE_RECORD_BUFFERS,
++            "multi-record writes fill the spare to its cap, no further"
++        );
++    }
++
++    #[test]
++    fn a_full_width_write_recycles_only_the_spare_cap() {
++        // The pinned-memory trade, deterministically: a write
++        // sealing MAX_WRITE_SLICES - 1 records retains exactly
++        // the cap on drain and drops the surplus, round after
++        // round, so an idle connection pins the cap's worth
++        // (~65 KiB), not a full write's (~131 KiB).
++        let mut send = test_send();
++        let payload = vec![0xabu8; MAX_WRITE];
++        let waker = std::task::Waker::noop();
++        let mut cx = Context::from_waker(waker);
++        let mut sink = tokio::io::sink();
++        for _ in 0..10 {
++            let written = send.poll_write(&mut sink, &mut cx, &[&payload]);
++            assert!(matches!(written, Poll::Ready(Ok(MAX_WRITE))));
++            assert_eq!(send.spare.len(), MAX_SPARE_RECORD_BUFFERS);
++        }
 +    }
 +
 +    #[test]
@@ -31109,6 +32016,28 @@ index cc2afa68cc255861841ca54330db0a1b83f5e7ae..f6bc731aedc26e1e81c0c0e077e35996
      #[test]
      fn collect_vectored_uses_stack_up_to_eight_and_falls_back_to_heap_past_eight() {
          let empty = [IoSlice::new(&[]), IoSlice::new(&[])];
+diff --git a/crates/tls/src/record_io.rs b/crates/tls/src/record_io.rs
+index f26173652c1a8a6bb37f883fe2bc584f8923ee7c..67b57d269472e0e31fc0f69e2661fbb12643becf 100644
+--- a/crates/tls/src/record_io.rs
++++ b/crates/tls/src/record_io.rs
+@@ -236,6 +236,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for RecordIo<S> {
+                 }
+                 State::Body { left } => {
+                     let want = left.min(buf.remaining());
++                    // `initialize_unfilled_to` zeroes only the
++                    // not-yet-initialized part of the caller's
++                    // buffer: a reused relay buffer is already
++                    // initialized and pays no memset, a fresh
++                    // uninitialized one pays up to `want` bytes
++                    // even when the read returns fewer. Removing
++                    // that needs `ReadBuf::uninit` plus an unsafe
++                    // `assume_init` on the way back (this crate
++                    // has no unsafe), or a scratch buffer that
++                    // copies every byte to save the memset; both
++                    // cost more than the fresh-buffer case saves.
+                     let n = ready!(read_some(
+                         &mut this.inner,
+                         cx,
 diff --git a/crates/tls/src/tests/record.rs b/crates/tls/src/tests/record.rs
 index dbb0a4423536b14e3dea905320d54903dd57972c..65a5618e1f4e89b4a4cbd13fba0cbd28d35917eb 100644
 --- a/crates/tls/src/tests/record.rs
@@ -31132,7 +32061,7 @@ index dbb0a4423536b14e3dea905320d54903dd57972c..65a5618e1f4e89b4a4cbd13fba0cbd28
  }
  
 diff --git a/crates/tls/src/tests/split.rs b/crates/tls/src/tests/split.rs
-index 6f52f91192b6e9cde3da14bd1bc730f6df89ac54..23eb24402a321d439a4a2c5f58f483f54a3e803a 100644
+index 6f52f91192b6e9cde3da14bd1bc730f6df89ac54..ffbd7bcf027ad630efa506799242e39a7c906117 100644
 --- a/crates/tls/src/tests/split.rs
 +++ b/crates/tls/src/tests/split.rs
 @@ -525,6 +525,16 @@ impl AsyncWrite for SplitObserved {
@@ -31152,7 +32081,7 @@ index 6f52f91192b6e9cde3da14bd1bc730f6df89ac54..23eb24402a321d439a4a2c5f58f483f5
      fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
          Pin::new(&mut self.get_mut().io).poll_flush(cx)
      }
-@@ -951,3 +961,245 @@ async fn reality_record_owner_keeps_cached_plaintext_and_key_update_on_late_spli
+@@ -951,3 +961,265 @@ async fn reality_record_owner_keeps_cached_plaintext_and_key_update_on_late_spli
      read.read_to_end(&mut got).await.unwrap();
      assert_eq!(got, expected[5..]);
  }
@@ -31241,8 +32170,28 @@ index 6f52f91192b6e9cde3da14bd1bc730f6df89ac54..23eb24402a321d439a4a2c5f58f483f5
 +    assert_eq!(first, [31]);
 +    assert!(client.has_pending_plaintext());
 +
++    // The await-ready shape: conversion refused (fallback
++    // counted, connection kept), then the relay split retries
++    // the conversion. The connection must count exactly once:
++    // the first refusal claims the count and every retry —
++    // including the one inside `into_split` below — claims
++    // nothing. The counters are process-global and other tests
++    // move them concurrently, so the claim flag is the exact
++    // witness here; the claim itself is unit-tested in
++    // `buffered`.
++    if let crate::TlsConn::Buffered(ref stream) = client {
++        assert!(!stream.was_split_counted());
++    }
 +    let client = client.try_into_record().unwrap();
 +    assert!(matches!(client, crate::TlsConn::Buffered(_)));
++    if let crate::TlsConn::Buffered(ref stream) = client {
++        assert!(stream.was_split_counted(), "refusal claimed the count");
++    }
++    let client = client.try_into_record().unwrap();
++    assert!(matches!(client, crate::TlsConn::Buffered(_)));
++    if let crate::TlsConn::Buffered(ref stream) = client {
++        assert!(stream.was_split_counted(), "retry kept the claim");
++    }
 +    let client: BoxStream = Box::new(client);
 +    let (mut read, mut write) = client.into_split();
 +    assert_eq!(splits.load(Ordering::Relaxed), 0);

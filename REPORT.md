@@ -1,40 +1,47 @@
 # Nowhere 整合进 FlClash（Concord）— 报告
 
-## 当前状态（2026-12-24，nowhere13）
+## 当前状态（2026-12-24，nowhere14）
 
 基线 FlClash 0.9.7 / Concord `75f4014f32e149732979cf167485820199263400` /
-Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere13-arm64.apk**
-（50,062,228 字节，SHA256
-`a796c080c7a53909c5e8a431b75251e664f81996dab5598503b9e726eab2658f`，
-libconcord.so 36,092,200 字节 SHA256
-`6762d3c3c9b77e9eef367d81ff8bb17796ab461c5a445a66cbc366b456f06a7f`，
-补丁 nowhere-concord-097.patch 1,310,742 字节（209 文件）SHA256
-`df2082a3367103da86a36b284a54e3b97cca6818ca08b18e806b28c1cb9407ba`，
+Nowhere v3.6.2。当前包 **FlClash-0.9.7-nowhere14-arm64.apk**
+（50,066,324 字节，SHA256
+`6b4f95311c310b91a95c0bcba0c465020e6db3d248813d448e750c07d511e61e`，
+libconcord.so 36,101,336 字节 SHA256
+`0cdf448cc5e270991144a0a97ffa8e25011b88faa7c3dd902fc863f23f0291f5`，
+补丁 nowhere-concord-097.patch 1,352,626 字节（211 文件）SHA256
+`fe080058969cbb0cb40d566d1d0aa9eb50a698a83b60216b7c5e5ba6b95b6c5c`，
 build 脚本 SHA256
-`254d9bc51d0cc918cad876edefa02eed01f4f12f4c6efe810fa2e763f4f9e5d8`，
+`45d61dc5f522e24ffbccd2fca1dc6b2f65d7aea09c3d3a590210f55c24a9db6b`，
 swap 脚本 SHA256
-`53c552e7a9419408e8dce19c49e266376c907ee73054b414fb29c49a7a9f171c`，
-两脚本默认标签即 nowhere13；ci.yml 已随仓库推送（571+ 行，
-SHA256 以仓库 main 为准，本文件不再记其哈希防漂移），
+`1fd156ff6ab8ea776d9b9c51d4fac58dbfe83827ae244f4af3722912a60cb274`，
+两脚本默认标签即 nowhere14；ci.yml 已随仓库推送（SHA256
+以仓库 main 为准，本文件不再记其哈希与行数防漂移），
 release-grade: yes，keystore 在 ~/.config/flclash-nowhere/
-新路径），同 keystore 签名可覆盖安装 nowhere12，签名证书
+新路径），同 keystore 签名可覆盖安装 nowhere13，签名证书
 SHA256 指纹
 `d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`，
 701 条目逐条 SHA256 仅 `lib/arm64-v8a/libconcord.so` 与官方不同，
-apksigner v2+v3、zipalign 通过。nowhere13 是第七轮审计
-（外部第五轮从严审计）成立项的三批次修复，逐项销账见文末
-「第七轮审计修复与性能优化（nowhere13，2026-12-24）」；
+apksigner v2+v3、zipalign 通过。nowhere14 是第八轮审计
+（外部第六轮从严审计）成立项的三批次修复与性能优化，
+逐项销账见文末
+「第八轮审计修复与性能优化（nowhere14，2026-12-24）」；
 上一版见文末
-「第六轮审计修复与性能优化（nowhere12，2026-12-24）」。
+「第七轮审计修复与性能优化（nowhere13，2026-12-24）」。
 轮次对照：本报告「第 N 轮」为内部计数，外部审计报告自
-nowhere7 起编号，内部第七轮 = 外部第五轮。
+nowhere7 起编号，内部第八轮 = 外部第六轮。
 行为变化（nowhere12 遗留发行说明一并明示）：users: [] 全拒、
 >64MiB 订阅/加密 profile 经 ops 路径硬拒、vmess 单连接约
 1GiB 后断连重连、依赖 env 的 jq filter 拿到 {}；nowhere13
-新增见第七轮章节。controller 空 secret 只拒非 loopback，
-loopback 空 secret 照常开启（本机进程面仍在，设计取舍）。
-仍如实披露的限制：convert 警告 Dart 不读、编辑器无
-nowhere 表单、签名密钥单份无备份（需离线备份）、
+新增见第七轮章节；nowhere14 新增：controller 回环判定拒绝
+前导 `+` 的 host 写法、provider cache 304 keep 前以
+len+mtime 校验文件、外部改写同轮回退整包下载、duplicate-key
+note 带 JSON 路径、超限/拒绝日志采样按 kind 分计数、
+shadowquic introduced cap 拒绝有采样日志、TLS record spare
+buffer 8→4（每连接钉住内存约 131→65KiB）、Nowhere UDP
+域名目标缓存扩为 4 槽 LRU。controller 空 secret 只拒非
+loopback，loopback 空 secret 照常开启（本机进程面仍在，
+设计取舍）。仍如实披露的限制：convert 警告 Dart 不读、
+编辑器无 nowhere 表单、签名密钥单份无备份（需离线备份）、
 QUIC+dialer-proxy 域名 server fail-closed、crates/quic
 socket 层 GRO 坏 segment 项未动。QUIC 窗口
 16/128MiB、ACK 每 10 包、关 explicit pacing、DATAGRAM
@@ -1437,3 +1444,122 @@ seal opened 原子保留（exact 对账）、notes past-cap
 格式化 CPU、xhttp fuzz seed 无自动 validity test、
 prism 0.2.0 changelog 与 diff 不符（上游文档债）、
 Nowhere main Ember 未跟进（三方一致停 3.6.2 语义）。
+
+## 第八轮审计修复与性能优化（nowhere14，2026-12-24）
+
+对象：第八轮审计（外部第六轮从严审计）成立项，三批次
+实施 + 整合验证，重点提升优化性能。基线不变：FlClash
+0.9.7 / Concord 75f4014 / Nowhere v3.6.2，不追 main。
+
+批次 A（nowhere/tls + 性能）：SplitStats fallback 双计
+修复——split_counted 认领标记随连接移动（buffered→
+record、拒绝回退、relay split 重试），每连接恰计一次，
+第七轮「恰计一次」声称至此对 fallback 路径也成立；
+TLS record spare buffer 上限 8→4，每连接钉住内存约
+131→65KiB（8×~16.4KiB→4×），常见 relay chunk（≤4
+record）仍稳态零分配，满宽写回收 4、其余分配后在
+drain 时丢弃；write_header 改 reserve_exact 避免
+容量过度增长；Nowhere UDP 域名目标缓存由单条目扩为
+4 槽 LRU（命中提升至 MRU、插入淘汰 LRU），多域名
+UoT 流免反复校验扫描与 String 分配；seal 多尺寸交替
+测试证明分配有界（容量只涨到最大 record 后收敛，
+不随尺寸模式反复 realloc）；memset 清零评估后不改
+（注释写明取舍：清零成本与收益不成比例，buffer 不
+跨连接共享）。Nowhere main 的 QUIC reuse 解耦对照：
+整合侧刻意耦合的竞态面已由现有测试覆盖，上游解耦
+不是整合侧的正确性缺口，不跟进 main 重构，停在
+v3.6.2 语义。
+
+批次 B（config + 上游残留）：ruleset query 预算句柄
+贯穿——FancyBudget 改为调用方持有的公开句柄，
+match_domain/match_ip 新增 *_with_budget 形式（handle
+层同步），同一 flow/lookup 的多次查询共享一个聚合
+上限而非每次重置；生产调用方 engine/apply.rs 经 dns
+DomainMatch trait 仍 per-query，整合评估结论为记录
+跟进不穿透：fancy 仅对 http.url 计费（eval/prog 两
+处），domain/ip 查询不带 URL、永不计费，穿透需改
+dns trait 全链（DomainMatch/IpMatch 签名、全部 impl
+与 resolver 调用点）而当前收益为零，待将来 domain
+查询真带 URL 时再穿；provider cache 304 keep 前以
+len+mtime 校验文件（元数据取自读 digest 的同一
+handle），外部改写同轮回退整包下载、不再 touch
+过后下一轮才发现，Unread 路径的取舍注释明示；
+duplicate-key note 带 JSON 点路径（如
+downloadSettings.xhttpSettings.extra.xmux），定位
+不再靠猜；realm dechunk extend_line 先做 cap 预检
+再 extend，超限 size line 不先拷入内存；controller
+回环判定拒绝前导 `+` 的 host 写法（Rust 数字解析
+与 resolver 读法不一致处一律按需 secret 处理）；
+超限日志采样计数按 kind 分开（rules fancy 的
+per-pattern/aggregate、mitm pattern 的 match/
+replace），一种的采样相位不再吞掉另一种的首报；
+shadowquic introduced id cap 拒绝加采样日志；
+notes past-cap 改 lazy 格式化短路（push_note/
+push_lazy 闭包），超 cap 后计数仍精确但不为无人读
+的 note 格式化字符串，第七轮「past-cap 格式化 CPU
+未消除」至此消除。ajson bench 无现成入口，本轮未
+新建（记录在案，不为 bench 造 harness）。
+
+批次 C（打包/CI/文档）：CI 测试计数 floor 按实际
+重算（config 456、group 303、tls 289、controller
+20、nowhere 101、ajson 53、share_link 35；proxy
+800 注释改口径为已证明下限、不冒充 85%）；REPORT
+章节门禁排除纯子标题正文（标题下只有 ### 子标题
+不算非空，正反例实测）；release-record-in 增加
+version 一致性校验，不一致拒绝（--allow-unpinned
+显式降级），CI adversarial 33 例全过；版本 bump
+nowhere14（两脚本默认标签、ci.yml mini-tree
+record、README）；脚本哈希 build
+45d61dc5…、swap 1fd156ff…。整合修复：tunables
+tls.md 的 MAX_SPARE_RECORD_BUFFERS 同步为 4；
+xtask ratchets 两项 test-only 计数超限不抬限——
+proxy 的 cached_hosts 移入 tests 模块作自由函数、
+tls 的两个 cfg(test) 访问器合并为一个 cfg(test)
+impl 块，计数回落至限内。
+
+性能口径：形状矩阵 inner_calls 与 nowhere13 逐项
+一致（core-1x16k 8576、core-16x16k 896、chacha
+896、64x1k 2432、100b 203124、full 896、bp8k
+33800），slices 同步一致；吞吐中位只记录不宣称
+（core-16x16k 本轮 15667 MiB/s，共享 CPU 负载
+漂移不可比）。确定性收益：spare 钉住内存减半
+（131→65KiB/连接）、域名缓存 4 槽 LRU 免多域名
+反复校验+分配、notes past-cap 免格式化、cache
+304 外部改写同轮发现免一轮脏读、realm 超限行
+免拷入、duplicate-key note 可定位。冻结项（窗口/
+ACK/pacing/DATAGRAM/keepalive）未动。
+
+行为变化（用户可见）：controller 前导 `+` host
+（如 +127.0.0.1）不再认回环、按需 secret 处理；
+provider cache 文件被外部改写后 304 不再 keep、
+同轮整包重下；duplicate-key 警告带路径；超限
+日志首报按 kind 各自出现、shadowquic cap 拒绝
+有采样日志；SplitStats fallback 连接不再双计；
+其余为内存/分配优化，无配置语义变化。
+
+验证：fmt 全仓干净；clippy 14 crate（api/common/
+config/controller/engine/group/proto/proxy/quic/
+tls/xtask + inbound/mitm/rules）--all-targets
+-D warnings 干净；测试 config 537、group 358、
+tls 343、common 132、controller 24、proto 10、
+nowhere 120（16 ignored）、mitm 536、rules 192、
+golden 3、capabilities 2、ajson 63、share_link
+43、fuzz_seeds 3、xtask 194；TCP loopback 五组合
+（core/aes、morph0、full/aes、core/chacha、
+full/chacha）各 5/5 含池命中；patch 211 文件
+1,352,626 字节 apply --check 对基线 75f4014 干净
+（--binary --full-index，fuzz seed 非 UTF-8 以
+binary 表示）；check-source-only 通过（4729
+tracked blob-hash+mode）；打包 release-grade
+yes，701 条目仅 lib 不同，v2+v3+zipalign 通过，
+同 keystore 覆盖 nowhere13。QUIC 数据面靠真机
+验证（VM 禁 UDP）。
+
+C 档/未修披露：convert 警告 Dart 不读、编辑器无
+nowhere 表单、签名密钥单份无备份、QUIC+
+dialer-proxy 域名 server fail-closed、crates/
+quic socket GRO 坏 segment 未动、hub Permit Arc
+原子保留、真机 SplitStats 回收与参数 A/B 未
+裁决、ajson bench 未建、memset 评估不改、engine/
+dns 预算穿透记录跟进（见批次 B）、Nowhere main
+QUIC reuse 解耦不跟进（三方一致停 3.6.2 语义）。

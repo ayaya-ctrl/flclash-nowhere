@@ -1,7 +1,7 @@
 #!/bin/bash
 # Swap libconcord.so in the official FlClash arm64 APK, zipalign, re-sign.
 #
-# Defaults reproduce the nowhere13 release package in this repository's
+# Defaults reproduce the nowhere14 release package in this repository's
 # layout. Keep the keystore and its password outside the repository
 # (the default keystore path is ~/.config/flclash-nowhere/, with the
 # legacy in-tree packaging/flclash-nowhere.keystore only as a warned,
@@ -52,9 +52,9 @@
 #   * the library being signed is the one the build produced: its
 #     SHA-256 must match the build record build-libconcord.sh wrote
 #     next to it (libconcord.build.txt), an explicit
-#     --expected-lib-sha256, or a previous release record passed with
-#     --release-record-in, and the build record's version must equal
-#     the --version being signed (a build record with no version, or
+#     --expected-lib-sha256, or a release record passed with
+#     --release-record-in, and both records' version must equal
+#     the --version being signed (a record with no version, or
 #     --expected-lib-sha256 with no record at all so no version can
 #     be checked, fails). A build record that says release-grade: no
 #     (the build used an --allow-* or a cargo-home config) is refused
@@ -943,7 +943,7 @@ neutralize_env \
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 
-VERSION="${NOWHERE_VERSION:-nowhere13}"
+VERSION="${NOWHERE_VERSION:-nowhere14}"
 FLCLASH_VERSION="${FLCLASH_VERSION:-0.9.7}"
 CONCORD_DIR="${CONCORD_DIR:-$ROOT_DIR/concord-097}"
 OFFICIAL_APK_ENV="${OFFICIAL_APK:-}"
@@ -1043,12 +1043,12 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
 usage() {
   cat <<'EOF'
 Usage: swap-and-sign.sh [options]
-  --version <nowhereN>        release label (default: nowhere13)
+  --version <nowhereN>        release label (default: nowhere14)
   --flclash-version <x.y.z>   official FlClash version (default: 0.9.7)
   --concord-dir <dir>         patched Concord tree (default: ../concord-097)
   --official-apk <path>       official arm64 APK (default: ./FlClash-0.9.7-android-arm64.apk)
   --lib <path>                built libconcord.so (default: <concord>/target/.../libconcord.so)
-  --out <path>                output APK (default: ./FlClash-0.9.7-nowhere13-arm64.apk)
+  --out <path>                output APK (default: ./FlClash-0.9.7-nowhere14-arm64.apk)
   --keystore <path>           signing keystore (default: ~/.config/flclash-nowhere/flclash-nowhere.keystore,
                               legacy ./flclash-nowhere.keystore fallback, env KEYSTORE_PATH)
   --alias <name>              key alias (default: flclash-nowhere, env KEY_ALIAS)
@@ -1062,8 +1062,9 @@ Usage: swap-and-sign.sh [options]
                               release-grade; empty is an error)
   --expected-version-code <n>       assert badging versionCode
   --expected-lib-sha256 <hex> assert the libconcord.so being signed
-  --release-record-in <path>  previous release/build record whose
+  --release-record-in <path>  release/build record whose
                               libconcord-sha256 the library must match
+                              and whose version must equal --version
   --expected-concord-commit <sha>  Concord baseline commit (default: 75f4014...63400)
   --patch-file <path>         integration patch that must be applied exactly
                               (default: ../nowhere-concord-097.patch)
@@ -1859,10 +1860,11 @@ for record in "$RELEASE_RECORD_IN" "$BUILD_RECORD"; do
       "$rec_tsnet" "$EXPECTED_TSNET_SHA256"
   fi
   # A library built and recorded as one release must not be signed
-  # under another release's label. A previous release record passed
-  # with --release-record-in may legitimately name an older label
-  # (repackaging the same library), so only the build record next
-  # to the library is held to the target version.
+  # under another release's label. Both the build record next to
+  # the library and a record handed in with --release-record-in
+  # are held to the target version: repackaging the same library
+  # under a new label needs a record for that label (or
+  # --allow-unpinned, which downgrades this to a warning).
   rec_version="$(record_value "$record" version)"
   if [ -z "$rec_version" ]; then
     # An old record with no version line must not skip the version
@@ -1872,7 +1874,7 @@ for record in "$RELEASE_RECORD_IN" "$BUILD_RECORD"; do
     if [ "$record" = "$BUILD_RECORD" ]; then
       pin_check "build record version" "$rec_version" "$VERSION"
     else
-      echo "warning: $(basename "$record") is for $rec_version, signing as $VERSION" >&2
+      pin_check "release-record-in version" "$rec_version" "$VERSION"
     fi
   fi
   rec_grade="$(record_value "$record" release-grade)"
@@ -2095,10 +2097,10 @@ official_dynamic="$("$READELF" -d "$WORK/official-libconcord.so")"
 dynamic_tag_values() { # dynamic-text tag -> bracketed values, one per line
   printf '%s\n' "$1" | sed -n "s/.*($2)[^[]*\[\(.*\)\]/\1/p"
 }
-if printf '%s\n' "$dynamic" | grep -Eq '\(TEXTREL\)'; then
+if grep -Eq '\(TEXTREL\)' <<<"$dynamic"; then
   fail "libconcord.so has TEXTREL (text relocations)"
 fi
-printf '%s\n' "$dynamic" | grep -Eq '\(FLAGS(_1)?\).*\b(BIND_NOW|NOW)\b' \
+grep -Eq '\(FLAGS(_1)?\).*\b(BIND_NOW|NOW)\b' <<<"$dynamic" \
   || fail "libconcord.so is not BIND_NOW (full RELRO expected)"
 # DT_RUNPATH/DT_RPATH would redirect NEEDED resolution to
 # attacker-chosen directories; the official library has neither.

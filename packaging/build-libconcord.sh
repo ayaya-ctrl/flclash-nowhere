@@ -5,7 +5,7 @@
 # libconcord_tsnet.so is kept from the official APK (see swap-and-sign.sh,
 # which pins its SHA-256), so no Go toolchain is needed here.
 #
-# Defaults reproduce the nowhere13 build in this repository's layout:
+# Defaults reproduce the nowhere14 build in this repository's layout:
 #   bash packaging/build-libconcord.sh
 # (invoked via bash explicitly: the publish channel does not
 # preserve git file modes, so the scripts land as 100644)
@@ -921,7 +921,7 @@ neutralize_env \
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 
-VERSION="${NOWHERE_VERSION:-nowhere13}"
+VERSION="${NOWHERE_VERSION:-nowhere14}"
 CONCORD_DIR="${CONCORD_DIR:-$ROOT_DIR/concord-097}"
 NDK="${ANDROID_NDK_HOME:-$SCRIPT_DIR/toolchain/android-ndk-r28c}"
 JOBS="${JOBS:-2}"
@@ -986,7 +986,7 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
 usage() {
   cat <<'EOF'
 Usage: build-libconcord.sh [options]
-  --version <nowhereN>     release label (default: nowhere13, env NOWHERE_VERSION)
+  --version <nowhereN>     release label (default: nowhere14, env NOWHERE_VERSION)
   --concord-dir <dir>      patched Concord tree (default: ../concord-097, env CONCORD_DIR)
   --ndk <dir>              Android NDK r28c (default: env ANDROID_NDK_HOME or
                            ./toolchain/android-ndk-r28c next to this script)

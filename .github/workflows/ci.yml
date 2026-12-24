@@ -288,7 +288,7 @@ jobs:
           write_build_record() {
             cat > "$lib_dir/libconcord.build.txt" <<EOF
           flclash-nowhere build record
-          version: nowhere13
+          version: nowhere14
           libconcord-sha256: $lib_sha
           concord-commit: $head
           patch-file: nowhere-concord-097.patch
@@ -351,7 +351,7 @@ jobs:
           write_build_record
           cat > forged-release.txt <<EOF
           flclash-nowhere release record
-          version: nowhere10
+          version: nowhere14
           libconcord-sha256: $lib_sha
           concord-commit: $head
           patch-sha256: $patch_sha
@@ -372,6 +372,9 @@ jobs:
             swap_check --release-record-in forged-release.txt
           sed -i 's/^release-grade: no/release-grade: yes/' forged-release.txt
           expect release-record-in-grade-yes 0 'source and library-record checks passed' \
+            swap_check --release-record-in forged-release.txt
+          sed -i 's/^version: nowhere14/version: nowhere99/' forged-release.txt
+          expect release-record-in-version-mismatch 1 'release-record-in version is nowhere99, expected nowhere14' \
             swap_check --release-record-in forged-release.txt
 
       # REPORT.md's top status block claims chapters by name
@@ -406,8 +409,9 @@ jobs:
               sys.exit("REPORT.md top block claims no chapters; "
                        "the gate would pass vacuously")
           # Exact heading match with a non-empty body: a
-          # substring hit on an older chapter, or a bare
-          # heading with no prose, does not count.
+          # substring hit on an older chapter, a bare heading
+          # with no prose, or a body of only sub-headings
+          # (### ...) with no prose line does not count.
           bodies = {}
           current = None
           for ln in lines:
@@ -418,7 +422,10 @@ jobs:
                   bodies[current].append(ln)
           missing = [c for c in claimed
                      if not any(h == c and
-                                any(s.strip() for s in bodies[h])
+                                any(s.strip() and not
+                                    re.match(r"#{1,6}(\s|$)",
+                                             s.strip())
+                                    for s in bodies[h])
                                 for h in bodies)]
           if missing:
               sys.exit(f"REPORT.md top claims chapters that do not "
@@ -484,21 +491,28 @@ jobs:
 
       # A test filter that matches nothing exits 0 in cargo ("0 passed"),
       # which would silently turn this gate green if a module is renamed.
-      # Each step asserts a passed-count floor at 85% of the actual
-      # passed count (counts as of 2026-12-24, from REPORT.md
-      # seventh-round chapter: config 536, group 357, tls 340,
-      # common 132, controller 24, proto 10, nowhere filter 119,
-      # golden 3, xtask 194; floors already above
-      # 85% -- xtask 170, golden 3 -- are kept, not lowered), so a
-      # renamed module or a mass-disabled test suite goes red,
-      # while ordinary test additions do not need a floor bump
-      # every time. proxy/engine/api/quic have no recorded actual
-      # yet: their floors are 85% of an estimate from the
-      # #[test]/#[tokio::test] attribute count minus #[ignore]
-      # (proxy ~1240, engine ~490, api ~75, quic ~63; the same
+      # Each step asserts a passed-count floor at about 85% of the
+      # actual passed count (counts as of 2026-12-24, from REPORT.md
+      # seventh-round chapter: config 536 -> 456, group 357 -> 303,
+      # tls 340 -> 289, common 132 -> 112, controller 24 -> 20,
+      # proto 10 -> 8, nowhere filter 119 -> 101, ajson filter
+      # 63 -> 53, share_link filter 42 -> 35, golden 3, xtask 194;
+      # floors already above 85% -- xtask 170, golden 3 -- are kept,
+      # not lowered), so a renamed module or a mass-disabled test
+      # suite goes red, while ordinary test additions do not need a
+      # floor bump every time. engine/api/quic have no recorded
+      # actual yet: their floors are about 85% of an estimate from
+      # the #[test]/#[tokio::test] attribute count minus #[ignore]
+      # (engine ~490 -> 416, api ~75 -> 63, quic ~63 -> 53; the same
       # estimate reproduces the recorded actuals of the other
-      # crates exactly), to be recalibrated against the first
-      # green run's real counts.
+      # crates exactly), to be recalibrated when their exact counts
+      # are recorded. proxy is the exception: its floor 800 is the
+      # calibration value from the seventh-round CI green run (that
+      # run proved the actual count is at least 800; no exact
+      # actual was recorded, so the floor is not raised to 85% of
+      # an estimate), and the attribute estimate for proxy (~1240)
+      # is reference only -- it evidently overcounts this crate
+      # and is not the basis of the 800 floor.
       #
       # Integration tests (crates/*/tests/) are deliberately not
       # run here except config's golden: the full lib suites plus
@@ -524,9 +538,9 @@ jobs:
           cargo test --locked -p concord-config --lib ajson 2>&1 | tee /tmp/ajson-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/ajson-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "ajson passed: $passed (floor 52)"
-          [ "$passed" -ge 52 ] \
-            || { echo "error: ajson passed count $passed below floor 52" >&2; exit 1; }
+          echo "ajson passed: $passed (floor 53)"
+          [ "$passed" -ge 53 ] \
+            || { echo "error: ajson passed count $passed below floor 53" >&2; exit 1; }
 
       - name: Share-link and golden tests
         working-directory: concord-097
@@ -535,9 +549,9 @@ jobs:
           cargo test --locked -p concord-config --lib share_link 2>&1 | tee /tmp/share-link-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/share-link-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "share_link passed: $passed (floor 30)"
-          [ "$passed" -ge 30 ] \
-            || { echo "error: share_link passed count $passed below floor 30" >&2; exit 1; }
+          echo "share_link passed: $passed (floor 35)"
+          [ "$passed" -ge 35 ] \
+            || { echo "error: share_link passed count $passed below floor 35" >&2; exit 1; }
           cargo test --locked -p concord-config --test golden 2>&1 | tee /tmp/golden-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/golden-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
@@ -552,9 +566,9 @@ jobs:
           cargo test --locked -p concord-proxy --lib nowhere 2>&1 | tee /tmp/nowhere-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/nowhere-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "nowhere passed: $passed (floor 90)"
-          [ "$passed" -ge 90 ] \
-            || { echo "error: nowhere passed count $passed below floor 90" >&2; exit 1; }
+          echo "nowhere passed: $passed (floor 101)"
+          [ "$passed" -ge 101 ] \
+            || { echo "error: nowhere passed count $passed below floor 101" >&2; exit 1; }
 
       # Full lib suites of every crate the patch touches, not just
       # the nowhere/ajson filters above: a patch that breaks an
@@ -565,8 +579,8 @@ jobs:
         working-directory: concord-097
         run: |
           set -o pipefail
-          for spec in "concord-config 449" "concord-proxy 800" \
-                      "concord-group 300" "concord-common 112"; do
+          for spec in "concord-config 456" "concord-proxy 800" \
+                      "concord-group 303" "concord-common 112"; do
             set -- $spec
             if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
               echo "::error::$1 lib tests failed: $(grep -E '^    [a-z_]+::' "/tmp/$1-tests.log" | head -5 | tr '\n' ' ')"
@@ -584,9 +598,9 @@ jobs:
         working-directory: concord-097
         run: |
           set -o pipefail
-          for spec in "concord-api 63" "concord-controller 19" \
+          for spec in "concord-api 63" "concord-controller 20" \
                       "concord-engine 416" "concord-proto 8" \
-                      "concord-tls 285" "concord-quic 53"; do
+                      "concord-tls 289" "concord-quic 53"; do
             set -- $spec
             if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
               echo "::error::$1 lib tests failed: $(grep -E '^    [a-z_]+::' "/tmp/$1-tests.log" | head -5 | tr '\n' ' ')"

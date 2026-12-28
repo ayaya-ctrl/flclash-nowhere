@@ -152,8 +152,9 @@ jobs:
       # counts, ';' in an env value, --force onto a directory),
       # and forged records (allow-flags or env pin overrides
       # under a grade-yes claim, a duplicated libc++ key, a
-      # missing cmake hash, an unknown env name, a grade-no
-      # --release-record-in) next to a legitimate grade-yes
+      # missing cmake hash, an unknown env name, a grade-no and
+      # a version-mismatched --release-record-in) next to a
+      # legitimate grade-yes
       # record that must pass. Every case asserts the failure
       # reason in the log, not just the exit code.
       - name: Packaging adversarial mini-tree cases
@@ -288,7 +289,7 @@ jobs:
           write_build_record() {
             cat > "$lib_dir/libconcord.build.txt" <<EOF
           flclash-nowhere build record
-          version: nowhere14
+          version: nowhere15
           libconcord-sha256: $lib_sha
           concord-commit: $head
           patch-file: nowhere-concord-097.patch
@@ -351,7 +352,7 @@ jobs:
           write_build_record
           cat > forged-release.txt <<EOF
           flclash-nowhere release record
-          version: nowhere14
+          version: nowhere15
           libconcord-sha256: $lib_sha
           concord-commit: $head
           patch-sha256: $patch_sha
@@ -373,8 +374,8 @@ jobs:
           sed -i 's/^release-grade: no/release-grade: yes/' forged-release.txt
           expect release-record-in-grade-yes 0 'source and library-record checks passed' \
             swap_check --release-record-in forged-release.txt
-          sed -i 's/^version: nowhere14/version: nowhere99/' forged-release.txt
-          expect release-record-in-version-mismatch 1 'release-record-in version is nowhere99, expected nowhere14' \
+          sed -i 's/^version: nowhere15/version: nowhere99/' forged-release.txt
+          expect release-record-in-version-mismatch 1 'release-record-in version is nowhere99, expected nowhere15' \
             swap_check --release-record-in forged-release.txt
 
       # REPORT.md's top status block claims chapters by name
@@ -486,17 +487,21 @@ jobs:
           -p concord-api -p concord-common -p concord-config
           -p concord-controller -p concord-engine -p concord-group
           -p concord-proto -p concord-proxy -p concord-quic
-          -p concord-tls -p xtask
+          -p concord-tls -p concord-inbound -p concord-mitm
+          -p concord-rules -p xtask
           --all-targets -- -D warnings
 
       # A test filter that matches nothing exits 0 in cargo ("0 passed"),
       # which would silently turn this gate green if a module is renamed.
       # Each step asserts a passed-count floor at about 85% of the
-      # actual passed count (counts as of 2026-12-24, from REPORT.md
-      # seventh-round chapter: config 536 -> 456, group 357 -> 303,
-      # tls 340 -> 289, common 132 -> 112, controller 24 -> 20,
-      # proto 10 -> 8, nowhere filter 119 -> 101, ajson filter
-      # 63 -> 53, share_link filter 42 -> 35, golden 3, xtask 194;
+      # actual passed count (counts as of 2026-12-28, nowhere15
+      # local verification: config 539 -> 458, group 358 -> 304,
+      # tls 343 -> 291, common 132 -> 112, controller 24 -> 20,
+      # proto 10 -> 8, nowhere filter 142 -> 120, ajson filter
+      # 65 -> 55, share_link filter 43 -> 36, mitm 536 -> 455,
+      # rules 192 -> 163, inbound 136 -> 115 (15 UDP listener
+      # tests fail only in the local VM, which forbids UDP; the
+      # hosted runner count is the full 136), golden 3, xtask 194;
       # floors already above 85% -- xtask 170, golden 3 -- are kept,
       # not lowered), so a renamed module or a mass-disabled test
       # suite goes red, while ordinary test additions do not need a
@@ -538,9 +543,9 @@ jobs:
           cargo test --locked -p concord-config --lib ajson 2>&1 | tee /tmp/ajson-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/ajson-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "ajson passed: $passed (floor 53)"
-          [ "$passed" -ge 53 ] \
-            || { echo "error: ajson passed count $passed below floor 53" >&2; exit 1; }
+          echo "ajson passed: $passed (floor 55)"
+          [ "$passed" -ge 55 ] \
+            || { echo "error: ajson passed count $passed below floor 55" >&2; exit 1; }
 
       - name: Share-link and golden tests
         working-directory: concord-097
@@ -549,9 +554,9 @@ jobs:
           cargo test --locked -p concord-config --lib share_link 2>&1 | tee /tmp/share-link-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/share-link-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "share_link passed: $passed (floor 35)"
-          [ "$passed" -ge 35 ] \
-            || { echo "error: share_link passed count $passed below floor 35" >&2; exit 1; }
+          echo "share_link passed: $passed (floor 36)"
+          [ "$passed" -ge 36 ] \
+            || { echo "error: share_link passed count $passed below floor 36" >&2; exit 1; }
           cargo test --locked -p concord-config --test golden 2>&1 | tee /tmp/golden-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/golden-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
@@ -566,21 +571,23 @@ jobs:
           cargo test --locked -p concord-proxy --lib nowhere 2>&1 | tee /tmp/nowhere-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/nowhere-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "nowhere passed: $passed (floor 101)"
-          [ "$passed" -ge 101 ] \
-            || { echo "error: nowhere passed count $passed below floor 101" >&2; exit 1; }
+          echo "nowhere passed: $passed (floor 120)"
+          [ "$passed" -ge 120 ] \
+            || { echo "error: nowhere passed count $passed below floor 120" >&2; exit 1; }
 
       # Full lib suites of every crate the patch touches, not just
       # the nowhere/ajson filters above: a patch that breaks an
       # unrelated config/proxy/engine test must go red here, not
-      # on a user's phone. Floors are 85% of the 2026-12-24
+      # on a user's phone. Floors are 85% of the 2026-12-28
       # actuals/estimates in the comment above the xtask step.
+      # inbound/mitm/rules joined in nowhere15 (patch touches
+      # them; earlier CI omitted them despite the header claim).
       - name: Full lib tests (config/proxy/group/common)
         working-directory: concord-097
         run: |
           set -o pipefail
-          for spec in "concord-config 456" "concord-proxy 800" \
-                      "concord-group 303" "concord-common 112"; do
+          for spec in "concord-config 458" "concord-proxy 800" \
+                      "concord-group 304" "concord-common 112"; do
             set -- $spec
             if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
               echo "::error::$1 lib tests failed: $(grep -E '^    [a-z_]+::' "/tmp/$1-tests.log" | head -5 | tr '\n' ' ')"
@@ -594,13 +601,15 @@ jobs:
               || { echo "::error::$1 passed count $passed below floor $2"; exit 1; }
           done
 
-      - name: Full lib tests (api/controller/engine/proto/tls/quic)
+      - name: Full lib tests (api/controller/engine/proto/tls/quic/inbound/mitm/rules)
         working-directory: concord-097
         run: |
           set -o pipefail
           for spec in "concord-api 63" "concord-controller 20" \
                       "concord-engine 416" "concord-proto 8" \
-                      "concord-tls 289" "concord-quic 53"; do
+                      "concord-tls 291" "concord-quic 53" \
+                      "concord-inbound 115" "concord-mitm 455" \
+                      "concord-rules 163"; do
             set -- $spec
             if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
               echo "::error::$1 lib tests failed: $(grep -E '^    [a-z_]+::' "/tmp/$1-tests.log" | head -5 | tr '\n' ' ')"

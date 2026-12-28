@@ -52,6 +52,11 @@ auto-update warning below before installing.
 - **QUIC 窗口/ACK 参数冻结待 A/B 数据**：当前 stream/conn 窗口 16/128 MiB、
   ACK 每 10 包、关 explicit pacing，是单机测速下定的，未经受控 A/B
   （交替中位数、晚高峰高丢包）裁决，不要当作已调优结论。
+- **内存压力联动依赖宿主信号**：nowhere16 起，内存压力下会停
+  预连接池补池（Critical 时驱逐 standby）、清各处 spare 缓冲、
+  把 QUIC 连接窗动态钳到 32/16 MiB（解除后恢复）；但 Android
+  宿主压力信号仅 MITM 开启时轮询，MITM 关时只剩 core watchdog
+  的 RSS 一路，不覆盖全部低内存场景。
 - **pin 只认叶子**：`pin` 是 Portal 叶证书的 SHA-256，与上游一致；
   中间证书指纹不会命中。`sni: none` / `pin: none` 表示缺省（上游语义）。
   `pin` 与 `skip-cert-verify` 同设时 pin 优先。
@@ -83,11 +88,11 @@ auto-update warning below before installing.
 
 ```sh
 # Android SDK build-tools
-apksigner verify --print-certs FlClash-0.9.7-nowhere15-arm64.apk
+apksigner verify --print-certs FlClash-0.9.7-nowhere16-arm64.apk
 # 输出中的 "Signer #1 certificate SHA-256 digest" 须与上面一致
 
 # 或用 keytool 看 APK 内证书（v2/v3 签名时 keytool 可能读不到，优先 apksigner）
-keytool -printcert -jarfile FlClash-0.9.7-nowhere15-arm64.apk
+keytool -printcert -jarfile FlClash-0.9.7-nowhere16-arm64.apk
 ```
 
 APK 本身的 SHA-256 写在每个 Release 的说明与发布记录里；但 APK 哈希与
@@ -314,7 +319,7 @@ git -C concord-097 checkout 75f4014f32e149732979cf167485820199263400
 git -C concord-097 apply ../nowhere-concord-097.patch
 
 # 2. 交叉编译 libconcord.so（concord-097 / NDK r28c；脚本默认标签
-#    即当前版 nowhere15）
+#    即当前版 nowhere16）
 bash packaging/build-libconcord.sh
 
 # 3. 把官方 FlClash-0.9.7-android-arm64.apk 放到 packaging/ 后换库重签。
@@ -332,7 +337,7 @@ bash packaging/swap-and-sign.sh \
 
 两个脚本都可参数化（`--concord-dir`、`--official-apk`、`--out`、
 `--ndk`、`--build-tools`、`--alias` 等，见各自 `--help`），默认值对应
-nowhere15 构建。自己生成的 keystore 与本仓库 Release 签名不同，
+nowhere16 构建。自己生成的 keystore 与本仓库 Release 签名不同，
 装机前同样要先卸载已有版本。
 
 **tsnet 匹配**：`libconcord_tsnet.so` 不重编、保留官方库，脚本以

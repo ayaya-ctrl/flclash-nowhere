@@ -1,52 +1,49 @@
 # Nowhere 整合进 FlClash（Concord）— 报告
 
-## 当前状态（2026-12-28，nowhere15）
+## 当前状态（2026-12-29，nowhere16）
 
 基线 FlClash 0.9.7 / Concord `75f4014f32e149732979cf167485820199263400` /
-Nowhere v3.7.1。当前包 **FlClash-0.9.7-nowhere15-arm64.apk**
-（50,074,516 字节，SHA256
-`5d8b3942b8042e7eacfbb09e523f07855fbba510899a67fd9efefd9ef6117fae`，
-libconcord.so 36,118,456 字节 SHA256
-`01e02404af7065ad8f63fd3c2912728b5cc0793e2ceb3a42633ccc76ac3e6998`，
-补丁 nowhere-concord-097.patch 1,449,256 字节（214 文件）SHA256
-`06169884140c6c8cf2f2db279161dc7b40ccad7d8d9fdfd867cba17fcfe79e14`，
+Nowhere v3.7.1。当前包 **FlClash-0.9.7-nowhere16-arm64.apk**
+（50,078,612 字节，SHA256
+`9b54bfb0d492ad835357aa0340554c504f1157846c50c5bfee3074043a1eb98f`，
+libconcord.so 36,137,272 字节 SHA256
+`11060158e845d55cdd1040ff5e65ae94cbffd40bda76570e141fd8e8b6ee1375`，
+补丁 nowhere-concord-097.patch 1,521,166 字节（219 文件）SHA256
+`599b48b97d1585f04eb004f725133d7b2ce5e74dca9bb3837c9a44514a3dbd2a`
+（fuzz seed 一文件以 GIT binary 表示，其余与构建时补丁逐字节
+一致），
 build 脚本 SHA256
-`bb2578c6432b19f231174b895cefd6fed32f05d726b8605e621fb0e50519c260`，
+`9d3b088e8f0efde084faff86259f547e2f049d258f6ca23d0872a085d7680b63`，
 swap 脚本 SHA256
-`5a0ad4db4c74e44e9c46ebea66e2f6e8c6776db00f7d2a5b69540e45811d3d5e`，
-两脚本默认标签即 nowhere15；ci.yml 本地副本已更新
-（版本 nowhere15、floors 按实测 85% 重算：config 458、
-nowhere 120），release-grade: yes，同 keystore 签名可覆盖
-安装 nowhere14，签名证书 SHA256 指纹
+`e1994bb8cc2b781a77790fbeea989671479255bf7c7a4226ccc8d6d6be665521`，
+两脚本默认标签即 nowhere16；ci.yml 本地副本已更新
+（版本 nowhere16、floors 按第十轮实测 85% 重算：config 461、
+nowhere 127），release-grade: yes，同 keystore 签名可覆盖
+安装 nowhere15，签名证书 SHA256 指纹
 `d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`，
 701 条目逐条 SHA256 仅 `lib/arm64-v8a/libconcord.so`
 与官方不同，apksigner v2+v3、zipalign -P16 通过，
-PT_LOAD 全 0x4000。nowhere15 含 Nowhere v3.7.1 六轮
-跟进审计（Ember 池三项吸收、QUIC 复用解耦、ajson dns
-段只提示不跟进）与第九轮审计 13 项四批次核实修复
-（确定修复：PERF-07/09、OPS-01、虚拟用量节点、host
-窗口钳制接入；已落地复核：PERF-01/08；排除：
-AUD-01/PERF-05/06/10；冻结三项维持），逐项见
-文末「Nowhere v3.7.1 跟进审计与性能优化（内部预发布构建，未公开，2026-12-27）」、
-文末「第九轮审计修复与性能优化（nowhere15，2026-12-28）」。编号说明：本地曾先后产出
-两个内部构建（2026-12-27 与 2026-12-28），均未公开；
-公开序列跳过内部编号，本包即公开 nowhere15，资产
-SHA256 以上为准。行为变化：用量节点虚拟化（零
-socket 立即失败）、probe 错误串阶段标注、iOS host
-窗口钳制（Android 不变）；其余分配/拷贝/锁优化，
-无配置语义变化。仍如实披露的限制：convert 警告
-Dart 不读、编辑器无 nowhere 表单、签名密钥单份无
-备份（需离线备份）、QUIC+dialer-proxy 域名 server
-fail-closed、ajson dns 段不生效。QUIC 窗口
-16/128MiB、ACK 每 10 包、关 explicit pacing、
-DATAGRAM 4MiB、keepalive 15s 冻结不变，待真机
-受控 A/B 裁决（实验设计见文末章节）。QUIC 数据面
-VM 禁 UDP 无法本地互通，靠真机验证；TCP 载体与
+PT_LOAD 全 0x4000。nowhere16 为第十轮审计修复
+（F-01~F-06/F-09/F-10 确定修复：池内早转 Record、池
+credit 锯齿消除、Core+AES QUIC 4 块并行、nonce 批缓存、
+内存压力联动、ajson 万节点分配 -62%、JSON5 行终止符、
+server trim/括号；F-07 idle 60s 未做待拍板、F-08 rebase
+风险延期），逐项见
+文末「第十轮审计修复（nowhere16，2026-12-29）」。
+编号说明：公开 nowhere15 = 本地第九轮构建内容；本包为
+公开 nowhere16，旧本地同名包已归档。行为变化：池内连接
+入池即 RecordStream、内存压力下停补池/驱逐 standby/QUIC
+窗动态钳制 32/16MiB 可恢复；其余分配/拷贝优化，无配置
+语义变化。仍如实披露的限制：convert 警告 Dart 不读、
+编辑器无 nowhere 表单、签名密钥单份无备份（需离线
+备份）、QUIC+dialer-proxy 域名 server fail-closed、
+ajson dns 段不生效。QUIC 窗口 16/128MiB、ACK 每 10 包、
+关 explicit pacing、DATAGRAM 4MiB、keepalive 15s 冻结
+不变，待真机受控 A/B 裁决（实验设计见文末章节）。QUIC
+数据面 VM 禁 UDP 无法本地互通，靠真机验证；TCP 载体与
 v3.7.1 Portal 五组合 loopback 各 5/5（含池命中）。
-xtask 194 全绿（内部构建遗留 ratchets/tunables
-两项红已在整合阶段不抬限修复）。发版纪律：打 tag
-前 main CI 必须绿跑。以下为按时间顺序
-的历史记录，顶部状态与文末章节为准。
+xtask 194 全绿。发版纪律：打 tag 前 main CI 必须绿跑。
+以下为按时间顺序的历史记录，顶部状态与文末章节为准。
 
 ## 一句话结论
 
@@ -1846,3 +1843,95 @@ SHA256 01e02404…e6998，701 条目仅 libconcord.so
 QUIC+dialer-proxy 域名 server fail-closed、ajson
 dns 段不生效、冻结参数待真机 A/B（实验设计上）、
 full/chacha 与 tsnet 真机空白、pin 只认叶子。
+
+## 第十轮审计修复（nowhere16，2026-12-29）
+
+对象：第十轮外部审计 F-01~F-10，核实清单见本地
+audit-round10/VERIFY.md（9 项确定、F-07 为可选策略、F-08 为
+未来 rebase 风险）。审计补丁 09/10/11 均 corrupt 且 F-05 部分
+编译不过、F-07 ACK 部分不完整，全部手工落地并修正核实中
+发现的坑。编号对应：本地 nowhere16（第九轮内容）已作为公开
+nowhere15 发布；本章内容为公开 nowhere16，旧本地 nowhere16
+APK 已归档为 archive/*-local-previous，避免同名混淆。基线
+不变：FlClash 0.9.7 / Concord 75f4014 / Nowhere v3.7.1，
+不追 main。
+
+| 项 | 裁决 | 落地 |
+|---|---|---|
+| F-01 池内 Buffered 半包 NST 退化共锁 | 确定修复 | establish flush 后立即 try_into_record，入池即 RecordStream；分段 NST 回归测试 |
+| F-02 池 Hit 自减 credit 锯齿 | 确定修复 | 删 Hit 自减、保留 credit_at 刷新（审计补丁误删，后者会使活跃期中途半衰）；三波×4 并发全命中测试 |
+| F-03 Core+AES QUIC 包未进 4 块并行 | 确定修复 | core 四块 [0,1,tail,tail+1] 一次 encrypt_blocks；全对齐向量逐字节等价 |
+| F-04 单包 nonce 批缓存 + IP 快路径 | 确定修复 | 64-nonce 预取缓存；IP 目标 19B 快路径（含审计漏掉的 udp encode 路径） |
+| F-05 内存压力联动缺失 | 确定修复 | 见下节 |
+| F-06 ajson 万节点转换热点 | 确定修复 | validate 零分配快路径（完整不变量校验）+ 静态 NearMiss 表 + 模板预清洗 |
+| F-07 QUIC 60s idle + 慢启动 ACK | 未做，需用户拍板 | idle 180→60 是省电与恢复延迟互换，与性能方向冲突；ACK 补丁不完整（会永久每 2 包 ACK），不合入 |
+| F-08 concord 主线 43 冲突 + SessionSlot 断裂 | 延期 | 当前基线不修；基线升级时用拆分补丁栈 + SessionSlot 适配器一并处理，rebase 风险留待届时 |
+| F-09 JSON5 行终止符/skip_string 续行 | 确定修复 | CR/U+2028/U+2029 注释终止、\<CR><LF> 续行、escape() \<U+2028> 续行 |
+| F-10 server trim 与 IPv6 括号成对剥离 | 确定修复 | 先 trim 再成对剥单层，与 anywhere-rs 一致 |
+
+F-05 内存压力（防杀后台向）：摘掉 memory_pressure() 的
+cfg(test/testing) 门控（生产构建此前不存在该函数，审计补丁
+编译不过的根源），六处接信号并补审计漏项——TLS record spare
+（≤4×~16.4KiB/连接，压力下全清）、QUIC socket 两条 seal
+scratch（thread-local 快速路径与锁内 scratch 都清，审计只清
+前者）、dgram outbox spare（≤128KiB/会话）、masked pending+
+segments（≤256KiB+80/流，drain 后安全清）、TCP 预连接池
+（Warning 停补池且落地 refill 不入池、Critical 驱逐全部
+standby，≤8 条）、QUIC 连接窗动态钳制（Warning 32MiB=
+上游 profile、Critical 16MiB；确认时、新流时、watcher
+30s tick 三路同步，压力解除自动恢复，不再整会话钉死；
+vendor quinn-proto 缩窗 debt 在扩窗时先抵扣，防 shrink/
+expand 循环把对端额度放大到任一窗口之上，PATCHES.md
+台账同步）。常驻回收量化（压力触发后）：每 TLS 连接
+≤65KiB、每 UDP 会话 ≤128KiB 量级、每 masked 流
+≤256KiB、每线程/每 socket seal scratch 至最大 GSO 批、
+池 standby 全数（Critical）、QUIC 未读重组信用上限
+128→32/16MiB。信号链 caveat：Android host 压力信号仅
+MITM 开启时轮询，MITM 关时只剩 watchdog RSS 一路，接了
+有用但不覆盖全部低内存场景；已保留 spare 只在下次活动
+时清（与既有 packet/stream_buffer 模式一致）。
+
+性能汇总（结构性计数与 VM bench；VM 数字有漂移，不外推
+真机百分比）：
+
+| 项 | 量化 |
+|---|---|
+| F-03 AES 并行 | Core+AES QUIC 包每包 3~4 次串行单块 encrypt_block → 1 次 4 路并行 encrypt_blocks（收发双向每包省 4~6 次串行块延迟与分派）；零分配不变 |
+| F-02 冷拨号 | 4 并发波次 credit 不再被 Hit 砍到 1：第 2、3 波 4/4 命中（修复前第 3 波 1/4），每波少 2~3 条冷拨号、每条 ≥2 RTT；池上限仍 8、空闲 15s 半衰 |
+| F-06 ajson | 万节点转换分配 -62%（VM bench，比例可用、绝对值漂移）；validate 二次 parse_proxy 与每节点 NearMiss 构造消除 |
+| F-01 | 稳态零成本；命中退化时消除每 poll 共锁 + 每记录堆分配，池内不再常驻 rustls 握手状态 |
+| F-04 | 单包 ChaCha generate 调用 -98.4%（64 合 1，锁次数不变）；IP 包免 257B 栈清零（至多 238B，可能已被编译器消除） |
+| F-05 | 非吞吐项：压力时回收见上；无压力时每处仅一次原子加载 |
+
+整合修复：morph.rs 非测试行 860 超 800 ratchet 上限，
+prelude/nonce 拆到 morph/prelude.rs（不抬限）；common
+test-only 计数 6→4 下调登记；MAX_IP_TARGET_LEN 与
+UDP_NONCE_STREAM_LIMIT 路径补 wire 登记。xtask 194 全绿。
+
+验证：fmt 全仓干净；clippy 14 crate（api/common/config/
+controller/engine/group/proto/proxy/quic/tls/xtask +
+inbound/mitm/rules）--all-targets -D warnings 干净；
+测试 config 543、nowhere 150（17 ignored）、mitm 536、
+rules 192、group 358、tls 343、common 132、controller
+24、proto 10、xtask 194、engine oom 29；inbound 121 过
++15 UDP listener 失败、quic 60 过 +3 UDP 失败、dgram
+relay 2 例、api 1 例、engine 全量 36 例——均为 VM 禁
+UDP/权限环境项（PermissionDenied 实测），非回归。
+TCP loopback 五组合（core/aes、morph0、full/aes、
+core/chacha、full/chacha）对自建 v3.7.1 Portal 各 5/5
+含池命中。patch 219 文件 1,521,166 字节 SHA256
+599b48b9…dbd2a（--binary --full-index），check-source-only
+通过（219 patch paths，4732 tracked blob-hash+mode）。
+打包 release-grade yes，APK 50,078,612 字节 SHA256
+9b54bfb0…b98f，libconcord.so 36,137,272 字节 SHA256
+11060158…375，701 条目仅 libconcord.so 与官方不同，
+v2+v3+zipalign -P16 通过，PT_LOAD 全 0x4000，同
+keystore 覆盖 nowhere15；打包脚本默认标签同步升
+nowhere16 后重编重签，脚本哈希与发布记录一致。QUIC 数据面靠真机验证（VM 禁 UDP）。
+
+未修披露：F-07 idle 60s 待用户拍板（ACK 不做）；F-08
+rebase 风险留待 concord 基线升级；convert 警告 Dart
+不读、编辑器无 nowhere 表单、签名密钥单份无备份、
+QUIC+dialer-proxy 域名 server fail-closed、ajson dns
+段不生效、冻结参数待真机 A/B、full/chacha 与 tsnet
+真机空白、pin 只认叶子。

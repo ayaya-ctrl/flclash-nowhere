@@ -21,8 +21,13 @@ auto-update warning below before installing.
 - **用量信息只出现在节点列表**，不在配置页显示；它以一个只读信息节点的形式
   挂在节点列表底部。不要把这个用量节点写进 `proxy-groups` 的成员列表或
   规则目标：显式组列名会被 core 移除并给出警告，`GLOBAL`/`include-all`
-  本就不收它。手动在 app 里选中它 core 阻止不了——它指向本机拒绝端口
-  （127.0.0.1:1），选中只会让连接可见地失败，不会直连泄漏。
+  本就不收它。它在 core 内是虚拟出站：手动选中、规则直达或单节点测速
+  都会立即以「read-only subscription info node」失败，不打开任何
+  socket（不再真拨 127.0.0.1:1），也不会直连泄漏。
+- **ajson 顶层 `dns` 段不生效**：anywhere-rs 3.0.0 起订阅可下发代理
+  DNS（`dns` 段），本整合只导入节点、不应用订阅下发的 DNS（Clash
+  模型无 per-subscription 落点，且订阅指定解析器有劫持/SSRF 面），
+  转换时会给出忽略提示。需要自定义解析请在 profile 的 `dns:` 段手写。
 - **没有手工添加 nowhere 节点的表单**：core 的 config-schema 里已登记
   nowhere 的字段与枚举（`proxy-keys`），但 FlClash 编辑器并不消费
   `proxy-keys`，所以 app 里仍无 nowhere 表单/字段补全，节点只能来自
@@ -78,11 +83,11 @@ auto-update warning below before installing.
 
 ```sh
 # Android SDK build-tools
-apksigner verify --print-certs FlClash-0.9.7-nowhere14-arm64.apk
+apksigner verify --print-certs FlClash-0.9.7-nowhere15-arm64.apk
 # 输出中的 "Signer #1 certificate SHA-256 digest" 须与上面一致
 
 # 或用 keytool 看 APK 内证书（v2/v3 签名时 keytool 可能读不到，优先 apksigner）
-keytool -printcert -jarfile FlClash-0.9.7-nowhere14-arm64.apk
+keytool -printcert -jarfile FlClash-0.9.7-nowhere15-arm64.apk
 ```
 
 APK 本身的 SHA-256 写在每个 Release 的说明与发布记录里；但 APK 哈希与
@@ -105,7 +110,7 @@ Release 同属一个 GitHub 账号信任根，**证书指纹才是独立信任�
   SHA-256 `691d481b8d6737070501470db54590cee123d3730170466b35f1615f61a8d5ce`）
 - Concord 子模块 commit `75f4014f32e149732979cf167485820199263400`
   （[concord-net/concord](https://github.com/concord-net/concord)）
-- Nowhere v3.6.2（与 v3.6.1 线格式兼容）
+- Nowhere v3.7.1（与 v3.6.x 线格式兼容，3.7.1 无 wire/Morph 变更）
 - 官方 `libconcord_tsnet.so` 原样保留，SHA-256
   `8fc72e13664da287fad68747ccacec9e9f5a172776429c6edaa9ea623f6b9a24`
   （打包脚本校验；源码在 Concord 的 `crates/tsnet/go`，基于
@@ -115,8 +120,8 @@ Release 同属一个 GitHub 账号信任根，**证书指纹才是独立信任�
 ## 内容 / Contents
 
 - `nowhere-concord-097.patch` — 对 Concord 上述 commit 的完整整合补丁
-  （211 个文件：`fuzz` 55（多为 seeds）、`crates/config` 50、
-  `crates/proxy` 26、`crates/tls` 16、`crates/rules` 12、`crates/group` 9、
+  （214 个文件：`fuzz` 55（多为 seeds）、`crates/config` 50、
+  `crates/proxy` 29、`crates/tls` 16、`crates/rules` 12、`crates/group` 9、
   `.agents` 9、`vendor` 7、`crates/engine` 5、`crates/quic` 4、
   `crates/controller` 3、`crates/api`/`crates/common`/`crates/inbound`/
   `crates/mitm`/`schema`/`xtask` 各 2、`Cargo.lock`/`crates/proto`/
@@ -309,7 +314,7 @@ git -C concord-097 checkout 75f4014f32e149732979cf167485820199263400
 git -C concord-097 apply ../nowhere-concord-097.patch
 
 # 2. 交叉编译 libconcord.so（concord-097 / NDK r28c；脚本默认标签
-#    即当前版 nowhere14）
+#    即当前版 nowhere15）
 bash packaging/build-libconcord.sh
 
 # 3. 把官方 FlClash-0.9.7-android-arm64.apk 放到 packaging/ 后换库重签。
@@ -327,7 +332,7 @@ bash packaging/swap-and-sign.sh \
 
 两个脚本都可参数化（`--concord-dir`、`--official-apk`、`--out`、
 `--ndk`、`--build-tools`、`--alias` 等，见各自 `--help`），默认值对应
-nowhere14 构建。自己生成的 keystore 与本仓库 Release 签名不同，
+nowhere15 构建。自己生成的 keystore 与本仓库 Release 签名不同，
 装机前同样要先卸载已有版本。
 
 **tsnet 匹配**：`libconcord_tsnet.so` 不重编、保留官方库，脚本以
@@ -358,7 +363,7 @@ NodePassProject 版权。详见 [LICENSE](LICENSE)。
 Release APK 的 corresponding source：本仓库的
 `nowhere-concord-097.patch` + `packaging/` 脚本，加上 FlClash v0.9.7
 （tag commit `d488ab6`）、其 Concord 子模块 commit
-`75f4014f32e149732979cf167485820199263400`、Nowhere v3.6.2；APK 内
+`75f4014f32e149732979cf167485820199263400`、Nowhere v3.7.1；APK 内
 其余文件（含 `libconcord_tsnet.so`，源码见 Concord `crates/tsnet/go`
 与 vendored tailscale）与官方 FlClash v0.9.7 arm64 APK 逐字节相同，
 官方 APK 的 SHA-256 见「基线」。
@@ -367,7 +372,7 @@ Effectively GPL-3.0-only: Nowhere is GPL-3.0-only, Concord is
 GPL-3.0-or-later, FlClash is GPL-3.0. Corresponding source for the
 Release APKs is this repository's patch and packaging scripts plus
 FlClash v0.9.7 (`d488ab6`), its Concord submodule commit above, and
-Nowhere v3.6.2; everything else in the APK, including
+Nowhere v3.7.1; everything else in the APK, including
 `libconcord_tsnet.so`, is byte-identical to the official FlClash v0.9.7
 arm64 APK.
 

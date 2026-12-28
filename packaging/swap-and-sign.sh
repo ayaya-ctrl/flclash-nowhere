@@ -1,7 +1,7 @@
 #!/bin/bash
 # Swap libconcord.so in the official FlClash arm64 APK, zipalign, re-sign.
 #
-# Defaults reproduce the nowhere14 release package in this repository's
+# Defaults reproduce the nowhere15 release package in this repository's
 # layout. Keep the keystore and its password outside the repository
 # (the default keystore path is ~/.config/flclash-nowhere/, with the
 # legacy in-tree packaging/flclash-nowhere.keystore only as a warned,
@@ -41,7 +41,7 @@
 #     'arm64-v8a', not a list containing it);
 #   * after signing: exactly one signer, v2+v3 schemes verified and
 #     v1/v3.1/v4 absent (no .idsig sidecar), certificate
-#     fingerprint as above, zipalign -c passes; the entry list and
+#     fingerprint as above, zipalign -c -P 16 passes; the entry list and
 #     entry order match the official APK and every entry except
 #     lib/arm64-v8a/libconcord.so is byte-identical (per-entry
 #     SHA-256 of the decompressed contents, not just CRC) with
@@ -943,7 +943,7 @@ neutralize_env \
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 
-VERSION="${NOWHERE_VERSION:-nowhere14}"
+VERSION="${NOWHERE_VERSION:-nowhere15}"
 FLCLASH_VERSION="${FLCLASH_VERSION:-0.9.7}"
 CONCORD_DIR="${CONCORD_DIR:-$ROOT_DIR/concord-097}"
 OFFICIAL_APK_ENV="${OFFICIAL_APK:-}"
@@ -1043,12 +1043,12 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
 usage() {
   cat <<'EOF'
 Usage: swap-and-sign.sh [options]
-  --version <nowhereN>        release label (default: nowhere14)
+  --version <nowhereN>        release label (default: nowhere15)
   --flclash-version <x.y.z>   official FlClash version (default: 0.9.7)
   --concord-dir <dir>         patched Concord tree (default: ../concord-097)
   --official-apk <path>       official arm64 APK (default: ./FlClash-0.9.7-android-arm64.apk)
   --lib <path>                built libconcord.so (default: <concord>/target/.../libconcord.so)
-  --out <path>                output APK (default: ./FlClash-0.9.7-nowhere14-arm64.apk)
+  --out <path>                output APK (default: ./FlClash-0.9.7-nowhere15-arm64.apk)
   --keystore <path>           signing keystore (default: ~/.config/flclash-nowhere/flclash-nowhere.keystore,
                               legacy ./flclash-nowhere.keystore fallback, env KEYSTORE_PATH)
   --alias <name>              key alias (default: flclash-nowhere, env KEY_ALIAS)
@@ -2171,7 +2171,12 @@ if ! touch -d "@$SOURCE_DATE_EPOCH" "$WORK/swap/lib/arm64-v8a/libconcord.so" 2>/
 fi
 (cd "$WORK/swap" && TZ=UTC zip -q -X "$WORK/unsigned.apk" lib/arm64-v8a/libconcord.so)
 
-"$BUILD_TOOLS/zipalign" -f -p 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
+# -P 16 (not -p): page-align stored .so files to 16 KiB for
+# 16 KiB-page kernels. The official APK stores .so entries
+# deflated, so this is currently a no-op for them (verified:
+# byte-identical output vs -p), but it keeps the package correct
+# if upstream ever switches to stored native libraries.
+"$BUILD_TOOLS/zipalign" -f -P 16 4 "$WORK/unsigned.apk" "$WORK/aligned.apk"
 KEYSTORE_PASSWORD="$KS_PW" KEY_PASSWORD="$KEY_PW" \
   "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
   --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
@@ -2200,7 +2205,7 @@ assert_verify "no v4 scheme" "Verified using v4 scheme (APK Signature Scheme v4)
 assert_verify "single signer" "Number of signers: 1"
 [ ! -e "$WORK/signed.apk.idsig" ] \
   || fail "apksigner produced a v4 .idsig sidecar; v4 signing must stay off"
-"$BUILD_TOOLS/zipalign" -c -p 4 "$WORK/signed.apk" \
+"$BUILD_TOOLS/zipalign" -c -P 16 4 "$WORK/signed.apk" \
   || fail "zipalign -c failed on the signed APK"
 
 badging="$("$BUILD_TOOLS/aapt2" dump badging "$WORK/signed.apk")"

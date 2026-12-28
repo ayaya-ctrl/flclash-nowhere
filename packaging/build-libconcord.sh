@@ -5,7 +5,7 @@
 # libconcord_tsnet.so is kept from the official APK (see swap-and-sign.sh,
 # which pins its SHA-256), so no Go toolchain is needed here.
 #
-# Defaults reproduce the nowhere14 build in this repository's layout:
+# Defaults reproduce the nowhere15 build in this repository's layout:
 #   bash packaging/build-libconcord.sh
 # (invoked via bash explicitly: the publish channel does not
 # preserve git file modes, so the scripts land as 100644)
@@ -921,7 +921,7 @@ neutralize_env \
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 
-VERSION="${NOWHERE_VERSION:-nowhere14}"
+VERSION="${NOWHERE_VERSION:-nowhere15}"
 CONCORD_DIR="${CONCORD_DIR:-$ROOT_DIR/concord-097}"
 NDK="${ANDROID_NDK_HOME:-$SCRIPT_DIR/toolchain/android-ndk-r28c}"
 JOBS="${JOBS:-2}"
@@ -986,7 +986,7 @@ export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-315532800}"
 usage() {
   cat <<'EOF'
 Usage: build-libconcord.sh [options]
-  --version <nowhereN>     release label (default: nowhere14, env NOWHERE_VERSION)
+  --version <nowhereN>     release label (default: nowhere15, env NOWHERE_VERSION)
   --concord-dir <dir>      patched Concord tree (default: ../concord-097, env CONCORD_DIR)
   --ndk <dir>              Android NDK r28c (default: env ANDROID_NDK_HOME or
                            ./toolchain/android-ndk-r28c next to this script)
@@ -1446,7 +1446,13 @@ export ZERO_AR_DATE=1
 # spaces, pass rustflags as a TOML array via --config (exact strings),
 # and shell-quote CFLAGS/bindgen args (cc/bindgen split shell-style).
 qflag() { printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"; }
+# -Wl,-z,max-page-size=16384: pin 16 KiB LOAD alignment explicitly
+# instead of relying on the NDK r28 default, so a future toolchain
+# default change cannot silently produce a 4 KiB-aligned library
+# that fails to load on 16 KiB-page kernels. swap-and-sign.sh
+# asserts every LOAD alignment >= 0x4000 before signing.
 REMAP_FLAGS=(
+  "-C" "link-arg=-Wl,-z,max-page-size=16384"
   "--remap-path-prefix=$CONCORD_DIR=concord"
   "--remap-path-prefix=$ROOT_DIR=."
   "--remap-path-prefix=$HOME/.cargo=.cargo"

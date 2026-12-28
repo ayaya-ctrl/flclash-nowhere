@@ -22,7 +22,8 @@
   cargo test --locked -p xtask
   for p in concord-config concord-proxy concord-group concord-common \
            concord-api concord-controller concord-engine concord-proto \
-           concord-tls concord-quic; do
+           concord-tls concord-quic concord-inbound concord-mitm \
+           concord-rules; do
     cargo test --locked -p "$p" --lib
   done
   cargo run --locked -p xtask -- schema --check
@@ -30,6 +31,7 @@
   cargo clippy --locked -p concord-api -p concord-common -p concord-config \
     -p concord-controller -p concord-engine -p concord-group \
     -p concord-proto -p concord-proxy -p concord-quic -p concord-tls \
+    -p concord-inbound -p concord-mitm -p concord-rules \
     -p xtask --all-targets -- -D warnings
   ```
 

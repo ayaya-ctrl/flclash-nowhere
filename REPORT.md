@@ -8,8 +8,8 @@ Nowhere v3.7.1。当前包 **FlClash-0.9.7-nowhere17-arm64.apk**
 `ace720647ac7abfe9ac1ab3f36d2aecbc5867690a2b582bcf8c0a8b26445e6ad`，
 libconcord.so 36,256,968 字节 SHA256
 `841e7134bba94512aaf278ea0a3f6015e66ab5ce1d20651069b6131c5788c5df`，
-补丁 nowhere-concord-097.patch 1,766,965 字节（251 文件）SHA256
-`8fd3eb7e9d2fa258cc9c1ba34bfb172ccff689c3b5226d239ec46db6a7913b85`
+补丁 nowhere-concord-097.patch 1,768,610 字节（251 文件）SHA256
+`167bcec9f49724cd10e5d8db63511576818ae131896e8cc01dc94866a2a01858`
 （fuzz seed 一文件以 GIT binary 表示），
 build 脚本 SHA256
 `f39cf8936ec21926b0baa0f05850e60f9e0f83fc71895f85f9e0a6b24a3a9447`，
@@ -2012,8 +2012,8 @@ proxy 全量 UDP 类失败均为 VM 禁 UDP 环境项（sendto
 EPERM 实测），非回归；proxy 全量因 UDP 超时未在 VM 跑完，
 相关子集全过。TCP loopback 五组合（core/aes、morph0、
 full/aes、core/chacha、full/chacha）对自建 v3.7.1 Portal
-各 5/5 含池命中。patch 251 文件 1,766,965 字节 SHA256
-8fd3eb7e…3b85（--binary --full-index），check-source-only
+各 5/5 含池命中。patch 251 文件 1,768,610 字节 SHA256
+167bcec9…1858（--binary --full-index），check-source-only
 通过（251 patch paths，4739 tracked blob-hash+mode）。
 打包 release-grade yes，APK 50,140,052 字节 SHA256
 ace72064…e6ad，libconcord.so 36,256,968 字节 SHA256
@@ -2028,3 +2028,13 @@ nowhere 132 等），android-check job 保留。本包尚未推送/
 fail-closed、ajson dns 段不生效、冻结参数待真机 A/B、
 jq 中间值无硬上界、provider carry-over 未做、GSO 段上限
 待 vendor 轮、full/chacha 与 tsnet 真机空白、pin 只认叶子。
+
+CI 修复（main CI #50，2026-12-29）：patch-tests 唯一失败
+engine `a_profile_past_the_resource_budget_is_read_and_a_rule_set_is_not`
+——上游旧测试断言 >64MiB profile 仍可读，与第十一轮 P1-15
+有意行为变化（profile/override 文档 ≤64MiB，yaml.rs）冲突，
+本地确定性复现（validate 返回 "the profile is larger than
+64 MiB"）。修复为更新该测试语义：恰在预算内可读、超 1 字节
+拒绝、规则集仍不读；改动仅在 #[cfg(test)] 内，libconcord.so
+与 APK 哈希不变（ace72064…e6ad），补丁更新为 1,768,610 字节
+SHA256 167bcec9…1858，check-source-only 通过。

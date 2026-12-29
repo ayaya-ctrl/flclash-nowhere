@@ -6,12 +6,25 @@ name: CI
 # shellcheck and packaging gates (source check, shared-block
 # diff, adversarial mini-tree cases, swap wrapper check). Only
 # public resources are referenced; no signing keys or
-# subscription data are involved. There is no Android
-# build/signing smoke test: that needs the NDK, build-tools and
-# a signing key, none of which belong in CI; the packaging
-# scripts' check-only and adversarial gates are the CI-side
-# substitute, and the release build itself is verified by its
-# build/release records.
+# subscription data are involved. The `android-check` job
+# below type-checks the release target
+# (`aarch64-linux-android`, cfg(android) code and the NEON/AES
+# paths included) with the runner's preinstalled NDK; it is a
+# compile gate only, not the release build: the NDK there is
+# whatever the runner image ships, not the pinned r28c, there
+# is no fat-LTO codegen, no signing and no device run, and the
+# release build itself is still verified by its build/release
+# records. The packaging scripts' check-only and adversarial
+# gates remain the CI-side substitute for the signing path.
+#
+# cargo-deny is deliberately not a CI step yet: deny.toml
+# exists in the Concord tree, but running it needs either an
+# unpinned binary download or a third-party action pinned by
+# SHA, and neither has been verified for this repository;
+# the xtask lockfile-generation and fuzz-lock gates are the
+# supply-chain checks CI runs today. Add it as its own job
+# once the action pin is verified, not as an unpinned
+# `cargo install` in this job.
 #
 # The runner is pinned to the ubuntu-24.04 label rather than
 # ubuntu-latest. That is a label pin, not an image digest pin:
@@ -19,10 +32,13 @@ name: CI
 # ubuntu-24.04 image still rolls forward with weekly updates. The
 # label pin only removes the large silent jump when `latest` moves
 # to a new Ubuntu release; small image changes under the same label
-# remain possible, which is why the cargo cache below uses an exact
-# key with no restore-keys fallback (a changed image simply misses
-# the cache instead of reusing artifacts built under another one
-# mixed with a different patch).
+# remain possible, which is why the cargo cache keys below include
+# the runner image version: artifacts are only ever restored from
+# the same image, toolchain and lockfile. The patch hash is in the
+# exact key but not in the restore prefix, so a patch-only change
+# reuses the previous target/ and cargo's own fingerprints rebuild
+# what the patch touched, instead of a full cold build every time;
+# a changed image/toolchain/lockfile still misses entirely.
 #
 # Supply-chain hygiene:
 #   * the GITHUB_TOKEN is read-only (permissions below) and is not
@@ -31,14 +47,16 @@ name: CI
 #   * every action is pinned to a full commit SHA (tag in the trailing
 #     comment; verified with `git ls-remote` on 2026-12-23), and
 #     dependabot proposes pin bumps weekly;
-#   * the cargo cache key includes the runner OS/arch, the runner
-#     image version and shellcheck version (read from the runner
-#     itself in a step below, since the label pin still rolls),
-#     this workflow file, both packaging scripts, the pinned Rust
-#     toolchain file, Cargo.lock and the patch itself, with no
-#     restore-keys: a different patch, lockfile, toolchain, image
-#     or CI definition never reuses another build's target/ or
-#     registry cache.
+#   * the cargo cache keys include the runner OS/arch, the runner
+#     image version (read from the runner itself in a step below,
+#     since the label pin still rolls), the pinned Rust toolchain
+#     file and Cargo.lock; the exact key adds the patch itself.
+#     The restore prefix stops before the patch hash (see above),
+#     so only a patch change reuses artifacts, and only under the
+#     same image/toolchain/lockfile. The registry cache is keyed
+#     separately from target/: registry contents are hash-checked
+#     against Cargo.lock by cargo itself, so they are safe to
+#     restore across patch changes.
 
 on:
   push:
@@ -68,6 +86,51 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+
+      # The release label lives in several places that must move
+      # together: both packaging scripts' defaults, this
+      # workflow's adversarial fixtures (which assert the
+      # scripts' expected version), the README's current APK
+      # name, and -- on a tag push -- the tag itself. A bump
+      # that misses one otherwise surfaces as a confusing
+      # fixture failure or, worse, a release whose tag and
+      # scripts disagree. This checks consistency only; it
+      # does not and cannot check the signing key, which is a
+      # single local copy with no backup (README, "key loss"):
+      # CI has no key and must never be given one.
+      - name: Release version consistency (scripts, fixtures, README, tag)
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          extract() {
+            sed -n 's/.*NOWHERE_VERSION:-\(nowhere[0-9][0-9]*\).*/\1/p' "$1" | head -1
+          }
+          build_version="$(extract packaging/build-libconcord.sh)"
+          swap_version="$(extract packaging/swap-and-sign.sh)"
+          echo "script defaults: build=$build_version swap=$swap_version"
+          [ -n "$build_version" ] && [ "$build_version" = "$swap_version" ] || {
+            echo "error: packaging script version defaults disagree" >&2; exit 1; }
+          version="$build_version"
+          # Adversarial fixtures hardcode the expected version.
+          fixture_versions="$(grep -Eo '^[[:space:]]+version: nowhere[0-9]+$' .github/workflows/ci.yml \
+            | awk '{print $2}' | sort -u)"
+          for fixture in $fixture_versions; do
+            [ "$fixture" = "$version" ] || {
+              echo "error: ci.yml fixture version $fixture != script default $version" >&2
+              exit 1; }
+          done
+          grep -q "FlClash-0.9.7-$version-arm64.apk" README.md || {
+            echo "error: README does not name FlClash-0.9.7-$version-arm64.apk" >&2; exit 1; }
+          if [ "$REF_TYPE" = tag ]; then
+            case "$REF_NAME" in
+              "$version"|v*-"$version")
+                echo "tag $REF_NAME matches script default $version" ;;
+              *)
+                echo "error: tag $REF_NAME does not end with script default $version" >&2
+                exit 1 ;;
+            esac
+          fi
 
       - name: Check out Concord baseline
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -289,7 +352,7 @@ jobs:
           write_build_record() {
             cat > "$lib_dir/libconcord.build.txt" <<EOF
           flclash-nowhere build record
-          version: nowhere16
+          version: nowhere17
           libconcord-sha256: $lib_sha
           concord-commit: $head
           patch-file: nowhere-concord-097.patch
@@ -352,7 +415,7 @@ jobs:
           write_build_record
           cat > forged-release.txt <<EOF
           flclash-nowhere release record
-          version: nowhere16
+          version: nowhere17
           libconcord-sha256: $lib_sha
           concord-commit: $head
           patch-sha256: $patch_sha
@@ -374,8 +437,8 @@ jobs:
           sed -i 's/^release-grade: no/release-grade: yes/' forged-release.txt
           expect release-record-in-grade-yes 0 'source and library-record checks passed' \
             swap_check --release-record-in forged-release.txt
-          sed -i 's/^version: nowhere16/version: nowhere99/' forged-release.txt
-          expect release-record-in-version-mismatch 1 'release-record-in version is nowhere99, expected nowhere16' \
+          sed -i 's/^version: nowhere17/version: nowhere99/' forged-release.txt
+          expect release-record-in-version-mismatch 1 'release-record-in version is nowhere99, expected nowhere17' \
             swap_check --release-record-in forged-release.txt
 
       # REPORT.md's top status block claims chapters by name
@@ -458,15 +521,30 @@ jobs:
           uname -a
           shellcheck --version
 
-      - name: Cache cargo registry and target
+      # Registry and target are cached separately (see header):
+      # registry contents are hash-checked against Cargo.lock
+      # by cargo, so they restore across patch changes; target/
+      # restores only from the same image/toolchain/lockfile,
+      # with the patch hash in the exact key but not the
+      # restore prefix, so a patch-only change is incremental
+      # instead of a full cold build.
+      - name: Cache cargo registry
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            concord-097/target
-          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-info.outputs.image }}-shellcheck-${{ steps.runner-info.outputs.shellcheck }}-cargo-${{ hashFiles('.github/workflows/ci.yml', 'packaging/build-libconcord.sh', 'packaging/swap-and-sign.sh') }}-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-${{ hashFiles('nowhere-concord-097.patch') }}
-          # No restore-keys on purpose (see header): exact key only.
+          key: ${{ runner.os }}-${{ runner.arch }}-registry-${{ hashFiles('concord-097/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-registry-
+
+      - name: Cache cargo target
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: concord-097/target
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-info.outputs.image }}-target-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-${{ hashFiles('nowhere-concord-097.patch') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-info.outputs.image }}-target-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-
 
       - name: Schema is current
         working-directory: concord-097
@@ -491,27 +569,71 @@ jobs:
           -p concord-rules -p xtask
           --all-targets -- -D warnings
 
+      # Fuzz seed replay subset. CI does not run libFuzzer
+      # (that needs a nightly toolchain and cargo-fuzz, neither
+      # pinned here), but the seed corpora must not rot: every
+      # target keeps a non-empty seed directory, the share-link
+      # corpus keeps a nowhere:// seed, and the TLS seed
+      # currency tests -- which rebuild the client_hello /
+      # hello_records seeds and assert each still reaches its
+      # point -- run with a passed-count floor. The ajson
+      # corpus gap is reported as a warning until a seed lands
+      # under fuzz/seeds/profile_load (an "anywhere": 1
+      # document); it is a warning, not silence, and not a
+      # failure this workflow cannot fix by itself.
+      - name: Fuzz seed corpora and TLS seed replay
+        run: |
+          python3 - <<'PYEOF'
+          import glob, os, sys
+          targets = sorted(
+              os.path.splitext(os.path.basename(p))[0]
+              for p in glob.glob("concord-097/fuzz/fuzz_targets/*.rs"))
+          problems = []
+          total = 0
+          for target in targets:
+              seeds = glob.glob(f"concord-097/fuzz/seeds/{target}/*")
+              total += len(seeds)
+              if not seeds:
+                  problems.append(f"{target} has no seeds")
+          share = glob.glob("concord-097/fuzz/seeds/share_link/*")
+          if not any(open(f, "rb").read().startswith(b"nowhere://") for f in share):
+              problems.append("share_link seeds hold no nowhere:// link")
+          print(f"fuzz targets: {len(targets)}, seeds: {total}")
+          profile = glob.glob("concord-097/fuzz/seeds/profile_load/*")
+          if not any(b"anywhere" in open(f, "rb").read() for f in profile):
+              print("::warning::no ajson seed under fuzz/seeds/profile_load yet")
+          if problems:
+              sys.exit("fuzz seed problems: " + "; ".join(problems))
+          PYEOF
+          set -o pipefail
+          cd concord-097
+          cargo test --locked -p concord-tls --lib seeds_are_current 2>&1 | tee /tmp/fuzz-seed-tests.log
+          passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/fuzz-seed-tests.log \
+            | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
+          echo "tls seed replay passed: $passed (floor 2)"
+          [ "$passed" -ge 2 ] \
+            || { echo "error: tls seed replay passed count $passed below floor 2" >&2; exit 1; }
+
       # A test filter that matches nothing exits 0 in cargo ("0 passed"),
       # which would silently turn this gate green if a module is renamed.
       # Each step asserts a passed-count floor at about 85% of the
-      # actual passed count (counts as of 2026-12-29, nowhere16
-      # local verification: config 543 -> 461, group 358 -> 304,
-      # tls 343 -> 291, common 132 -> 112, controller 24 -> 20,
-      # proto 10 -> 8, nowhere filter 150 -> 127, ajson filter
-      # 65 -> 55, share_link filter 43 -> 36, mitm 536 -> 455,
-      # rules 192 -> 163, inbound 136 -> 115 (15 UDP listener
+      # actual passed count (counts as of 2026-12-29, nowhere17
+      # local verification: config 550 -> 467, group 361 -> 306,
+      # tls 347 -> 294, common 132 -> 112, controller 25 -> 21,
+      # proto 10 -> 8, nowhere filter 156 -> 132, ajson filter
+      # 71 -> 60, share_link filter 45 -> 38, mitm 537 -> 456,
+      # rules 195 -> 165, api 76 -> 64, quic 64 -> 54,
+      # inbound 136 -> 115 (15 UDP listener
       # tests fail only in the local VM, which forbids UDP; the
       # hosted runner count is the full 136), golden 3, xtask 194;
       # floors already above 85% -- xtask 170, golden 3 -- are kept,
       # not lowered), so a renamed module or a mass-disabled test
       # suite goes red, while ordinary test additions do not need a
-      # floor bump every time. engine/api/quic have no recorded
-      # actual yet: their floors are about 85% of an estimate from
+      # floor bump every time. engine has no recorded
+      # actual yet: its floor is about 85% of an estimate from
       # the #[test]/#[tokio::test] attribute count minus #[ignore]
-      # (engine ~490 -> 416, api ~75 -> 63, quic ~63 -> 53; the same
-      # estimate reproduces the recorded actuals of the other
-      # crates exactly), to be recalibrated when their exact counts
-      # are recorded. proxy is the exception: its floor 800 is the
+      # (engine ~490 -> 416), to be recalibrated when its exact
+      # count is recorded. proxy is the exception: its floor 800 is the
       # calibration value from the seventh-round CI green run (that
       # run proved the actual count is at least 800; no exact
       # actual was recorded, so the floor is not raised to 85% of
@@ -543,9 +665,9 @@ jobs:
           cargo test --locked -p concord-config --lib ajson 2>&1 | tee /tmp/ajson-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/ajson-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "ajson passed: $passed (floor 55)"
-          [ "$passed" -ge 55 ] \
-            || { echo "error: ajson passed count $passed below floor 55" >&2; exit 1; }
+          echo "ajson passed: $passed (floor 60)"
+          [ "$passed" -ge 60 ] \
+            || { echo "error: ajson passed count $passed below floor 60" >&2; exit 1; }
 
       - name: Share-link and golden tests
         working-directory: concord-097
@@ -554,9 +676,9 @@ jobs:
           cargo test --locked -p concord-config --lib share_link 2>&1 | tee /tmp/share-link-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/share-link-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "share_link passed: $passed (floor 36)"
-          [ "$passed" -ge 36 ] \
-            || { echo "error: share_link passed count $passed below floor 36" >&2; exit 1; }
+          echo "share_link passed: $passed (floor 38)"
+          [ "$passed" -ge 38 ] \
+            || { echo "error: share_link passed count $passed below floor 38" >&2; exit 1; }
           cargo test --locked -p concord-config --test golden 2>&1 | tee /tmp/golden-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/golden-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
@@ -571,9 +693,9 @@ jobs:
           cargo test --locked -p concord-proxy --lib nowhere 2>&1 | tee /tmp/nowhere-tests.log
           passed="$(grep -Eo '^test result: ok\. [0-9]+ passed' /tmp/nowhere-tests.log \
             | grep -Eo '[0-9]+' | awk '{s += $1} END {print s + 0}')"
-          echo "nowhere passed: $passed (floor 127)"
-          [ "$passed" -ge 127 ] \
-            || { echo "error: nowhere passed count $passed below floor 127" >&2; exit 1; }
+          echo "nowhere passed: $passed (floor 132)"
+          [ "$passed" -ge 132 ] \
+            || { echo "error: nowhere passed count $passed below floor 132" >&2; exit 1; }
 
       # Full lib suites of every crate the patch touches, not just
       # the nowhere/ajson filters above: a patch that breaks an
@@ -586,8 +708,8 @@ jobs:
         working-directory: concord-097
         run: |
           set -o pipefail
-          for spec in "concord-config 461" "concord-proxy 800" \
-                      "concord-group 304" "concord-common 112"; do
+          for spec in "concord-config 467" "concord-proxy 800" \
+                      "concord-group 306" "concord-common 112"; do
             set -- $spec
             if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
               echo "::error::$1 lib tests failed: $(grep -E '^    [a-z_]+::' "/tmp/$1-tests.log" | head -5 | tr '\n' ' ')"
@@ -605,11 +727,11 @@ jobs:
         working-directory: concord-097
         run: |
           set -o pipefail
-          for spec in "concord-api 63" "concord-controller 20" \
+          for spec in "concord-api 64" "concord-controller 21" \
                       "concord-engine 416" "concord-proto 8" \
-                      "concord-tls 291" "concord-quic 53" \
-                      "concord-inbound 115" "concord-mitm 455" \
-                      "concord-rules 163"; do
+                      "concord-tls 294" "concord-quic 54" \
+                      "concord-inbound 115" "concord-mitm 456" \
+                      "concord-rules 165"; do
             set -- $spec
             if ! cargo test --locked -p "$1" --lib 2>&1 | tee "/tmp/$1-tests.log"; then
               echo "::error::$1 lib tests failed: $(grep -E '^    [a-z_]+::' "/tmp/$1-tests.log" | head -5 | tr '\n' ' ')"
@@ -622,3 +744,102 @@ jobs:
             [ "$passed" -ge "$2" ] \
               || { echo "::error::$1 passed count $passed below floor $2"; exit 1; }
           done
+
+  # Compile gate for the actual release target. Before this
+  # job, cfg(android) code, the aarch64 NEON/AES paths and the
+  # Android-only dependency graph were first compiled by the
+  # local release build. This is `cargo check`, not a release
+  # build: no fat-LTO codegen, no signing, no device, and the
+  # runner's preinstalled NDK (printed below) is not the
+  # pinned r28c the packaging script verifies -- a green check
+  # here means the target compiles, nothing about the shipped
+  # library's provenance.
+  android-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Check out Concord baseline
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: concord-net/concord
+          ref: ${{ env.CONCORD_BASELINE }}
+          path: concord-097
+          persist-credentials: false
+
+      - name: Verify baseline commit and apply patch
+        working-directory: concord-097
+        run: |
+          actual="$(git rev-parse HEAD)"
+          if [ "$actual" != "$CONCORD_BASELINE" ]; then
+            echo "error: Concord HEAD is $actual, expected $CONCORD_BASELINE" >&2
+            exit 1
+          fi
+          git apply --check "../$PATCH_FILE"
+          git apply "../$PATCH_FILE"
+
+      - name: Install pinned Rust toolchain and Android target
+        working-directory: concord-097
+        run: |
+          rustup show
+          rustup target add aarch64-linux-android
+          rustc --version
+          cargo --version
+
+      - name: Runner image version
+        id: runner-info
+        run: |
+          echo "image=${ImageVersion:-unknown}" >> "$GITHUB_OUTPUT"
+          uname -a
+
+      - name: Cache cargo registry
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-registry-${{ hashFiles('concord-097/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-registry-
+
+      - name: Cache cargo target (Android)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: concord-097/target
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-info.outputs.image }}-android-target-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-${{ hashFiles('nowhere-concord-097.patch') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ steps.runner-info.outputs.image }}-android-target-${{ hashFiles('concord-097/rust-toolchain.toml') }}-${{ hashFiles('concord-097/Cargo.lock') }}-
+
+      # Same cross environment build-libconcord.sh sets for the
+      # release build (minSdk 24 clang wrappers, cmake toolchain
+      # file from packaging/), minus its pins and path remapping,
+      # which only matter for a shipped library.
+      - name: Cargo check for aarch64-linux-android
+        working-directory: concord-097
+        run: |
+          ndk="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$ndk" ] || [ ! -d "$ndk/toolchains/llvm/prebuilt" ]; then
+            echo "error: no preinstalled Android NDK on this runner (ANDROID_NDK_HOME=${ANDROID_NDK_HOME:-unset})" >&2
+            exit 1
+          fi
+          echo "NDK: $ndk"
+          grep -E '^Pkg\.(ReleaseName|Revision)' "$ndk/source.properties" || true
+          ndkbin="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export ANDROID_NDK_HOME="$ndk" ANDROID_NDK_ROOT="$ndk" NDK_HOME="$ndk"
+          export PATH="$ndkbin:$PATH"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$ndkbin/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$ndkbin/aarch64-linux-android24-clang"
+          export CXX_aarch64_linux_android="$ndkbin/aarch64-linux-android24-clang++"
+          export AR_aarch64_linux_android="$ndkbin/llvm-ar"
+          export RANLIB_aarch64_linux_android="$ndkbin/llvm-ranlib"
+          export BORING_BSSL_RUST_CPPLIB="c++_static"
+          export CONCORD_PRODUCT_NAME="FlClash"
+          export CMAKE_TOOLCHAIN_FILE_aarch64_linux_android="$GITHUB_WORKSPACE/packaging/android.toolchain.cmake"
+          # bindgen (rquickjs-sys) otherwise parses with the host
+          # clang against host headers and fails on limits.h.
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--sysroot=$ndk/toolchains/llvm/prebuilt/linux-x86_64/sysroot --target=aarch64-linux-android24"
+          cargo check --locked -p concord-android --target aarch64-linux-android

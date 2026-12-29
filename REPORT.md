@@ -8,8 +8,8 @@ Nowhere v3.7.1。当前包 **FlClash-0.9.7-nowhere17-arm64.apk**
 `ace720647ac7abfe9ac1ab3f36d2aecbc5867690a2b582bcf8c0a8b26445e6ad`，
 libconcord.so 36,256,968 字节 SHA256
 `841e7134bba94512aaf278ea0a3f6015e66ab5ce1d20651069b6131c5788c5df`，
-补丁 nowhere-concord-097.patch 1,768,610 字节（251 文件）SHA256
-`167bcec9f49724cd10e5d8db63511576818ae131896e8cc01dc94866a2a01858`
+补丁 nowhere-concord-097.patch 1,768,854 字节（251 文件）SHA256
+`fd027c0d463e48b34acc970836d14379809fbcd2d4b8e1b7b7e2fda38a53a3f1`
 （fuzz seed 一文件以 GIT binary 表示），
 build 脚本 SHA256
 `f39cf8936ec21926b0baa0f05850e60f9e0f83fc71895f85f9e0a6b24a3a9447`，
@@ -2038,3 +2038,21 @@ engine `a_profile_past_the_resource_budget_is_read_and_a_rule_set_is_not`
 拒绝、规则集仍不读；改动仅在 #[cfg(test)] 内，libconcord.so
 与 APK 哈希不变（ace72064…e6ad），补丁更新为 1,768,610 字节
 SHA256 167bcec9…1858，check-source-only 通过。
+
+CI 修复二（main CI #52，2026-12-29）：android-check 绿，
+patch-tests 唯一失败 concord-quic
+`a_flood_of_undecodable_datagrams_yields_instead_of_busy_looping`
+（socket.rs，断言 inbox 剩 36、实得 0）。根因：第十一轮
+GRO work bound 把每 poll 丢弃上限由 64 批改为 512 work
+units（段+KiB，MAX_DROPPED_WORK_PER_POLL），该测试仍按旧
+64 上限推 100 个 3 字节不可解码包——每包计 1 单位，100
+远低于 512，全部被消费后队列空返回 Pending。本地确定性
+复现（QueueSocket 假 socket，不需真实 UDP，与 CI 同断言
+同数值），非 flaky、非实现 bug。修复为同步测试语义：推
+600 包，断言恰消费 512、剩 88、Pending 且自唤醒；另修
+poll_recv 一处过期注释（yield after 64）。改动仅测试与
+注释，libconcord.so 与 APK 哈希不变（ace72064…e6ad），
+补丁更新为 1,768,854 字节 SHA256 fd027c0d…53a3f1，
+check-source-only 通过（251 patch paths，4739 tracked
+blob-hash+mode）；concord-quic lib 本地 61 过、3 项真实
+UDP 环境失败（VM 禁 UDP）。

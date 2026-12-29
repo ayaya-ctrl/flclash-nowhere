@@ -37067,7 +37067,7 @@ index c43ea1ededc087722bf1e5148f76af7aa5a3ee78..e0739cf36ed79b6ed70d9a19ba61e381
                  hub.close_all();
              })
 diff --git a/crates/quic/src/socket.rs b/crates/quic/src/socket.rs
-index dafd1e8e3c725af6bcbd8e4998278c62af2cd913..d745d97b8098ae6f3ce4d877484e1ee418451a70 100644
+index dafd1e8e3c725af6bcbd8e4998278c62af2cd913..d78dec0b364961390c4e0c7ad48cb7cbacdb7f7d 100644
 --- a/crates/quic/src/socket.rs
 +++ b/crates/quic/src/socket.rs
 @@ -17,6 +17,36 @@ use tokio::task::JoinHandle;
@@ -37331,7 +37331,7 @@ index dafd1e8e3c725af6bcbd8e4998278c62af2cd913..d745d97b8098ae6f3ce4d877484e1ee4
              }
              Obfs::Gecko(gecko) => {
                  let mut datagrams = Vec::new();
-@@ -569,13 +717,28 @@ impl AsyncUdpSocket for WrappedSocket {
+@@ -569,13 +717,29 @@ impl AsyncUdpSocket for WrappedSocket {
          meta: &mut [RecvMeta],
      ) -> Poll<io::Result<usize>> {
          match &self.transport {
@@ -37343,7 +37343,8 @@ index dafd1e8e3c725af6bcbd8e4998278c62af2cd913..d745d97b8098ae6f3ce4d877484e1ee4
 +            SocketTransport::Fixed(inner) => {
 +                // Bound the dropped-batch drain per poll, as the
 +                // hopping path does: undecodable datagrams (a peer
-+                // prelude, garbage) yield after 64 instead of
++                // prelude, garbage) yield after
++                // MAX_DROPPED_WORK_PER_POLL work units instead of
 +                // busy-looping on a flooded socket.
 +                let mut dropped = 0usize;
 +                loop {
@@ -37366,7 +37367,7 @@ index dafd1e8e3c725af6bcbd8e4998278c62af2cd913..d745d97b8098ae6f3ce4d877484e1ee4
              SocketTransport::Hopping(hop) => self.poll_recv_hopping(hop, cx, bufs, meta),
          }
      }
-@@ -585,10 +748,11 @@ impl AsyncUdpSocket for WrappedSocket {
+@@ -585,10 +749,11 @@ impl AsyncUdpSocket for WrappedSocket {
      }
  
      fn max_transmit_segments(&self) -> usize {
@@ -37382,7 +37383,7 @@ index dafd1e8e3c725af6bcbd8e4998278c62af2cd913..d745d97b8098ae6f3ce4d877484e1ee4
          }
      }
  
-@@ -1307,7 +1471,7 @@ mod tests {
+@@ -1307,7 +1472,7 @@ mod tests {
          assert_ne!(buf.get(8..len), Some(&b"hello salamander"[..]));
          let mut sealed = buf.get(..len).unwrap_or_default().to_vec();
          let opened = Salamander::new(b"pw").open(&mut sealed).unwrap();
@@ -37391,7 +37392,7 @@ index dafd1e8e3c725af6bcbd8e4998278c62af2cd913..d745d97b8098ae6f3ce4d877484e1ee4
  
          let mut sealed = Vec::new();
          Salamander::new(b"pw").seal(b"reply", &mut sealed);
-@@ -1315,4 +1479,180 @@ mod tests {
+@@ -1315,4 +1480,183 @@ mod tests {
          let (data, _) = receive_within(&socket, REAL_RECV_LIMIT).await;
          assert_eq!(data, b"reply");
      }
@@ -37547,8 +37548,11 @@ index dafd1e8e3c725af6bcbd8e4998278c62af2cd913..d745d97b8098ae6f3ce4d877484e1ee4
 +            }
 +        }
 +        let queue = QueueSocket::new(41_500, SocketAddr::from(([127, 0, 0, 1], 9)));
-+        for _ in 0..100 {
++        for _ in 0..600 {
 +            // Too short for the Salamander salt: undecodable.
++            // Each charges one work unit (one segment, under a
++            // KiB), so the poll yields at the 512-unit budget
++            // with 88 still queued.
 +            queue.push(&[1, 2, 3]);
 +        }
 +        let socket = WrappedSocket::new(
@@ -37566,8 +37570,8 @@ index dafd1e8e3c725af6bcbd8e4998278c62af2cd913..d745d97b8098ae6f3ce4d877484e1ee4
 +        assert!(polled.is_pending(), "yields after the bound");
 +        assert_eq!(
 +            lock(&queue.inbox).len(),
-+            36,
-+            "exactly 64 dropped datagrams consumed in one poll"
++            88,
++            "exactly MAX_DROPPED_WORK_PER_POLL dropped datagrams consumed in one poll"
 +        );
 +        assert!(wake.0.load(Ordering::SeqCst) > 0, "self-woken to re-poll");
 +    }

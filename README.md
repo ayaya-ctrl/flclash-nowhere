@@ -88,11 +88,11 @@ auto-update warning below before installing.
 
 ```sh
 # Android SDK build-tools
-apksigner verify --print-certs FlClash-0.9.7-nowhere16-arm64.apk
+apksigner verify --print-certs FlClash-0.9.7-nowhere17-arm64.apk
 # 输出中的 "Signer #1 certificate SHA-256 digest" 须与上面一致
 
 # 或用 keytool 看 APK 内证书（v2/v3 签名时 keytool 可能读不到，优先 apksigner）
-keytool -printcert -jarfile FlClash-0.9.7-nowhere16-arm64.apk
+keytool -printcert -jarfile FlClash-0.9.7-nowhere17-arm64.apk
 ```
 
 APK 本身的 SHA-256 写在每个 Release 的说明与发布记录里；但 APK 哈希与
@@ -125,16 +125,16 @@ Release 同属一个 GitHub 账号信任根，**证书指纹才是独立信任�
 ## 内容 / Contents
 
 - `nowhere-concord-097.patch` — 对 Concord 上述 commit 的完整整合补丁
-  （214 个文件：`fuzz` 55（多为 seeds）、`crates/config` 50、
-  `crates/proxy` 29、`crates/tls` 16、`crates/rules` 12、`crates/group` 9、
-  `.agents` 9、`vendor` 7、`crates/engine` 5、`crates/quic` 4、
-  `crates/controller` 3、`crates/api`/`crates/common`/`crates/inbound`/
-  `crates/mitm`/`schema`/`xtask` 各 2、`Cargo.lock`/`crates/proto`/
-  `docs` 各 1）
+  （nowhere17 为 251 个文件：`fuzz` 57（多为 seeds）、`crates/config` 55、
+  `crates/proxy` 38、`crates/tls` 16、`crates/rules` 15、`.agents` 13、
+  `crates/group` 12、`vendor` 8、`crates/mitm` 6、`crates/engine` 5、
+  `crates/common`/`crates/controller`/`crates/quic` 各 4、
+  `crates/api`/`xtask` 各 3、`crates/inbound`/`schema` 各 2、
+  `Cargo.lock`/`Cargo.toml`/`crates/proto`/`docs` 各 1）
 - `REPORT.md` — 整合、互通测试与性能审计报告
 - `docs/` — Nowhere 协议与 Concord 架构源码笔记
 - `packaging/` — libconcord.so 交叉编译与换库重签脚本（参数化，见下）
-- `.github/workflows/ci.yml` — 干净基线 apply 补丁 + 补丁触及 crate 全量 lib 测试（计数下限）+ xtask 全量门禁 + schema/fmt/clippy/shellcheck/打包源码校验与对抗样本门禁
+- `.github/workflows/ci.yml` — 干净基线 apply 补丁 + 补丁触及 crate 全量 lib 测试（计数下限）+ xtask 全量门禁 + schema/fmt/clippy/shellcheck/打包源码校验与对抗样本门禁 + 版本一致性（脚本默认值/fixtures/README/tag）+ fuzz seed 回放子集 + `aarch64-linux-android` cargo check job（runner 预装 NDK，非发布构建）
 - `.gitignore` — keystore/密码/APK/工具链等绝不提交的清单
 
 ## 配置示例 / Example
@@ -319,7 +319,7 @@ git -C concord-097 checkout 75f4014f32e149732979cf167485820199263400
 git -C concord-097 apply ../nowhere-concord-097.patch
 
 # 2. 交叉编译 libconcord.so（concord-097 / NDK r28c；脚本默认标签
-#    即当前版 nowhere16）
+#    即当前版 nowhere17）
 bash packaging/build-libconcord.sh
 
 # 3. 把官方 FlClash-0.9.7-android-arm64.apk 放到 packaging/ 后换库重签。
@@ -337,7 +337,7 @@ bash packaging/swap-and-sign.sh \
 
 两个脚本都可参数化（`--concord-dir`、`--official-apk`、`--out`、
 `--ndk`、`--build-tools`、`--alias` 等，见各自 `--help`），默认值对应
-nowhere16 构建。自己生成的 keystore 与本仓库 Release 签名不同，
+nowhere17 构建。自己生成的 keystore 与本仓库 Release 签名不同，
 装机前同样要先卸载已有版本。
 
 **tsnet 匹配**：`libconcord_tsnet.so` 不重编、保留官方库，脚本以

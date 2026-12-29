@@ -1,46 +1,48 @@
 # Nowhere 整合进 FlClash（Concord）— 报告
 
-## 当前状态（2026-12-29，nowhere16）
+## 当前状态（2026-12-29，nowhere17）
 
 基线 FlClash 0.9.7 / Concord `75f4014f32e149732979cf167485820199263400` /
-Nowhere v3.7.1。当前包 **FlClash-0.9.7-nowhere16-arm64.apk**
-（50,078,612 字节，SHA256
-`9b54bfb0d492ad835357aa0340554c504f1157846c50c5bfee3074043a1eb98f`，
-libconcord.so 36,137,272 字节 SHA256
-`11060158e845d55cdd1040ff5e65ae94cbffd40bda76570e141fd8e8b6ee1375`，
-补丁 nowhere-concord-097.patch 1,521,166 字节（219 文件）SHA256
-`599b48b97d1585f04eb004f725133d7b2ce5e74dca9bb3837c9a44514a3dbd2a`
-（fuzz seed 一文件以 GIT binary 表示，其余与构建时补丁逐字节
-一致），
+Nowhere v3.7.1。当前包 **FlClash-0.9.7-nowhere17-arm64.apk**
+（50,140,052 字节，SHA256
+`ace720647ac7abfe9ac1ab3f36d2aecbc5867690a2b582bcf8c0a8b26445e6ad`，
+libconcord.so 36,256,968 字节 SHA256
+`841e7134bba94512aaf278ea0a3f6015e66ab5ce1d20651069b6131c5788c5df`，
+补丁 nowhere-concord-097.patch 1,766,965 字节（251 文件）SHA256
+`8fd3eb7e9d2fa258cc9c1ba34bfb172ccff689c3b5226d239ec46db6a7913b85`
+（fuzz seed 一文件以 GIT binary 表示），
 build 脚本 SHA256
-`9d3b088e8f0efde084faff86259f547e2f049d258f6ca23d0872a085d7680b63`，
+`f39cf8936ec21926b0baa0f05850e60f9e0f83fc71895f85f9e0a6b24a3a9447`，
 swap 脚本 SHA256
-`e1994bb8cc2b781a77790fbeea989671479255bf7c7a4226ccc8d6d6be665521`，
-两脚本默认标签即 nowhere16；ci.yml 本地副本已更新
-（版本 nowhere16、floors 按第十轮实测 85% 重算：config 461、
-nowhere 127），release-grade: yes，同 keystore 签名可覆盖
-安装 nowhere15，签名证书 SHA256 指纹
+`298ecc4cf347a7d7fa1b5958405c353855db0e7cd3b9d0b834217d10e055c478`，
+两脚本默认标签即 nowhere17；ci.yml 本地副本已更新
+（版本 nowhere17、floors 按第十一轮实测 85% 重算：config 467、
+nowhere 132，新增 android-check job），release-grade: yes，
+同 keystore 签名可覆盖安装 nowhere16，签名证书 SHA256 指纹
 `d514eea48cbe056ac2339b6558037f14e47df9f7f06eca15cdcabfcc81814b6a`，
 701 条目逐条 SHA256 仅 `lib/arm64-v8a/libconcord.so`
 与官方不同，apksigner v2+v3、zipalign -P16 通过，
-PT_LOAD 全 0x4000。nowhere16 为第十轮审计修复
-（F-01~F-06/F-09/F-10 确定修复：池内早转 Record、池
-credit 锯齿消除、Core+AES QUIC 4 块并行、nonce 批缓存、
-内存压力联动、ajson 万节点分配 -62%、JSON5 行终止符、
-server trim/括号；F-07 idle 60s 未做待拍板、F-08 rebase
-风险延期），逐项见
-文末「第十轮审计修复（nowhere16，2026-12-29）」。
-编号说明：公开 nowhere15 = 本地第九轮构建内容；本包为
-公开 nowhere16，旧本地同名包已归档。行为变化：池内连接
-入池即 RecordStream、内存压力下停补池/驱逐 standby/QUIC
-窗动态钳制 32/16MiB 可恢复；其余分配/拷贝优化，无配置
-语义变化。仍如实披露的限制：convert 警告 Dart 不读、
-编辑器无 nowhere 表单、签名密钥单份无备份（需离线
-备份）、QUIC+dialer-proxy 域名 server fail-closed、
-ajson dns 段不生效。QUIC 窗口 16/128MiB、ACK 每 10 包、
-关 explicit pacing、DATAGRAM 4MiB、keepalive 15s 冻结
-不变，待真机受控 A/B 裁决（实验设计见文末章节）。QUIC
-数据面 VM 禁 UDP 无法本地互通，靠真机验证；TCP 载体与
+PT_LOAD 全 0x4000。nowhere17 为第十一轮审计修复
+（P0 VMess partial frame 明文泄漏、P1-1~P1-17 与 P2 精选：
+masked 读去 memset、池速率 credit/deadline/sibling/backoff、
+standby 主动过期与全局预算、DATAGRAM 512KiB 准入背压、
+全局 probe 上限、fancy 分级预算全覆盖、订阅放大面封顶、
+nowhere 链接语义对齐 AnywhereKit、TLS in-place seal、
+chacha20 opt-3、AES 16/8 块批、CI android check 与版本门禁），
+逐项见文末「第十一轮审计修复（nowhere17，2026-12-29）」。
+本包为本地包，尚未推送/发布，等用户确认。F-07 定案：
+QUIC idle 保持 180s，用户 2026-12-29 决定关闭、不再询问。
+行为变化：超限订阅/filter/链接形态由接受变拒绝或跳过
+（见文末章节清单）、DATAGRAM 超 512KiB 排队丢最新、
+测速并发全局封顶 64、池 standby 主动过期/全局预算 64；
+其余为分配/拷贝/锁优化，无 wire 语义变化。仍如实披露的
+限制：convert 警告 Dart 不读、编辑器无 nowhere 表单、
+签名密钥单份无备份（需离线备份）、QUIC+dialer-proxy
+域名 server fail-closed、ajson dns 段不生效、jq 中间值
+无硬上界、provider carry-over 未做。QUIC 窗口 16/128MiB、
+ACK 每 10 包、关 explicit pacing、DATAGRAM buffer 4MiB、
+keepalive 15s、idle 180s 冻结不变，待真机受控 A/B 裁决。
+QUIC 数据面 VM 禁 UDP 无法本地互通，靠真机验证；TCP 载体与
 v3.7.1 Portal 五组合 loopback 各 5/5（含池命中）。
 xtask 194 全绿。发版纪律：打 tag 前 main CI 必须绿跑。
 以下为按时间顺序的历史记录，顶部状态与文末章节为准。
@@ -1935,3 +1937,94 @@ rebase 风险留待 concord 基线升级；convert 警告 Dart
 QUIC+dialer-proxy 域名 server fail-closed、ajson dns
 段不生效、冻结参数待真机 A/B、full/chacha 与 tsnet
 真机空白、pin 只认叶子。
+
+## 第十一轮审计修复（nowhere17，2026-12-29）
+
+对象：第十一轮外部审计（nowhere16，1 P0 + 17 P1 + P2 精选），
+四批次核实修复 + 整合验证。基线不变：FlClash 0.9.7 /
+Concord 75f4014 / Nowhere v3.7.1，不追 main。F-07 定案记录：
+用户 2026-12-29 决定 QUIC idle 保持 180s、F-07 关闭、以后
+不再询问；本轮未改 idle（180s）、窗口 16/128MiB、ACK 每
+10 包、explicit pacing 关、DATAGRAM buffer 4MiB。
+
+| 项 | 裁决 | 落地与量化 |
+|---|---|---|
+| P0-1 VMess partial frame 明文泄漏 | 确定修复 | frame 事务化（双计数预检+回滚）、outbox 回滚+致命毒化（单包拒绝不误杀）、CFB 回滚；热路径 +2 次 u32 比较，零分配。未预留 End 帧（恰好耗尽以 EOF 关闭，无泄漏） |
+| P1-1 masked 读 memset | 确定修复（幅度修正） | ReadBuf unfilled 直交 inner，memset 字节/poll 由 max(0,allowed-已初始化)→0；unsafe 豁免登记 rules.md+xtask EXEMPT。VM 微基准 256KiB memset 约 5-20µs/次，不外推真机% |
+| P1-2 池 credit 速率模型 | 确定修复 | ember 同模型（tau=1s、每 flow +1），target=max(并发,速率)；模拟命中 19/60→56/60 |
+| P1-3 池 deadline 误杀 | 确定修复 | READY EWMA 入 deadline（1s→3s 场景，上界 5s 不变）；超时只弃连接不清池 |
+| P1-4 refill sibling/backoff | 确定修复 | 失败不取消 sibling、backoff 只 arm 一次、fresh 成功清 backoff；空池窗口 30s→下个成功即恢复 |
+| P1-5 idle standby 过期/pressure | 确定修复（proxy 侧） | sweeper（有 standby 才 armed、1s tick）TTL/Critical/trim/全局预算 64；outbox spare idle 30s 释放（约 256KiB/会话→0） |
+| P1-6 DATAGRAM 背压 | 确定修复（4MiB 冻结） | 512KiB all-or-nothing 准入、drop-newest、CLOSE 不被挤；排队上界 10Mbps 约 3.2s→0.41s。512KiB 为 A/B 起点 |
+| P1-7 QUIC 窗口 pressure 竞态 | 确定修复（16/128 冻结） | window_lock 串行化 sync、锁内重读 pressure |
+| P1-8 shadowquic cap 绕过 | 确定修复 | recv_ids 上界 65536→8192、pending TTL 10s、refuse 唤醒+waiter 上限 10s |
+| P1-9 全局 probe 上限 | 确定修复 | per-engine 信号量 64（排队不计 deadline）、delay 默认 32/上限 64；reload 重叠理论峰值 128，如实披露 |
+| P1-10 fancy 预算覆盖/扣费 | 确定修复 | DOMAIN/PROCESS/URL 全覆盖、分级 tier [1k,10k,100k] 扣费；普通 lookaround 单 flow 100→10000 次 |
+| P1-11 near-miss DP 放大 | 确定修复 | 栈上 DP 零分配+长度分桶+有界缓存；未知键 >256（ajson）/>512（nowhere）fail-closed |
+| P1-12 filter 无上限 | 确定修复 | 总长/parts/pattern 上限、fancy size_limit、编译缓存+命中集 memoize（G×N→不同 filter×N） |
+| P1-13 nowhere 链接语义 | 确定修复 | 对照 AnywhereKit：空值/别名冲突/morph 非 0-1/userinfo 密码/无括号 IPv6 等拒绝；encode 静默丢字段改 note |
+| P1-14 链接列表/query 上限 | 确定修复 | 订阅 64MiB/行数/节点 10000/单行 64KiB/query 256 对；单链接直达省 2-3 遍；xhttp 解包 ≤4 层消 O(n²) |
+| P1-15 raw YAML 深度/大小 | 确定修复（机制修正） | 文档 ≤64MiB、flow/block 各 128+总深度 128 |
+| P1-16 CI Android check | 确定落地 | android-check job（aarch64 cargo check，runner NDK 非 pin r28c，边界写明）；本地 NDK 同命令验到编译阶段，整合后全绿待 CI |
+| P1-17 tag/脚本版本一致性 | CI 门禁落地；密钥单点只披露 | 脚本默认值/fixtures/README/tag 四处断言；密钥备份仍待维护者，README 已披露 |
+| P2 chacha20 opt-3 | 已采用 | A/B 体积 +48B，x86 吞吐中位数相同（SIMD 主导），ARM 收益未实测不外推 |
+| P2 AES 8/16 块批 | 已做 16/8/4 分级 | encrypt_blocks 调用 256KiB 4096→1024 次；VM dev bench 宽16 +30% 量级，不外推真机 |
+| P2 UDP 热路径 | 子集 | reassembly watcher 唤醒由每 slot→每最早 expiry；批量 API/GSO/hub 配额未动（中高风险） |
+| P2 GSO 段上限 | 只评估不改 | vendor 常量 10 为有意保留登记值；建议单独 vendor 轮试 32+真机 A/B |
+| P2 BBR/ACK | 冻结未动 | 待真机 A/B，无新证据推翻 |
+| P2 GRO bound | 已修复 | 按段+KiB 计工作量、预算 512/poll；满 GRO meta 139 单位 |
+| P2 TLS in-place seal | 已落地 | ≤16KiB 原地 seal 省一次 memcpy（16KiB 约 1-2µs ARM 量级）；mtu=0 不缩读粒度；>16KiB 回退拷贝 |
+| P2 record poll_write 重复发送 | 已修复 | seal 后 drain 出错报 Ok(accepted)、seal 出错 poison；重试不重发 |
+| P2 controller 快照 | 已修复 | 借用序列化每记录省约 7-25+ 分配；共享帧 25ms 窗口 S 订阅者构建 S→1 |
+| P2 MITM pattern/jq 预算 | pattern 已修；jq 无低风险修法 | pattern 分级+aggregate 2M steps/stretch；jq 中间值仍无硬上界（jaq 无 fuel，shadow 语义风险），如实披露 |
+| P2 provider carry-over/jitter/single-flight | jitter/single-flight 已修；carry-over 未做 | 同 node 配置探针 G→1 拨号；相位分散 min(period/10,30s)；carry-over 需 engine 改造，超出低风险子集 |
+| P2 缓存哈希/etag | 已修复 | etag ≤1024B；meta 命中跳过全文件读+SHA256（304 路径 1→0 次） |
+| P2 规则集 warnings/MRS | warnings 已修；MRS 子集 | warnings ≤101 条/单条 ≤515B；MRS capacity ≤1.5×len+64KiB；compiled cache 属 engine 未做 |
+| P2 ajson/config | 已修复 | sniff 8MiB 预算、LoadReport 1000/表、carried probe ≤32、Anywhere 可读三处修复、简单类型省一遍 parse+深克隆消除 |
+| P2 fuzz seeds/CI 回放 | 已落地 | 新增 nowhere_tcp_chacha_full 与 ajson_nowhere seed（共 158 seeds/18 target）；CI seed 非空+nowhere/ajson 断言+TLS currency 回放；不跑 libFuzzer（未 pin nightly） |
+| P2 CI 缓存/cargo-deny | 缓存已落地；deny 暂缓 | registry/target 拆分、restore 前缀止于 lockfile；deny 需验证 action pin 后单独 job |
+
+整合事项：新 tunable 常量 19 条登记
+.agents/reference-choices/tunables/（config 内联字面量按
+规则不入闸）；ratchets 不抬限拆分（pool→state/guards/sweep、
+nowhere build 独立、json5 lex、六个超长函数抽 helper、
+proxy test-only 回落：dgram TTL 改参数注入）；README 补丁
+文件数以最终 patch 251 为准；批次 A 已知失败复核：
+shadowquic 集成 TimedOut 为 VM 环境（UDP sendto 实测
+EPERM，握手 5s 超时），非并行改动，单元测试全过。
+
+行为变化（用户可见）：未知键洪泛/超限 filter/超限订阅/
+畸形 nowhere 链接由接受变拒绝或跳过该节点；encode notes
+新增 dialer-proxy/udp:false 命名；DATAGRAM 排队超 512KiB
+丢最新包；测速并发全局封顶；池 standby 主动过期与全局
+预算；fancy 规则普通 pattern 不再被最坏扣费误杀、灾难性
+pattern 全规则类型计入预算；其余无 wire/配置语义变化。
+
+验证：fmt 全仓干净；clippy 14 crate（api/common/config/
+controller/engine/group/proto/proxy/quic/tls/xtask +
+inbound/mitm/rules）--all-targets -D warnings 干净；
+测试 config 550、ajson 71、share_link 45、golden 3、
+fuzz_seeds 3、group 361、common 132、controller 25、
+proto 10、rules 195、tls 347、mitm 537、nowhere 156、
+proxy 相关子集 223、engine oom 29、xtask 194；
+api 75+1、quic 60+4、inbound 121+15、shadowquic 集成与
+proxy 全量 UDP 类失败均为 VM 禁 UDP 环境项（sendto
+EPERM 实测），非回归；proxy 全量因 UDP 超时未在 VM 跑完，
+相关子集全过。TCP loopback 五组合（core/aes、morph0、
+full/aes、core/chacha、full/chacha）对自建 v3.7.1 Portal
+各 5/5 含池命中。patch 251 文件 1,766,965 字节 SHA256
+8fd3eb7e…3b85（--binary --full-index），check-source-only
+通过（251 patch paths，4739 tracked blob-hash+mode）。
+打包 release-grade yes，APK 50,140,052 字节 SHA256
+ace72064…e6ad，libconcord.so 36,256,968 字节 SHA256
+841e7134…5df，701 条目仅 libconcord.so 与官方不同，
+v2+v3+zipalign -P16 通过，PT_LOAD 全 0x4000，同 keystore
+覆盖 nowhere16。CI floors 按实测 85% 重算（config 467、
+nowhere 132 等），android-check job 保留。本包尚未推送/
+发布，等用户确认；打 tag 前 main CI 必须绿跑。
+
+未修披露：convert 警告 Dart 不读、编辑器无 nowhere 表单、
+签名密钥单份无备份、QUIC+dialer-proxy 域名 server
+fail-closed、ajson dns 段不生效、冻结参数待真机 A/B、
+jq 中间值无硬上界、provider carry-over 未做、GSO 段上限
+待 vendor 轮、full/chacha 与 tsnet 真机空白、pin 只认叶子。
